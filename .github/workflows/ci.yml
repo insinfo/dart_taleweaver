@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Dart
         uses: dart-lang/setup-dart@v1
@@ -54,23 +54,19 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Dart
         uses: dart-lang/setup-dart@v1
         with:
           sdk: ${{ env.DART_SDK }}
 
-      - name: Set up Chrome
-        id: chrome
-        uses: browser-actions/setup-chrome@v1
-        with:
-          chrome-version: stable
-
       - name: Install dependencies
         run: dart pub get
 
+      # Uses the Google Chrome preinstalled on ubuntu-latest (the Chromium from
+      # browser-actions/setup-chrome aborts on the runner's SUID sandbox).
       - name: Run browser tests
-        env:
-          CHROME_EXECUTABLE: ${{ steps.chrome.outputs.chrome-path }}
-        run: dart test -p chrome --reporter github $(ls test/*_browser_test.dart)
+        run: |
+          google-chrome --version
+          dart test -p chrome --reporter expanded $(ls test/*_browser_test.dart)
