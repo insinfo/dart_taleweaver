@@ -75,6 +75,10 @@ Map<String, ListDef> getListDefsForState(State state) {
   return out;
 }
 
+/// Upstream alias for [getListDefsForState].
+Map<String, ListDef> getListDefsForDocument(Document document) =>
+    getListDefsForState(document);
+
 /// Write a list definition in the current transaction.
 void writeListDefInTx(TwDoc doc, String listId, ListDef def) {
   doc.listDefs[listId] = {

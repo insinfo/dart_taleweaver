@@ -23,18 +23,18 @@
 // here + the existing editor-flow / section-* suites).
 
 import { describe, it, expect } from "vitest";
-import { reduceEditor, type EditorState, type EditorConfig } from "../editor-state";
+import { type Editor, createEditor } from "../editor";
+import { type EditorConfig } from "../editor-config";
 import { createDefaultComponentRegistry } from "../../components/component-registry";
 import { createDefaultAttrRegistry } from "../../cascade/attr-registry";
 import {
-  createHistory,
   createPosition,
   createSpan,
   getBlock,
   getTemplateContent,
 } from "../../state";
-import type { State, BlockId, Position } from "../../state";
-import { buildState, buildBlock, inlineContent, text } from "../../test-utils/state-builders";
+import type { Document, BlockId, Position } from "../../state";
+import { buildDocument, buildBlock, inlineContent, text } from "../../test-utils/document-builders";
 
 const componentRegistry = createDefaultComponentRegistry();
 const attrRegistry = createDefaultAttrRegistry();
@@ -56,8 +56,8 @@ const BODY_P2 = "p2" as BlockId;
  * same-context cross-block selection to exercise in the main tree; two header
  * children give a same-context cross-block selection inside the header body.
  */
-function buildStateWithHeaderBody(): State {
-  return buildState({
+function buildDocumentWithHeaderBody(): Document {
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p2" }),
@@ -103,22 +103,15 @@ function buildStateWithHeaderBody(): State {
 }
 
 /**
- * Build a geometry-free EditorState (Phase 0b) with an arbitrary SELECTION. The
+ * Build a geometry-free Editor (Phase 0b) with an arbitrary SELECTION. The
  * cross-context guards these tests exercise read no layout.
  */
-function buildEditorWithSelection(state: State, anchor: Position, focus: Position): EditorState {
-  return {
-    state,
-    selection: createSpan(anchor, focus),
-    history: createHistory(state),
-    lastDirtyIds: null,
-    containerWidth: config.containerWidth,
-    targetX: null,
-  };
+function buildEditorWithSelection(document: Document, anchor: Position, focus: Position): Editor {
+  return createEditor(config, { document, selection: createSpan(anchor, focus) });
 }
 
-function buildEditor(state: State, caret: Position): EditorState {
-  return buildEditorWithSelection(state, caret, caret);
+function buildEditor(document: Document, caret: Position): Editor {
+  return buildEditorWithSelection(document, caret, caret);
 }
 
 function joinText(
@@ -129,21 +122,21 @@ function joinText(
     .join("");
 }
 
-function headerText(state: State, id: BlockId): string {
-  return joinText(getTemplateContent(state, id)?.inlineContent?.items);
+function headerText(document: Document, id: BlockId): string {
+  return joinText(getTemplateContent(document, id)?.inlineContent?.items);
 }
 
-function bodyText(state: State, id: BlockId): string {
-  return joinText(getBlock(state, id)?.inlineContent?.items);
+function bodyText(document: Document, id: BlockId): string {
+  return joinText(getBlock(document, id)?.inlineContent?.items);
 }
 
 /** A whole-document text snapshot for byte-identity assertions. */
-function docSnapshot(state: State): string {
+function docSnapshot(document: Document): string {
   return [
-    `body[p]=${bodyText(state, BODY_P1)}`,
-    `body[p2]=${bodyText(state, BODY_P2)}`,
-    `hdr[c1]=${headerText(state, HDR_P1)}`,
-    `hdr[c2]=${headerText(state, HDR_P2)}`,
+    `body[p]=${bodyText(document, BODY_P1)}`,
+    `body[p2]=${bodyText(document, BODY_P2)}`,
+    `hdr[c1]=${headerText(document, HDR_P1)}`,
+    `hdr[c2]=${headerText(document, HDR_P2)}`,
   ].join("|");
 }
 
@@ -156,54 +149,59 @@ describe("C.2c T7e — cross-context selection is REFUSED (no-op)", () => {
   const crossFocus = (): Position => createPosition(BODY_P1, 3); // inside "body text"
 
   it("DELETE_BACKWARD over a cross-context selection no-ops (document byte-identical)", () => {
-    const editor = buildEditorWithSelection(buildStateWithHeaderBody(), crossAnchor(), crossFocus());
-    const before = docSnapshot(editor.state);
-    const next = reduceEditor(editor, { type: "DELETE_BACKWARD" }, config);
+    const editor = buildEditorWithSelection(buildDocumentWithHeaderBody(), crossAnchor(), crossFocus());
+    const before = docSnapshot(editor.document);
+    const before2 = editor.snapshot();
+    editor.dispatch({ type: "DELETE_BACKWARD" });
 
-    expect(next.state).toBe(editor.state); // identity: state object unchanged
-    expect(docSnapshot(next.state)).toBe(before);
-    expect(next.selection).toBe(editor.selection);
+    expect(editor.document).toBe(before2.document); // identity: state object unchanged
+    expect(docSnapshot(editor.document)).toBe(before);
+    expect(editor.selection).toBe(before2.selection);
   });
 
   it("DELETE_FORWARD over a cross-context selection no-ops (document byte-identical)", () => {
-    const editor = buildEditorWithSelection(buildStateWithHeaderBody(), crossAnchor(), crossFocus());
-    const before = docSnapshot(editor.state);
-    const next = reduceEditor(editor, { type: "DELETE_FORWARD" }, config);
+    const editor = buildEditorWithSelection(buildDocumentWithHeaderBody(), crossAnchor(), crossFocus());
+    const before = docSnapshot(editor.document);
+    const before2 = editor.snapshot();
+    editor.dispatch({ type: "DELETE_FORWARD" });
 
-    expect(next.state).toBe(editor.state);
-    expect(docSnapshot(next.state)).toBe(before);
+    expect(editor.document).toBe(before2.document);
+    expect(docSnapshot(editor.document)).toBe(before);
   });
 
   it("SPLIT_NODE (Enter) over a cross-context selection no-ops (document byte-identical)", () => {
-    const editor = buildEditorWithSelection(buildStateWithHeaderBody(), crossAnchor(), crossFocus());
-    const before = docSnapshot(editor.state);
-    const next = reduceEditor(editor, { type: "SPLIT_NODE" }, config);
+    const editor = buildEditorWithSelection(buildDocumentWithHeaderBody(), crossAnchor(), crossFocus());
+    const before = docSnapshot(editor.document);
+    const before2 = editor.snapshot();
+    editor.dispatch({ type: "SPLIT_NODE" });
 
-    expect(next.state).toBe(editor.state);
-    expect(docSnapshot(next.state)).toBe(before);
+    expect(editor.document).toBe(before2.document);
+    expect(docSnapshot(editor.document)).toBe(before);
   });
 
   it("INSERT_TEXT (typing over a cross-context selection) no-ops (document byte-identical)", () => {
-    const editor = buildEditorWithSelection(buildStateWithHeaderBody(), crossAnchor(), crossFocus());
-    const before = docSnapshot(editor.state);
-    const next = reduceEditor(editor, { type: "INSERT_TEXT", text: "X" }, config);
+    const editor = buildEditorWithSelection(buildDocumentWithHeaderBody(), crossAnchor(), crossFocus());
+    const before = docSnapshot(editor.document);
+    const before2 = editor.snapshot();
+    editor.dispatch({ type: "INSERT_TEXT", text: "X" });
 
-    expect(next.state).toBe(editor.state);
-    expect(docSnapshot(next.state)).toBe(before);
+    expect(editor.document).toBe(before2.document);
+    expect(docSnapshot(editor.document)).toBe(before);
   });
 
   it("is refused regardless of anchor/focus order (focus in header, anchor in body)", () => {
     // Reverse: anchor in main body, focus in header — still cross-context.
     const editor = buildEditorWithSelection(
-      buildStateWithHeaderBody(),
+      buildDocumentWithHeaderBody(),
       createPosition(BODY_P1, 3),
       createPosition(HDR_P1, 2),
     );
-    const before = docSnapshot(editor.state);
-    const next = reduceEditor(editor, { type: "DELETE_BACKWARD" }, config);
+    const before = docSnapshot(editor.document);
+    const before2 = editor.snapshot();
+    editor.dispatch({ type: "DELETE_BACKWARD" });
 
-    expect(next.state).toBe(editor.state);
-    expect(docSnapshot(next.state)).toBe(before);
+    expect(editor.document).toBe(before2.document);
+    expect(docSnapshot(editor.document)).toBe(before);
   });
 });
 
@@ -214,50 +212,55 @@ describe("C.2c T7e — same-context expanded selections are NOT refused", () => 
   it("expanded selection WHOLLY within the header body deletes (cross-block, T7c path)", () => {
     // anchor at "al|pha" (offset 2 of c1) → focus at "be|ta" (offset 2 of c2).
     const editor = buildEditorWithSelection(
-      buildStateWithHeaderBody(),
+      buildDocumentWithHeaderBody(),
       createPosition(HDR_P1, 2),
       createPosition(HDR_P2, 2),
     );
-    const next = reduceEditor(editor, { type: "DELETE_BACKWARD" }, config);
+    const before = editor.snapshot();
+    editor.dispatch({ type: "DELETE_BACKWARD" });
 
     // The selected range across the two header paragraphs is deleted and they
-    // merge: "al" + "ta" = "alta" in c1, c2 consumed.
-    expect(headerText(next.state, HDR_P1)).toBe("alta");
-    expect(getTemplateContent(next.state, HDR_P2)).toBeNull();
-    expect(next.state).not.toBe(editor.state);
+    // merge: "al" + "ta" = "alta". ¶c1 is in the range, so the focus paragraph c2
+    // survives and c1 is consumed.
+    expect(headerText(editor.document, HDR_P2)).toBe("alta");
+    expect(getTemplateContent(editor.document, HDR_P1)).toBeNull();
+    expect(editor.document).not.toBe(before.document);
     // Main body untouched.
-    expect(bodyText(next.state, BODY_P1)).toBe("body text");
-    expect(bodyText(next.state, BODY_P2)).toBe("more body");
+    expect(bodyText(editor.document, BODY_P1)).toBe("body text");
+    expect(bodyText(editor.document, BODY_P2)).toBe("more body");
   });
 
   it("expanded selection WHOLLY within the header body accepts typing (replaceRange)", () => {
     const editor = buildEditorWithSelection(
-      buildStateWithHeaderBody(),
+      buildDocumentWithHeaderBody(),
       createPosition(HDR_P1, 1),
       createPosition(HDR_P1, 4),
     );
     // "alpha", replace offsets 1..4 ("lph") with "X" → "aXa".
-    const next = reduceEditor(editor, { type: "INSERT_TEXT", text: "X" }, config);
-    expect(headerText(next.state, HDR_P1)).toBe("aXa");
-    expect(next.state).not.toBe(editor.state);
+    const before = editor.snapshot();
+    editor.dispatch({ type: "INSERT_TEXT", text: "X" });
+    expect(headerText(editor.document, HDR_P1)).toBe("aXa");
+    expect(editor.document).not.toBe(before.document);
   });
 
   it("expanded selection WHOLLY within the main body deletes (no-regression)", () => {
     // anchor at "body |text" (offset 5 of p) → focus at "more| body" (offset 4 of p2).
     const editor = buildEditorWithSelection(
-      buildStateWithHeaderBody(),
+      buildDocumentWithHeaderBody(),
       createPosition(BODY_P1, 5),
       createPosition(BODY_P2, 4),
     );
-    const next = reduceEditor(editor, { type: "DELETE_BACKWARD" }, config);
+    const before = editor.snapshot();
+    editor.dispatch({ type: "DELETE_BACKWARD" });
 
-    // Cross-block delete + merge: "body " + " body" = "body  body" in p.
-    expect(bodyText(next.state, BODY_P1)).toBe("body  body");
-    expect(getBlock(next.state, BODY_P2)).toBeNull();
-    expect(next.state).not.toBe(editor.state);
+    // Cross-block delete + merge: "body " + " body" = "body  body"; the focus
+    // paragraph p2 survives, p is consumed.
+    expect(bodyText(editor.document, BODY_P2)).toBe("body  body");
+    expect(getBlock(editor.document, BODY_P1)).toBeNull();
+    expect(editor.document).not.toBe(before.document);
     // Header untouched.
-    expect(headerText(next.state, HDR_P1)).toBe("alpha");
-    expect(headerText(next.state, HDR_P2)).toBe("beta");
+    expect(headerText(editor.document, HDR_P1)).toBe("alpha");
+    expect(headerText(editor.document, HDR_P2)).toBe("beta");
   });
 });
 
@@ -266,29 +269,31 @@ describe("C.2c T7e — same-context expanded selections are NOT refused", () => 
 // ════════════════════════════════════════════════════════════════════
 describe("C.2c T7e — header-body boundary collapses are no-ops", () => {
   it("Backspace at offset 0 of the header body's FIRST block is a no-op (no merge into main)", () => {
-    const editor = buildEditor(buildStateWithHeaderBody(), createPosition(HDR_P1, 0));
-    const before = docSnapshot(editor.state);
-    const next = reduceEditor(editor, { type: "DELETE_BACKWARD" }, config);
+    const editor = buildEditor(buildDocumentWithHeaderBody(), createPosition(HDR_P1, 0));
+    const before = docSnapshot(editor.document);
+    const before2 = editor.snapshot();
+    editor.dispatch({ type: "DELETE_BACKWARD" });
 
-    expect(next.state).toBe(editor.state);
-    expect(docSnapshot(next.state)).toBe(before);
+    expect(editor.document).toBe(before2.document);
+    expect(docSnapshot(editor.document)).toBe(before);
     // Header body intact, NOT merged into any main block.
-    expect(headerText(next.state, HDR_P1)).toBe("alpha");
-    expect(headerText(next.state, HDR_P2)).toBe("beta");
-    expect(bodyText(next.state, BODY_P1)).toBe("body text");
+    expect(headerText(editor.document, HDR_P1)).toBe("alpha");
+    expect(headerText(editor.document, HDR_P2)).toBe("beta");
+    expect(bodyText(editor.document, BODY_P1)).toBe("body text");
   });
 
   it("Forward-delete at END of the header body's LAST block is a no-op (does not pull main content in)", () => {
     // caret at end of "beta" (offset 4 of c2).
-    const editor = buildEditor(buildStateWithHeaderBody(), createPosition(HDR_P2, 4));
-    const before = docSnapshot(editor.state);
-    const next = reduceEditor(editor, { type: "DELETE_FORWARD" }, config);
+    const editor = buildEditor(buildDocumentWithHeaderBody(), createPosition(HDR_P2, 4));
+    const before = docSnapshot(editor.document);
+    const before2 = editor.snapshot();
+    editor.dispatch({ type: "DELETE_FORWARD" });
 
-    expect(next.state).toBe(editor.state);
-    expect(docSnapshot(next.state)).toBe(before);
-    expect(headerText(next.state, HDR_P1)).toBe("alpha");
-    expect(headerText(next.state, HDR_P2)).toBe("beta");
-    expect(bodyText(next.state, BODY_P1)).toBe("body text");
+    expect(editor.document).toBe(before2.document);
+    expect(docSnapshot(editor.document)).toBe(before);
+    expect(headerText(editor.document, HDR_P1)).toBe("alpha");
+    expect(headerText(editor.document, HDR_P2)).toBe("beta");
+    expect(bodyText(editor.document, BODY_P1)).toBe("body text");
   });
 });
 
@@ -297,11 +302,12 @@ describe("C.2c T7e — header-body boundary collapses are no-ops", () => {
 // ════════════════════════════════════════════════════════════════════
 describe("C.2c T7e — main-tree boundary no-regression", () => {
   it("Backspace at offset 0 of the main doc's FIRST block is a no-op", () => {
-    const editor = buildEditor(buildStateWithHeaderBody(), createPosition(BODY_P1, 0));
-    const before = docSnapshot(editor.state);
-    const next = reduceEditor(editor, { type: "DELETE_BACKWARD" }, config);
+    const editor = buildEditor(buildDocumentWithHeaderBody(), createPosition(BODY_P1, 0));
+    const before = docSnapshot(editor.document);
+    const before2 = editor.snapshot();
+    editor.dispatch({ type: "DELETE_BACKWARD" });
 
-    expect(next.state).toBe(editor.state);
-    expect(docSnapshot(next.state)).toBe(before);
+    expect(editor.document).toBe(before2.document);
+    expect(docSnapshot(editor.document)).toBe(before);
   });
 });

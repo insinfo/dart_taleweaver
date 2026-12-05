@@ -8,6 +8,13 @@ import 'package:taleweaver/src/core/styles/length.dart';
 import 'package:taleweaver/src/core/styles/style.dart';
 
 void main() {
+  test('tokenize pre-wrap keeps line breaks by index', () {
+    expect(tokenize('a\n\n', WhiteSpace.preWrap), ['a', lineBreak, lineBreak]);
+    expect(tokenize('x\nx', WhiteSpace.preWrap), ['x', lineBreak, 'x']);
+    expect(
+        tokenize('a\n\n', WhiteSpace.breakSpaces), ['a', lineBreak, lineBreak]);
+  });
+
   test('tokenize preserves offsets for normal and pre whitespace modes', () {
     expect(tokenize('  hello  ', WhiteSpace.normal),
         [' ', ' ', 'hello', ' ', ' ']);

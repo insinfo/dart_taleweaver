@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch } from "react";
-import type { EditorAction, EditorState } from "@taleweaver/core";
+import type { EditorAction, Editor } from "@taleweaver/core";
 import { getActiveFormatting } from "@taleweaver/core";
 
 /** The four toggleable inline styles, derived from the TOGGLE_STYLE action so they track it. */
@@ -77,16 +77,16 @@ function clamp(v: number, lo: number, hi: number): number {
  * positioning (the digital editor IS contenteditable, so `window.getSelection()` is authoritative)
  * and the model's `getActiveFormatting` for active-state highlighting.
  *
- * Step 2 of the digital Notion direction (the persistent toolbar still hosts block-level actions
- * until the slash-menu / block handle land in step 3).
+ * Part of the digital Notion-style mode (the persistent toolbar still hosts block-level actions;
+ * the block handle covers block-level affordances).
  */
 export function SelectionBubble({
   dispatch,
-  editorState,
+  editor,
   containerRef,
 }: {
   dispatch: Dispatch<EditorAction>;
-  editorState: EditorState;
+  editor: Editor;
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const [rect, setRect] = useState<DOMRect | null>(null);
@@ -151,7 +151,7 @@ export function SelectionBubble({
 
   if (rect === null) return null;
 
-  const fmt = getActiveFormatting(editorState.state, editorState.selection);
+  const fmt = getActiveFormatting(editor.document, editor.selection, editor.storedAttrs);
   const styleBtn = (label: string, style: ToggleStyle, active: boolean, extraClass = "") => (
     <button
       type="button"

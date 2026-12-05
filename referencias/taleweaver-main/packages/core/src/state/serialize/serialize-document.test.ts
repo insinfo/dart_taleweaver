@@ -1,6 +1,7 @@
+import { TEST_RESOLVER } from "../../test-utils/document-builders";
 import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
-import { asBlockId, type BlockId } from "../block-id";
+import { asBlockId, createTestAllocator, type BlockId } from "../block-id";
 import type { Block } from "../block";
 
 function nth<T>(arr: readonly T[], i: number, what = "element"): T {
@@ -9,29 +10,29 @@ function nth<T>(arr: readonly T[], i: number, what = "element"): T {
   return v;
 }
 import {
-  buildStateFromBlocks,
-  buildStateWithListDefs,
-} from "../build-state-from-blocks";
-import { createEmptyDocument } from "../initial-state";
+  buildDocumentFromBlocks,
+  buildDocumentWithListDefs,
+} from "../build-document-from-blocks";
+import { createEmptyDocument } from "../create-empty-document";
 import {
   getBlock,
   getEmbedContent,
   getTemplateContent,
-  type State,
-} from "../state";
-import { getListDefsForState, type ListDef } from "../list-defs";
+  type Document,
+} from "../document";
+import { getListDefsForDocument, type ListDef } from "../list-defs";
 import { addComment } from "../ops/comment-ops";
 import { getComments, buildCommentRangeIndex, type CommentId } from "../comments";
 import {
   writeSuggestionRecordInTx,
   readSuggestionRecord,
   INSERTION_SUGGESTION_ATTR,
-  BLOCK_JOIN_SUGGESTION_EMBED_TYPE,
   type SuggestionId,
   type SuggestionRecord,
 } from "../suggestions";
-import { applyOperation } from "../state";
-import { STATE_INTERNAL } from "../state-internal";
+import { applyOperation } from "../document";
+import { splitWithSuggestion } from "../ops/split-block";
+import { DOCUMENT_INTERNAL } from "../document-internal";
 import { createPosition, createSpan } from "../block-position";
 import type { InlineItem } from "../inline-content";
 import { INLINE_IMAGE_EMBED_TYPE } from "../inline-content";
@@ -60,7 +61,7 @@ const ID = (s: string): BlockId => asBlockId(s);
  *   - one `templateContents` body (a header-like container + paragraph child);
  *   - one listDef.
  */
-function buildRichFixture(): State {
+function buildRichFixture(): Document {
   const rootId = ID("root");
   const p1 = ID("p1");
   const p2 = ID("p2");
@@ -179,10 +180,10 @@ function buildRichFixture(): State {
   ];
 
   // The three-tree fixture (main + embedContents + templateContents). listDefs
-  // round-tripping is covered by a dedicated test below (buildStateFromBlocks
-  // does not seed listDefs; buildStateWithListDefs seeds them on a main-tree-only
+  // round-tripping is covered by a dedicated test below (buildDocumentFromBlocks
+  // does not seed listDefs; buildDocumentWithListDefs seeds them on a main-tree-only
   // state — the two dimensions are exercised separately).
-  return buildStateFromBlocks({
+  return buildDocumentFromBlocks({ resolver: TEST_RESOLVER,
     rootId,
     blocks,
     embedContents,
@@ -222,35 +223,35 @@ describe("serialize-document", () => {
       const tmplRoot = ID("tmpl-root");
       const tmplPara = ID("tmpl-para");
 
-      const state = buildRichFixture();
+      const document = buildRichFixture();
 
       // Capture originals from the live state (frozen snapshots) for comparison.
       // requireBlock asserts presence + narrows, so every round-trip comparison
       // below is UNCONDITIONAL (no `if (orig)` guard that could silently skip an
       // assertion — the property is "every block round-trips exactly").
-      const origRoot = requireBlock(getBlock(state, rootId));
-      const origP1 = requireBlock(getBlock(state, p1));
-      const origP2 = requireBlock(getBlock(state, p2));
-      const origEmbedRoot = requireBlock(getEmbedContent(state, embedRoot));
-      const origEmbedPara = requireBlock(getEmbedContent(state, embedPara));
-      const origTmplRoot = requireBlock(getTemplateContent(state, tmplRoot));
-      const origTmplPara = requireBlock(getTemplateContent(state, tmplPara));
+      const origRoot = requireBlock(getBlock(document, rootId));
+      const origP1 = requireBlock(getBlock(document, p1));
+      const origP2 = requireBlock(getBlock(document, p2));
+      const origEmbedRoot = requireBlock(getEmbedContent(document, embedRoot));
+      const origEmbedPara = requireBlock(getEmbedContent(document, embedPara));
+      const origTmplRoot = requireBlock(getTemplateContent(document, tmplRoot));
+      const origTmplPara = requireBlock(getTemplateContent(document, tmplPara));
 
-      const reg = createDefaultSerializerRegistry();
-      const bytes = serializeDocument(state, BINARY_FORMAT, reg);
+      const reg = createDefaultSerializerRegistry({ blockKindResolver: TEST_RESOLVER });
+      const bytes = serializeDocument(document, BINARY_FORMAT, reg);
       expect(bytes).toBeInstanceOf(Uint8Array);
 
-      const state2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
-      expect(state2.rootId).toBe(state.rootId);
+      const document2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
+      expect(document2.rootId).toBe(document.rootId);
 
-      expectBlockEqual(getBlock(state2, rootId), origRoot);
-      expectBlockEqual(getBlock(state2, p1), origP1);
-      expectBlockEqual(getBlock(state2, p2), origP2);
+      expectBlockEqual(getBlock(document2, rootId), origRoot);
+      expectBlockEqual(getBlock(document2, p1), origP1);
+      expectBlockEqual(getBlock(document2, p2), origP2);
 
       // #529: the inline-image embed survives binary round-trip — embedType +
       // properties intact. (expectBlockEqual above already deep-compares
       // inlineContent; this pins the inline-image case explicitly.)
-      const p1After = requireBlock(getBlock(state2, p1));
+      const p1After = requireBlock(getBlock(document2, p1));
       const inlineImage = p1After.inlineContent?.items.find(
         (item): item is Extract<InlineItem, { kind: "embed" }> =>
           item.kind === "embed" && item.embedType === INLINE_IMAGE_EMBED_TYPE,
@@ -262,10 +263,10 @@ describe("serialize-document", () => {
         height: 30,
         alt: "a",
       });
-      expectBlockEqual(getEmbedContent(state2, embedRoot), origEmbedRoot);
-      expectBlockEqual(getEmbedContent(state2, embedPara), origEmbedPara);
-      expectBlockEqual(getTemplateContent(state2, tmplRoot), origTmplRoot);
-      expectBlockEqual(getTemplateContent(state2, tmplPara), origTmplPara);
+      expectBlockEqual(getEmbedContent(document2, embedRoot), origEmbedRoot);
+      expectBlockEqual(getEmbedContent(document2, embedPara), origEmbedPara);
+      expectBlockEqual(getTemplateContent(document2, tmplRoot), origTmplRoot);
+      expectBlockEqual(getTemplateContent(document2, tmplPara), origTmplPara);
     });
 
     it("round-trips listDefs losslessly", () => {
@@ -303,14 +304,14 @@ describe("serialize-document", () => {
           ],
         },
       };
-      const state = buildStateWithListDefs({ rootId, blocks, listDefs });
+      const document = buildDocumentWithListDefs({ resolver: TEST_RESOLVER, rootId, blocks, listDefs });
 
-      const reg = createDefaultSerializerRegistry();
-      const bytes = serializeDocument(state, BINARY_FORMAT, reg);
-      const state2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
+      const reg = createDefaultSerializerRegistry({ blockKindResolver: TEST_RESOLVER });
+      const bytes = serializeDocument(document, BINARY_FORMAT, reg);
+      const document2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
 
-      const origDefs = getListDefsForState(state);
-      const newDefs = getListDefsForState(state2);
+      const origDefs = getListDefsForDocument(document);
+      const newDefs = getListDefsForDocument(document2);
       expect([...newDefs.entries()]).toEqual([...origDefs.entries()]);
       expect(newDefs.get("list-1")).toEqual(listDefs["list-1"]);
     });
@@ -346,22 +347,22 @@ describe("serialize-document", () => {
           inlineContent: { items: [{ kind: "text", text: "hello world", attrs: {} }] },
         },
       ];
-      const base = buildStateFromBlocks({ rootId, blocks });
-      const state = addComment(
+      const base = buildDocumentFromBlocks({ resolver: TEST_RESOLVER, rootId, blocks });
+      const document = addComment(
         base,
         createSpan(createPosition(para, 6), createPosition(para, 11)),
         { id: "cm-1" as CommentId, author: "alice", body: "note", createdAt: 42 },
-      ).state;
+      ).document;
 
-      const origComments = getComments(state);
+      const origComments = getComments(document);
       expect(origComments.length).toBe(1);
 
-      const reg = createDefaultSerializerRegistry();
-      const bytes = serializeDocument(state, BINARY_FORMAT, reg);
-      const state2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
+      const reg = createDefaultSerializerRegistry({ blockKindResolver: TEST_RESOLVER });
+      const bytes = serializeDocument(document, BINARY_FORMAT, reg);
+      const document2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
 
       // The record survives (author/body/createdAt/resolved + empty replies).
-      const newComments = getComments(state2);
+      const newComments = getComments(document2);
       expect(newComments.length).toBe(1);
       expect(nth(newComments, 0, "comment").author).toBe("alice");
       expect(nth(newComments, 0, "comment").body).toBe("note");
@@ -372,15 +373,15 @@ describe("serialize-document", () => {
       // proving both `comment-start`/`comment-end` embeds round-tripped.
       expect(nth(newComments, 0, "comment").range.orphaned).toBe(false);
       expect(nth(newComments, 0, "comment").range).toEqual(nth(origComments, 0, "comment").range);
-      expect(buildCommentRangeIndex(state2).get("cm-1" as CommentId)?.orphaned).toBe(false);
+      expect(buildCommentRangeIndex(document2).get("cm-1" as CommentId)?.orphaned).toBe(false);
     });
 
-    it("round-trips a suggestion losslessly (record + tagged TextItem + break embed)", () => {
-      // A doc carrying a change-tracking suggestion: a `SuggestionRecord` in the
+    it("round-trips a suggestion losslessly (record + tagged TextItem + break tag)", () => {
+      // A doc carrying change-tracking suggestions: `SuggestionRecord`s in the
       // 6th `suggestions` side-table, a TextItem tagged with
-      // `insertionSuggestionId`, AND a `block-join-suggestion` zero-width embed.
-      // The binary serializer captures the WHOLE Y.Doc, so all three survive
-      // encode→decode with no new serializer code.
+      // `insertionSuggestionId`, AND a paragraph-split boundary TAG on a block's
+      // registry entry. The binary serializer captures the WHOLE Y.Doc, so all
+      // survive encode→decode with no new serializer code.
       const rootId = ID("s-root");
       const para = ID("s-para");
       const record: SuggestionRecord = {
@@ -418,46 +419,47 @@ describe("serialize-document", () => {
                 text: "added",
                 attrs: { [INSERTION_SUGGESTION_ATTR]: record.id },
               },
-              {
-                kind: "embed",
-                embedType: BLOCK_JOIN_SUGGESTION_EMBED_TYPE,
-                attrs: {},
-                properties: { suggestionId: record.id },
-              },
+              { kind: "text", text: " tail", attrs: {} },
             ],
           },
         },
       ];
-      const base = buildStateFromBlocks({ rootId, blocks });
+      const base = buildDocumentFromBlocks({ resolver: TEST_RESOLVER, rootId, blocks });
       // Side-table-only write surfaces state.rootId (the comments/listDefs
       // precedent) so applyOperation advances state.
-      const state = applyOperation(base, (doc) => {
+      const withRecord = applyOperation(base, (doc) => {
         writeSuggestionRecordInTx(doc, record);
         return new Set<BlockId>([base.rootId]);
-      }).state;
+      }).document;
+      const splitRecord: SuggestionRecord = { id: "sg-2" as SuggestionId, kind: "insertion", author: "bob", createdAt: 100 };
+      const split = splitWithSuggestion(withRecord, createPosition(para, 10), createTestAllocator("t"), splitRecord);
+      const document = split.document;
 
-      const reg = createDefaultSerializerRegistry();
-      const bytes = serializeDocument(state, BINARY_FORMAT, reg);
-      const state2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
+      const reg = createDefaultSerializerRegistry({ blockKindResolver: TEST_RESOLVER });
+      const bytes = serializeDocument(document, BINARY_FORMAT, reg);
+      const document2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
 
       // The side-table record survives.
-      const doc2 = state2[STATE_INTERNAL].doc;
+      const doc2 = document2[DOCUMENT_INTERNAL].doc;
       expect(readSuggestionRecord(doc2, record.id)).toEqual(record);
+      expect(readSuggestionRecord(doc2, splitRecord.id)).toEqual(splitRecord);
 
-      // The tagged TextItem AND the break embed survive (the whole paragraph
-      // round-trips, incl. the suggestion attr and the embed properties).
-      const origPara = requireBlock(getBlock(state, para));
-      expectBlockEqual(getBlock(state2, para), origPara);
+      // The tagged TextItem survives (the whole paragraph round-trips, incl. the
+      // suggestion attr), and the split's tail keeps its boundary tag.
+      const origPara = requireBlock(getBlock(document, para));
+      expectBlockEqual(getBlock(document2, para), origPara);
+      expectBlockEqual(getBlock(document2, split.newBlockId), requireBlock(getBlock(document, split.newBlockId)));
+      expect(getBlock(document2, split.newBlockId)?.breakSuggestion).toEqual({ insertionId: splitRecord.id });
     });
 
     it("round-trips an empty document (rootId + root block preserved)", () => {
-      const state = createEmptyDocument();
-      const reg = createDefaultSerializerRegistry();
-      const bytes = serializeDocument(state, BINARY_FORMAT, reg);
-      const state2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
+      const document = createEmptyDocument({ resolver: TEST_RESOLVER });
+      const reg = createDefaultSerializerRegistry({ blockKindResolver: TEST_RESOLVER });
+      const bytes = serializeDocument(document, BINARY_FORMAT, reg);
+      const document2 = deserializeDocument(bytes, BINARY_FORMAT, reg);
 
-      expect(state2.rootId).toBe(state.rootId);
-      const root = getBlock(state2, state.rootId);
+      expect(document2.rootId).toBe(document.rootId);
+      const root = getBlock(document2, document.rootId);
       expect(root).not.toBeNull();
       expect(root?.type).toBe("document");
     });
@@ -465,7 +467,7 @@ describe("serialize-document", () => {
 
   describe("registry", () => {
     it("createDefaultSerializerRegistry pre-registers the binary serializer", () => {
-      const reg = createDefaultSerializerRegistry();
+      const reg = createDefaultSerializerRegistry({ blockKindResolver: TEST_RESOLVER });
       expect(reg.has(BINARY_FORMAT)).toBe(true);
       expect(reg.get(BINARY_FORMAT)?.format).toBe(BINARY_FORMAT);
     });
@@ -481,7 +483,7 @@ describe("serialize-document", () => {
       const fake: DocumentSerializer = {
         format: "fake-format",
         encode: () => "fake",
-        decode: () => createEmptyDocument(),
+        decode: () => createEmptyDocument({ resolver: TEST_RESOLVER }),
       };
       expect(reg.has("fake-format")).toBe(false);
       reg.register(fake);
@@ -493,8 +495,8 @@ describe("serialize-document", () => {
   describe("error paths", () => {
     it("serializeDocument throws UnknownSerializerFormatError for an unregistered format", () => {
       const reg = createSerializerRegistry();
-      const state = createEmptyDocument();
-      expect(() => serializeDocument(state, "no-such-format", reg)).toThrow(
+      const document = createEmptyDocument({ resolver: TEST_RESOLVER });
+      expect(() => serializeDocument(document, "no-such-format", reg)).toThrow(
         UnknownSerializerFormatError,
       );
     });
@@ -507,7 +509,7 @@ describe("serialize-document", () => {
     });
 
     it("binary decode throws MalformedDocumentError when the decoded doc has no rootId", () => {
-      const reg = createDefaultSerializerRegistry();
+      const reg = createDefaultSerializerRegistry({ blockKindResolver: TEST_RESOLVER });
       // A bare Y.Doc has no meta.rootId seeded. Its update applies cleanly but
       // carries no rootId — the specific MalformedDocument path the code owns.
       const empty = new Y.Doc();
@@ -520,7 +522,7 @@ describe("serialize-document", () => {
 
   describe("binary serializer factory", () => {
     it("exposes the stable BINARY_FORMAT id", () => {
-      const s = createBinaryDocumentSerializer();
+      const s = createBinaryDocumentSerializer({ blockKindResolver: TEST_RESOLVER });
       expect(s.format).toBe(BINARY_FORMAT);
       expect(BINARY_FORMAT).toBe("taleweaver-binary");
     });

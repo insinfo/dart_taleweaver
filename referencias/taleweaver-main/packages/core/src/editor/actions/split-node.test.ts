@@ -7,17 +7,17 @@
  * Normal. The follow-on applies ONLY to the new (empty) block created by Enter
  * at the END; a mid-text split keeps both halves as the heading.
  */
+import { finalSectionOf } from "../../test-utils/document-builders";
 import { describe, it, expect } from "vitest";
 import {
-  createInitialEditorState,
-  reduceEditor,
+  createEditor,
   createDefaultComponentRegistry,
   createDefaultAttrRegistry,
   getBlock,
   createPosition,
   createSpan,
   type EditorConfig,
-  type EditorState,
+  type Editor,
   type BlockId,
 } from "../../index";
 
@@ -29,18 +29,18 @@ function makeConfig(): EditorConfig {
   };
 }
 
-function firstBlockId(editor: EditorState): BlockId {
-  const root = getBlock(editor.state, editor.state.rootId);
+function firstBlockId(editor: Editor): BlockId {
+  const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
   if (root === null || root.firstChildId === null) {
     throw new Error("test setup: no first child");
   }
   return root.firstChildId;
 }
 
-function typeString(editor: EditorState, text: string, config: EditorConfig): EditorState {
+function typeString(editor: Editor, text: string): Editor {
   let cur = editor;
   for (const ch of text) {
-    cur = reduceEditor(cur, { type: "INSERT_TEXT", text: ch }, config);
+    cur.dispatch({ type: "INSERT_TEXT", text: ch });
   }
   return cur;
 }
@@ -48,75 +48,115 @@ function typeString(editor: EditorState, text: string, config: EditorConfig): Ed
 describe("SPLIT_NODE — follow-on block type (Enter at end of heading)", () => {
   it("Enter at the END of a heading creates a paragraph; the heading keeps its type + level", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
+    let editor = createEditor(config);
     const headingId = firstBlockId(editor);
 
-    editor = reduceEditor(
-      editor,
-      { type: "SET_BLOCK_TYPE", blockType: "heading", properties: { level: 1 } },
-      config,
-    );
-    editor = typeString(editor, "Title", config);
+    editor.dispatch({ type: "SET_BLOCK_TYPE", blockType: "heading", properties: { level: 1 } });
+    editor = typeString(editor, "Title");
     // Cursor is at the end (offset 5) after typing.
-    expect(getBlock(editor.state, headingId)?.type).toBe("heading");
+    expect(getBlock(editor.document, headingId)?.type).toBe("heading");
 
-    editor = reduceEditor(editor, { type: "SPLIT_NODE" }, config);
+    editor.dispatch({ type: "SPLIT_NODE" });
 
-    // Original block: still a heading, level intact, content intact.
-    const original = getBlock(editor.state, headingId);
-    expect(original?.type).toBe("heading");
-    expect(original?.attrs).toEqual({ level: 1 });
-
-    // New block: a paragraph with NO inherited heading attrs.
-    const newId = original?.nextSiblingId ?? null;
-    expect(newId).not.toBeNull();
-    const created = getBlock(editor.state, newId as BlockId);
+    // (Word) the split's HEAD [0, k) is the new block; the caret's
+    // block keeps the tail + its ¶. So the heading text now lives in the new head
+    // (type + level intact) and the original id is the new, empty Normal paragraph.
+    const created = getBlock(editor.document, headingId);
     expect(created?.type).toBe("paragraph");
     expect(created?.attrs).toEqual({});
+    const headId = created?.prevSiblingId ?? null;
+    expect(headId).not.toBeNull();
+    const head = getBlock(editor.document, headId as BlockId);
+    expect(head?.type).toBe("heading");
+    expect(head?.attrs).toEqual({ level: 1 });
 
     // Cursor lands at the start of the new paragraph.
-    expect(editor.selection.focus).toEqual(createPosition(newId as BlockId, 0));
+    expect(editor.selection.focus).toEqual(createPosition(headingId, 0));
   });
 
   it("Enter in the MIDDLE of a heading keeps BOTH halves as heading", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
+    let editor = createEditor(config);
     const headingId = firstBlockId(editor);
 
-    editor = reduceEditor(
-      editor,
-      { type: "SET_BLOCK_TYPE", blockType: "heading", properties: { level: 2 } },
-      config,
-    );
-    editor = typeString(editor, "Title", config);
+    editor.dispatch({ type: "SET_BLOCK_TYPE", blockType: "heading", properties: { level: 2 } });
+    editor = typeString(editor, "Title");
     // Move the cursor into the middle (offset 2).
-    editor = {
-      ...editor,
-      selection: createSpan(createPosition(headingId, 2), createPosition(headingId, 2)),
-    };
+    editor.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(headingId, 2), createPosition(headingId, 2)) });
 
-    editor = reduceEditor(editor, { type: "SPLIT_NODE" }, config);
+    editor.dispatch({ type: "SPLIT_NODE" });
 
-    const original = getBlock(editor.state, headingId);
-    expect(original?.type).toBe("heading");
-    const newId = original?.nextSiblingId as BlockId;
-    const created = getBlock(editor.state, newId);
-    // Mid-split: the follow-on type does NOT apply — both stay heading.
-    expect(created?.type).toBe("heading");
-    expect(created?.attrs).toEqual({ level: 2 });
+    // Mid-split: the follow-on type does NOT apply — both halves stay heading
+    // (the head [0, 2) is the new block).
+    const tail = getBlock(editor.document, headingId);
+    expect(tail?.type).toBe("heading");
+    expect(tail?.attrs).toEqual({ level: 2 });
+    const headId = tail?.prevSiblingId ?? null;
+    expect(headId).not.toBeNull();
+    const head = getBlock(editor.document, headId as BlockId);
+    expect(head?.type).toBe("heading");
+    expect(head?.attrs).toEqual({ level: 2 });
   });
 
   it("Enter at the END of a paragraph creates a paragraph (no follow-on; unchanged)", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
+    let editor = createEditor(config);
     const paragraphId = firstBlockId(editor);
 
-    editor = typeString(editor, "hello", config);
-    editor = reduceEditor(editor, { type: "SPLIT_NODE" }, config);
+    editor = typeString(editor, "hello");
+    editor.dispatch({ type: "SPLIT_NODE" });
 
-    const original = getBlock(editor.state, paragraphId);
-    expect(original?.type).toBe("paragraph");
-    const created = getBlock(editor.state, original?.nextSiblingId as BlockId);
-    expect(created?.type).toBe("paragraph");
+    const tail = getBlock(editor.document, paragraphId);
+    expect(tail?.type).toBe("paragraph");
+    const headId = tail?.prevSiblingId ?? null;
+    expect(headId).not.toBeNull();
+    expect(getBlock(editor.document, headId as BlockId)?.type).toBe("paragraph");
+  });
+});
+
+describe("SPLIT_NODE — the head's ¶ character props", () => {
+  it("Enter mid bold text: the new head's markAttrs carry the inclusive props at the caret (the registry reaches the split)", () => {
+    const config = makeConfig();
+    let editor = createEditor(config);
+    const pId = firstBlockId(editor);
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    editor = typeString(editor, "abcd");
+    editor.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(pId, 2), createPosition(pId, 2)) });
+
+    editor.dispatch({ type: "SPLIT_NODE" });
+
+    const headId = getBlock(editor.document, pId)?.prevSiblingId ?? null;
+    expect(headId).not.toBeNull();
+    expect(getBlock(editor.document, headId as BlockId)?.markAttrs).toEqual({ bold: true });
+  });
+});
+
+describe("splits made by other actions write the head's ¶ character props too", () => {
+  function boldAbcd(config: EditorConfig): { editor: Editor; pId: BlockId } {
+    let editor = createEditor(config);
+    const pId = firstBlockId(editor);
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    editor = typeString(editor, "abcd");
+    editor.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(pId, 2), createPosition(pId, 2)) });
+    return { editor, pId };
+  }
+
+  it("SECTION_BREAK mid bold text", () => {
+    const config = makeConfig();
+    const { editor, pId } = boldAbcd(config);
+    editor.dispatch({ type: "SECTION_BREAK" });
+    const sectionA = getBlock(editor.document, editor.document.rootId)?.firstChildId ?? null;
+    const headId = sectionA === null ? null : (getBlock(editor.document, sectionA)?.lastChildId ?? null);
+    expect(headId).not.toBe(pId);
+    expect(getBlock(editor.document, headId as BlockId)?.markAttrs).toEqual({ bold: true });
+  });
+
+  it("INSERT_TABLE mid bold text", () => {
+    const config = makeConfig();
+    const { editor, pId } = boldAbcd(config);
+    editor.dispatch({ type: "INSERT_TABLE", rows: 1, cols: 1 });
+    const tableId = getBlock(editor.document, pId)?.prevSiblingId ?? null;
+    const headId = tableId === null ? null : (getBlock(editor.document, tableId)?.prevSiblingId ?? null);
+    expect(getBlock(editor.document, headId as BlockId)?.markAttrs).toEqual({ bold: true });
   });
 });

@@ -1,12 +1,12 @@
-import type { State } from "../state";
-import { getBlock } from "../state";
+import type { Document } from "../document";
+import { getBlock } from "../document";
 import type { BlockId } from "../block-id";
 import type { ReadonlyAttrs } from "../attrs";
 import type { TableGrid } from "../table-grid-core";
 
 /**
- * Pure validators for the `headerRowCount` table attr (repeating-header rows,
- * #487). Kept separate from the `setTableHeaderRows` op so they are unit-testable
+ * Pure validators for the `headerRowCount` table attr (repeating-header rows).
+ * Kept separate from the `setTableHeaderRows` op so they are unit-testable
  * in isolation against synthetic grids.
  *
  * The `headerRowCount` attr names the first `N` contiguous rows as repeating
@@ -14,9 +14,9 @@ import type { TableGrid } from "../table-grid-core";
  * the table spans. Two invariants live here:
  *   - the CLEAN-CUT invariant (`largestCleanHeaderCount`): no merged cell may
  *     originate in a header row and span past the header boundary into a body
- *     row, so the repeated header is a self-contained sub-grid (spec §3);
+ *     row, so the repeated header is a self-contained sub-grid;
  *   - the row-edit ADJUSTMENT (`adjustHeaderRowCount`): an insert/delete row keeps
- *     `headerRowCount` naming the leading contiguous block (spec §7.1).
+ *     `headerRowCount` naming the leading contiguous block.
  */
 
 /**
@@ -50,7 +50,7 @@ export type RowEditOp = "insert" | "delete";
 
 /**
  * Re-derive `headerRowCount` after a row insert/delete so it keeps naming the
- * leading contiguous block (spec §7.1). `rowIndex` is the grid row the edit
+ * leading contiguous block. `rowIndex` is the grid row the edit
  * targets (the inserted row's destination index, or the deleted row's index).
  *
  *   - DELETE at `r < count`  → `count − 1` (a header row was removed; deleting the
@@ -78,7 +78,7 @@ export function adjustHeaderRowCount(count: number, op: RowEditOp, rowIndex: num
  * Compute the table's new attrs bag after a row insert/delete at grid row
  * `rowIndex` keeps `headerRowCount` naming the leading contiguous block, or `null`
  * when the count is unchanged (so the caller writes nothing). Reads the table's
- * current `headerRowCount` from the PRE-mutation `state` (absent ⇒ 0); the
+ * current `headerRowCount` from the PRE-mutation `document` (absent ⇒ 0); the
  * §7.1 by-construction proof means no clean-cut re-validation is needed.
  *
  * Returns the FULL replace-bag (`headerRowCount` spliced in, or the key dropped
@@ -86,12 +86,12 @@ export function adjustHeaderRowCount(count: number, op: RowEditOp, rowIndex: num
  * table ops compute their `columnWidths` attr the same plan-time way.
  */
 export function headerRowAttrsAfterRowEdit(
-  state: State,
+  document: Document,
   tableId: BlockId,
   op: RowEditOp,
   rowIndex: number,
 ): ReadonlyAttrs | null {
-  const table = getBlock(state, tableId);
+  const table = getBlock(document, tableId);
   if (table === null) return null;
   const current = readHeaderRowCount(table.attrs);
   const next = adjustHeaderRowCount(current, op, rowIndex);

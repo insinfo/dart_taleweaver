@@ -23,7 +23,10 @@ void main() {
         inlineSize: 100);
     final page =
         paginateBlock(block: block, config: const PrintLayoutConfig()).single;
-    final position = hitTestPage(page, 25, 5);
+    // Page-relative contract: the body content box starts at the page
+    // margins (default 72pt), not at the sheet origin.
+    const margin = 72.0;
+    final position = hitTestPage(page, margin + 25, margin + 5);
     expect(position!.blockId, const BlockId('p'));
     expect(position.offset, 3);
   });
@@ -386,7 +389,8 @@ void main() {
     final caret = caretRectForPosition(
         page, const Position(blockId: BlockId('p'), offset: 2));
     expect(caret, isNotNull);
-    expect(caret!.x, 20);
+    // Content starts at the default 72pt left margin.
+    expect(caret!.x, 72 + 20);
     expect(caret.height, 20);
   });
 
@@ -599,7 +603,8 @@ void main() {
     expect(before, isNotNull);
     expect(after, isNotNull);
     expect(after!.y, greaterThan(before!.y));
-    expect(after.x, 0);
+    // The wrapped line starts at the content box's left edge (72pt margin).
+    expect(after.x, 72);
   });
 
   test('image hit-test traverses nested print boxes', () {

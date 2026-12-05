@@ -8,7 +8,10 @@ import '../block_id.dart';
 import '../block_position.dart';
 import '../block_schema.dart';
 import '../block_traversal.dart';
+import '../break_suggestions.dart';
+import '../break_tags.dart';
 import '../state.dart';
+import '../suggestions.dart';
 import '../tw_doc.dart';
 import 'reparent_children.dart';
 
@@ -56,6 +59,85 @@ SectionBreakResult applySectionBreak(
       : plan.boundary;
 
   return SectionBreakResult(result, newCursorBlockId);
+}
+
+/// Insert a tracked section break at [cursor] in one transaction: applies the
+/// same structural split as [applySectionBreak], tags the section-end block's
+/// `Block.breakSuggestion.insertionId` with [input.id], and writes an
+/// `insertion` [SuggestionRecord].
+SectionBreakResult applySectionBreakAsSuggestion(
+  State state,
+  Position cursor,
+  IdAllocator allocator,
+  SuggestionMintInput input,
+) {
+  final plan = buildSectionBreakPlan(state, cursor, allocator);
+
+  if (plan == null) {
+    return SectionBreakResult(
+      OperationResult(state: state, dirtyIds: const {}),
+      cursor.blockId,
+    );
+  }
+
+  final result = applyOperation(state, (doc) {
+    applySectionBreakInTx(doc, plan);
+
+    // Find the section ending right before the break:
+    // - implicit: plan.sectionIds.first (section A holding `before`)
+    // - explicit: prevSiblingId of plan.sectionIds.first (original section S)
+    final String? prevSectionIdRaw;
+    if (plan.kind == 'implicit') {
+      prevSectionIdRaw = plan.sectionIds.first.value;
+    } else {
+      final newSectionMap = doc.getBlockMap(plan.sectionIds.first.value);
+      prevSectionIdRaw = newSectionMap?[BlockFields.prevSiblingId] as String?;
+    }
+
+    if (prevSectionIdRaw != null) {
+      final ownerId = _lastLeafInDoc(doc, prevSectionIdRaw);
+      if (ownerId != null) {
+        writeBreakTagInTx(doc, ownerId, insertionTagKey, input.id);
+      }
+    }
+
+    writeSuggestionRecordInTx(
+      doc,
+      SuggestionRecord(
+        id: input.id,
+        kind: 'insertion',
+        author: input.author,
+        createdAt: input.createdAt,
+        order: input.order,
+        groupId: input.groupId,
+        metadata: input.metadata,
+      ),
+    );
+  });
+
+  final boundaryBlock = getBlock(result.state, plan.boundary);
+  final newCursorBlockId = boundaryBlock != null
+      ? firstLeafBlock(result.state, boundaryBlock).id
+      : plan.boundary;
+
+  return SectionBreakResult(result, newCursorBlockId);
+}
+
+BlockId? _lastLeafInDoc(TwDoc doc, String startId) {
+  String? current = startId;
+  for (var guard = 0;
+      guard < doc.blocks.length + 1 && current != null;
+      guard++) {
+    final map = doc.getBlockMap(current);
+    if (map == null) return null;
+    final lastChild = map[BlockFields.lastChildId];
+    if (lastChild is String) {
+      current = lastChild;
+      continue;
+    }
+    return BlockId(current);
+  }
+  return null;
 }
 
 SectionBreakPlan? buildSectionBreakPlan(

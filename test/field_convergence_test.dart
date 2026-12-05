@@ -72,4 +72,31 @@ void main() {
     expect(fields.single.embedKey, 'header/inline/0');
     expect(fields.single.reservedWidth, 12);
   });
+
+  test('collects page-mode cross-reference placeholders too (TS parity)', () {
+    ElementBox atom(String key, LayoutBoxMetadata md) => ElementBox(
+        key: key, style: const Style(), metadata: md, children: const []);
+    final tree = ElementBox(
+      key: 'root',
+      style: const Style(),
+      metadata: null,
+      children: [
+        atom(
+            'p/inline/0',
+            const LayoutBoxMetadata(
+                embedType: 'cross-reference', refMode: 'page', targetId: 't')),
+        atom(
+            'p/inline/1',
+            const LayoutBoxMetadata(
+                embedType: 'cross-reference',
+                refMode: 'number',
+                targetId: 't')),
+        atom(
+            'p/inline/2',
+            const LayoutBoxMetadata(
+                embedType: 'cross-reference', refMode: 'page')),
+      ],
+    );
+    expect(collectPageFields(tree).map((f) => f.embedKey), ['p/inline/0']);
+  });
 }

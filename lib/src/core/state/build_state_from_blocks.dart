@@ -37,9 +37,7 @@ class BuildStateFromBlocksArgs {
 State buildStateFromBlocks(BuildStateFromBlocksArgs args) {
   final doc = TwDoc.create(rootId: args.rootId);
 
-  doc.transact(() {
-    for (final block in args.blocks) {
-      doc.setBlockMap(block.id.value, {
+  Map<String, dynamic> encodeBlock(Block block) => {
         BlockFields.type: block.type,
         BlockFields.attrs: Map<String, dynamic>.of(block.attrs),
         if (block.parentId != null) BlockFields.parentId: block.parentId!.value,
@@ -53,48 +51,26 @@ State buildStateFromBlocks(BuildStateFromBlocksArgs args) {
           BlockFields.lastChildId: block.lastChildId!.value,
         if (block.inlineContent != null)
           BlockFields.inlineContent: block.inlineContent!,
-      });
+        if (block.breakSuggestion != null && !block.breakSuggestion!.isEmpty)
+          BlockFields.breakSuggestion: block.breakSuggestion!,
+        if (block.markAttrs != null && block.markAttrs!.isNotEmpty)
+          BlockFields.markAttrs: Map<String, dynamic>.of(block.markAttrs!),
+      };
+
+  doc.transact(() {
+    for (final block in args.blocks) {
+      doc.setBlockMap(block.id.value, encodeBlock(block));
     }
 
     if (args.embedContents != null) {
       for (final block in args.embedContents!) {
-        doc.setEmbedContentMap(block.id.value, {
-          BlockFields.type: block.type,
-          BlockFields.attrs: Map<String, dynamic>.of(block.attrs),
-          if (block.parentId != null)
-            BlockFields.parentId: block.parentId!.value,
-          if (block.prevSiblingId != null)
-            BlockFields.prevSiblingId: block.prevSiblingId!.value,
-          if (block.nextSiblingId != null)
-            BlockFields.nextSiblingId: block.nextSiblingId!.value,
-          if (block.firstChildId != null)
-            BlockFields.firstChildId: block.firstChildId!.value,
-          if (block.lastChildId != null)
-            BlockFields.lastChildId: block.lastChildId!.value,
-          if (block.inlineContent != null)
-            BlockFields.inlineContent: block.inlineContent!,
-        });
+        doc.setEmbedContentMap(block.id.value, encodeBlock(block));
       }
     }
 
     if (args.templateContents != null) {
       for (final block in args.templateContents!) {
-        doc.setTemplateContentMap(block.id.value, {
-          BlockFields.type: block.type,
-          BlockFields.attrs: Map<String, dynamic>.of(block.attrs),
-          if (block.parentId != null)
-            BlockFields.parentId: block.parentId!.value,
-          if (block.prevSiblingId != null)
-            BlockFields.prevSiblingId: block.prevSiblingId!.value,
-          if (block.nextSiblingId != null)
-            BlockFields.nextSiblingId: block.nextSiblingId!.value,
-          if (block.firstChildId != null)
-            BlockFields.firstChildId: block.firstChildId!.value,
-          if (block.lastChildId != null)
-            BlockFields.lastChildId: block.lastChildId!.value,
-          if (block.inlineContent != null)
-            BlockFields.inlineContent: block.inlineContent!,
-        });
+        doc.setTemplateContentMap(block.id.value, encodeBlock(block));
       }
     }
 
@@ -133,13 +109,7 @@ State buildStateFromBlocks(BuildStateFromBlocksArgs args) {
 
     if (args.suggestions != null) {
       for (final record in args.suggestions!) {
-        doc.suggestions[record.id.value] = {
-          'kind': record.kind,
-          'author': record.author,
-          'createdAt': record.createdAt,
-          if (record.proposedAttrs != null)
-            'proposedAttrs': Map<String, dynamic>.of(record.proposedAttrs!),
-        };
+        doc.suggestions[record.id.value] = record.toJson();
       }
     }
   });

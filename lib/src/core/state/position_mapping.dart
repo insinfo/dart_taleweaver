@@ -1,0 +1,581 @@
+/// Position mapping across state transitions (`prev → next`) using `peekBlock`
+/// and Myers / common-prefix-suffix diffing.
+///
+/// Port of `state/position-mapping.ts`.
+library;
+
+import 'dart:math' as math;
+
+import 'block.dart';
+import 'block_id.dart';
+import 'block_position.dart';
+import 'inline_content.dart';
+import 'state.dart';
+
+/// Which side an ambiguous position sticks to on insertion at that offset or
+/// replacement of surrounding content: `-1` stays before, `1` moves after.
+enum Assoc {
+  before(-1),
+  after(1);
+
+  final int value;
+  const Assoc(this.value);
+}
+
+/// Result of mapping a single [Position] across a transition.
+class MappedPosition {
+  final Position? position;
+  final bool deleted;
+
+  const MappedPosition({required this.position, required this.deleted});
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MappedPosition &&
+          position == other.position &&
+          deleted == other.deleted;
+
+  @override
+  int get hashCode => Object.hash(position, deleted);
+
+  @override
+  String toString() => 'MappedPosition(position: $position, deleted: $deleted)';
+}
+
+/// Maps positions across one state transition (`prev → next`).
+abstract class PositionMapping {
+  bool get identity;
+  Set<BlockId>? get dirty;
+
+  MappedPosition map(Position position, [Assoc assoc = Assoc.after]);
+  bool touches(Position from, Position to);
+  bool restructured(BlockId id);
+}
+
+class _IdentityMapping implements PositionMapping {
+  const _IdentityMapping();
+
+  @override
+  bool get identity => true;
+
+  @override
+  Set<BlockId>? get dirty => const <BlockId>{};
+
+  @override
+  MappedPosition map(Position position, [Assoc assoc = Assoc.after]) =>
+      MappedPosition(position: position, deleted: false);
+
+  @override
+  bool touches(Position from, Position to) => false;
+
+  @override
+  bool restructured(BlockId id) => false;
+}
+
+class _UnknownMapping implements PositionMapping {
+  const _UnknownMapping();
+
+  @override
+  bool get identity => false;
+
+  @override
+  Set<BlockId>? get dirty => null;
+
+  @override
+  MappedPosition map(Position position, [Assoc assoc = Assoc.after]) =>
+      const MappedPosition(position: null, deleted: true);
+
+  @override
+  bool touches(Position from, Position to) => true;
+
+  @override
+  bool restructured(BlockId id) => true;
+}
+
+/// The identity mapping (no-op / selection-only transitions).
+const PositionMapping identityMapping = _IdentityMapping();
+
+/// Conservative mapping when the transition's changes are unknown.
+const PositionMapping unknownMapping = _UnknownMapping();
+
+// ---------------------------------------------------------------------------
+// Diff hunks & per-block mapping
+// ---------------------------------------------------------------------------
+
+/// A single edit hunk in prev→next coordinates: `[from, to)` replaced by
+/// length `inserted` starting at `nextFrom`.
+class _EditHunk {
+  final int from;
+  final int to;
+  final int nextFrom;
+  final int nextTo;
+
+  const _EditHunk({
+    required this.from,
+    required this.to,
+    required this.nextFrom,
+    required this.nextTo,
+  });
+
+  int get delta => (nextTo - nextFrom) - (to - from);
+}
+
+/// Flatten a block's inline content into a unit-aligned string of code units
+/// (each embed occupies 1 sentinel unit `\uFFFC` so offsets match Position offsets).
+String _unitString(Block block) {
+  final content = block.inlineContent;
+  if (content == null) return '';
+  final buf = StringBuffer();
+  for (final item in content.items) {
+    if (item is TextItem) {
+      buf.write(item.text);
+    } else {
+      buf.writeCharCode(0xFFFC);
+    }
+  }
+  return buf.toString();
+}
+
+/// Compute minimal edit hunks transforming [oldStr] into [newStr].
+///
+/// Uses O(N) common prefix/suffix trimming, then Myers diff (with a single
+/// replacement hunk fallback for very large diffs to keep worst-case fast).
+List<_EditHunk> _diffStrings(String oldStr, String newStr) {
+  if (oldStr == newStr) return const [];
+
+  var prefix = 0;
+  final minLen = math.min(oldStr.length, newStr.length);
+  while (prefix < minLen &&
+      oldStr.codeUnitAt(prefix) == newStr.codeUnitAt(prefix)) {
+    prefix++;
+  }
+
+  var oldEnd = oldStr.length;
+  var newEnd = newStr.length;
+  while (oldEnd > prefix &&
+      newEnd > prefix &&
+      oldStr.codeUnitAt(oldEnd - 1) == newStr.codeUnitAt(newEnd - 1)) {
+    oldEnd--;
+    newEnd--;
+  }
+
+  final aLen = oldEnd - prefix;
+  final bLen = newEnd - prefix;
+  if (aLen == 0 || bLen == 0) {
+    return [
+      _EditHunk(
+        from: prefix,
+        to: oldEnd,
+        nextFrom: prefix,
+        nextTo: newEnd,
+      ),
+    ];
+  }
+
+  // For modest middle regions, run Myers diff on code units for fine-grained hunks.
+  const maxMyersSum = 2048;
+  if (aLen + bLen <= maxMyersSum) {
+    final hunks = _myersHunks(oldStr, newStr, prefix, aLen, bLen);
+    if (hunks != null) return hunks;
+  }
+
+  // Fallback: single replacement hunk for the trimmed middle.
+  return [
+    _EditHunk(
+      from: prefix,
+      to: oldEnd,
+      nextFrom: prefix,
+      nextTo: newEnd,
+    ),
+  ];
+}
+
+List<_EditHunk>? _myersHunks(
+  String oldStr,
+  String newStr,
+  int offset,
+  int n,
+  int m,
+) {
+  final maxD = math.min(n + m, 256);
+  final vSize = 2 * maxD + 1;
+  final v = List<int>.filled(vSize, 0);
+  final trace = <List<int>>[];
+
+  var foundD = -1;
+  for (var d = 0; d <= maxD; d++) {
+    trace.add(List<int>.of(v));
+    for (var k = -d; k <= d; k += 2) {
+      int x;
+      if (k == -d || (k != d && v[k - 1 + maxD] < v[k + 1 + maxD])) {
+        x = v[k + 1 + maxD];
+      } else {
+        x = v[k - 1 + maxD] + 1;
+      }
+      var y = x - k;
+      while (x < n &&
+          y < m &&
+          oldStr.codeUnitAt(offset + x) == newStr.codeUnitAt(offset + y)) {
+        x++;
+        y++;
+      }
+      v[k + maxD] = x;
+      if (x >= n && y >= m) {
+        foundD = d;
+        break;
+      }
+    }
+    if (foundD >= 0) break;
+  }
+  if (foundD < 0) return null;
+
+  // Backtrack edit operations: (oldStart, oldEnd, newStart, newEnd).
+  final rawOps = <({int x0, int y0, int x1, int y1})>[];
+  var x = n;
+  var y = m;
+  for (var d = foundD; d > 0; d--) {
+    final prevV = trace[d];
+    final k = x - y;
+    int prevK;
+    if (k == -d || (k != d && prevV[k - 1 + maxD] < prevV[k + 1 + maxD])) {
+      prevK = k + 1;
+    } else {
+      prevK = k - 1;
+    }
+    final prevX = prevV[prevK + maxD];
+    final prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      x--;
+      y--;
+    }
+    rawOps.add((x0: prevX, y0: prevY, x1: x, y1: y));
+    x = prevX;
+    y = prevY;
+  }
+
+  // Reverse and coalesce adjacent edit ops into hunks.
+  final hunks = <_EditHunk>[];
+  for (var i = rawOps.length - 1; i >= 0; i--) {
+    final op = rawOps[i];
+    final f = offset + op.x0;
+    final t = offset + op.x1;
+    final nf = offset + op.y0;
+    final nt = offset + op.y1;
+    if (hunks.isNotEmpty && hunks.last.to == f && hunks.last.nextTo == nf) {
+      final prev = hunks.removeLast();
+      hunks.add(_EditHunk(
+        from: prev.from,
+        to: t,
+        nextFrom: prev.nextFrom,
+        nextTo: nt,
+      ));
+    } else {
+      hunks.add(_EditHunk(from: f, to: t, nextFrom: nf, nextTo: nt));
+    }
+  }
+  return hunks;
+}
+
+MappedPosition _mapOffsetThroughHunks(
+  BlockId blockId,
+  int offset,
+  List<_EditHunk> hunks,
+  Assoc assoc,
+) {
+  var shift = 0;
+  for (final h in hunks) {
+    if (offset < h.from) {
+      return MappedPosition(
+        position: Position(blockId: blockId, offset: offset + shift),
+        deleted: false,
+      );
+    }
+    if (offset == h.from && h.from == h.to) {
+      // Pure insertion at offset.
+      final mapped = assoc == Assoc.before ? h.nextFrom : h.nextTo;
+      return MappedPosition(
+        position: Position(blockId: blockId, offset: mapped),
+        deleted: false,
+      );
+    }
+    if (offset > h.from && offset < h.to) {
+      // Strictly inside deleted/replaced range.
+      final mapped = assoc == Assoc.before ? h.nextFrom : h.nextTo;
+      return MappedPosition(
+        position: Position(blockId: blockId, offset: mapped),
+        deleted: true,
+      );
+    }
+    if (offset == h.from && h.to > h.from) {
+      // Left edge of deletion/replacement.
+      final mapped = assoc == Assoc.before ? h.nextFrom : h.nextTo;
+      return MappedPosition(
+        position: Position(blockId: blockId, offset: mapped),
+        deleted: assoc == Assoc.after,
+      );
+    }
+    if (offset == h.to && h.to > h.from) {
+      // Right edge of deletion/replacement.
+      final mapped = h.nextTo;
+      return MappedPosition(
+        position: Position(blockId: blockId, offset: mapped),
+        deleted: assoc == Assoc.before,
+      );
+    }
+    shift += h.delta;
+  }
+  return MappedPosition(
+    position: Position(blockId: blockId, offset: offset + shift),
+    deleted: false,
+  );
+}
+
+bool _hunksTouch(List<_EditHunk> hunks, int from, int to) {
+  for (final h in hunks) {
+    // Pure insertion strictly inside (from, to).
+    if (h.from == h.to) {
+      if (h.from > from && h.from < to) return true;
+    } else {
+      // Deletion/replacement overlapping [from, to).
+      if (h.from < to && h.to > from) return true;
+    }
+  }
+  return false;
+}
+
+class _DiffPositionMapping implements PositionMapping {
+  final Set<BlockId> _dirty;
+  final Map<BlockId, List<_EditHunk>> _hunksByBlock;
+  final Map<BlockId, ({BlockId targetId, int baseOffset, int splitAt})> _splits;
+  final Set<BlockId> _restructured;
+  final Set<BlockId> _unknown;
+
+  _DiffPositionMapping({
+    required Set<BlockId> dirty,
+    required Map<BlockId, List<_EditHunk>> hunksByBlock,
+    required Map<BlockId, ({BlockId targetId, int baseOffset, int splitAt})>
+        splits,
+    required Set<BlockId> restructured,
+    required Set<BlockId> unknown,
+  })  : _dirty = dirty,
+        _hunksByBlock = hunksByBlock,
+        _splits = splits,
+        _restructured = restructured,
+        _unknown = unknown;
+
+  @override
+  bool get identity =>
+      _hunksByBlock.values.every((h) => h.isEmpty) &&
+      _splits.isEmpty &&
+      _restructured.isEmpty &&
+      _unknown.isEmpty;
+
+  @override
+  Set<BlockId>? get dirty => _dirty;
+
+  @override
+  MappedPosition map(Position position, [Assoc assoc = Assoc.after]) {
+    if (!_dirty.contains(position.blockId)) {
+      return MappedPosition(position: position, deleted: false);
+    }
+    if (_unknown.contains(position.blockId)) {
+      return const MappedPosition(position: null, deleted: true);
+    }
+    final split = _splits[position.blockId];
+    if (split != null) {
+      if (position.offset > split.splitAt ||
+          (position.offset == split.splitAt && assoc == Assoc.after)) {
+        return MappedPosition(
+          position: Position(
+            blockId: split.targetId,
+            offset: split.baseOffset + (position.offset - split.splitAt),
+          ),
+          deleted: false,
+        );
+      }
+      return MappedPosition(position: position, deleted: false);
+    }
+    if (_restructured.contains(position.blockId)) {
+      return const MappedPosition(position: null, deleted: true);
+    }
+    final hunks = _hunksByBlock[position.blockId];
+    if (hunks == null || hunks.isEmpty) {
+      return MappedPosition(position: position, deleted: false);
+    }
+    return _mapOffsetThroughHunks(
+        position.blockId, position.offset, hunks, assoc);
+  }
+
+  @override
+  bool touches(Position from, Position to) {
+    if (from.blockId == to.blockId) {
+      if (!_dirty.contains(from.blockId)) return false;
+      if (_unknown.contains(from.blockId) ||
+          _restructured.contains(from.blockId)) {
+        return true;
+      }
+      final split = _splits[from.blockId];
+      if (split != null) {
+        return split.splitAt > from.offset && split.splitAt < to.offset;
+      }
+      final hunks = _hunksByBlock[from.blockId];
+      return hunks != null && _hunksTouch(hunks, from.offset, to.offset);
+    }
+    // Cross-block range: conservative if any dirty block is restructured or unknown.
+    for (final id in _dirty) {
+      if (_unknown.contains(id) ||
+          _restructured.contains(id) ||
+          _splits.containsKey(id)) {
+        return true;
+      }
+      final hunks = _hunksByBlock[id];
+      if (hunks != null && hunks.isNotEmpty) return true;
+    }
+    return false;
+  }
+
+  @override
+  bool restructured(BlockId id) =>
+      _restructured.contains(id) ||
+      _unknown.contains(id) ||
+      _splits.containsKey(id);
+}
+
+/// Build a [PositionMapping] across `prev → next` for the given [dirtyIds].
+///
+/// Reads `prev` exclusively through [peekBlock] (cache-only, safe on a
+/// superseded [Document]) and `next` through [resolveBlock].
+PositionMapping createPositionMapping(
+  Document prev,
+  Document next,
+  Set<BlockId>? dirtyIds,
+) {
+  if (identical(prev, next)) return identityMapping;
+  if (dirtyIds == null) return unknownMapping;
+  if (dirtyIds.isEmpty) return identityMapping;
+
+  final hunksByBlock = <BlockId, List<_EditHunk>>{};
+  final splits = <BlockId, ({BlockId targetId, int baseOffset, int splitAt})>{};
+  final restructured = <BlockId>{};
+  final unknown = <BlockId>{};
+
+  for (final id in dirtyIds) {
+    final oldBlock = peekBlock(prev, id);
+    final newBlock = resolveBlock(next, id)?.block;
+
+    if (oldBlock == null && newBlock == null) continue;
+    if (oldBlock == null) {
+      // Block was newly inserted (or wasn't cached in prev).
+      continue;
+    }
+    if (newBlock == null) {
+      // Block was deleted.
+      restructured.add(id);
+      continue;
+    }
+    if (oldBlock.inlineContent == null || newBlock.inlineContent == null) {
+      if (oldBlock.type != newBlock.type) restructured.add(id);
+      continue;
+    }
+
+    final oldStr = _unitString(oldBlock);
+    final newStr = _unitString(newBlock);
+    if (oldStr == newStr) continue;
+
+    // Detect clean paragraph split: newStr is a prefix of oldStr and nextSibling
+    // is a newly created dirty block whose content is the exact suffix!
+    if (oldStr.startsWith(newStr) && newBlock.nextSiblingId != null) {
+      final sibId = newBlock.nextSiblingId!;
+      if (dirtyIds.contains(sibId) && peekBlock(prev, sibId) == null) {
+        final sib = resolveBlock(next, sibId)?.block;
+        if (sib != null &&
+            sib.inlineContent != null &&
+            _unitString(sib) == oldStr.substring(newStr.length)) {
+          splits[id] = (
+            targetId: sibId,
+            baseOffset: 0,
+            splitAt: newStr.length,
+          );
+          continue;
+        }
+      }
+    }
+
+    hunksByBlock[id] = _diffStrings(oldStr, newStr);
+  }
+
+  final mapping = _DiffPositionMapping(
+    dirty: Set<BlockId>.unmodifiable(dirtyIds),
+    hunksByBlock: hunksByBlock,
+    splits: splits,
+    restructured: restructured,
+    unknown: unknown,
+  );
+  return mapping.identity ? identityMapping : mapping;
+}
+
+/// Compose a sequence of [PositionMapping]s in order.
+PositionMapping composeMappings(List<PositionMapping> mappings) {
+  final live = mappings.where((m) => !m.identity).toList();
+  if (live.isEmpty) return identityMapping;
+  if (live.length == 1) return live.single;
+
+  Set<BlockId>? unionDirty = <BlockId>{};
+  for (final m in live) {
+    final d = m.dirty;
+    if (d == null) {
+      unionDirty = null;
+      break;
+    }
+    unionDirty!.addAll(d);
+  }
+
+  return _ComposedPositionMapping(
+    mappings: live,
+    dirty: unionDirty == null ? null : Set<BlockId>.unmodifiable(unionDirty),
+  );
+}
+
+class _ComposedPositionMapping implements PositionMapping {
+  final List<PositionMapping> _mappings;
+  @override
+  final Set<BlockId>? dirty;
+
+  const _ComposedPositionMapping({
+    required List<PositionMapping> mappings,
+    required this.dirty,
+  }) : _mappings = mappings;
+
+  @override
+  bool get identity => false;
+
+  @override
+  MappedPosition map(Position position, [Assoc assoc = Assoc.after]) {
+    Position? pos = position;
+    var deleted = false;
+    for (final m in _mappings) {
+      if (pos == null) break;
+      final r = m.map(pos, assoc);
+      pos = r.position;
+      deleted = deleted || r.deleted;
+    }
+    return MappedPosition(position: pos, deleted: deleted || pos == null);
+  }
+
+  @override
+  bool touches(Position from, Position to) {
+    Position? curFrom = from;
+    Position? curTo = to;
+    for (final m in _mappings) {
+      if (curFrom == null || curTo == null) return true;
+      if (m.touches(curFrom, curTo)) return true;
+      curFrom = m.map(curFrom, Assoc.after).position;
+      curTo = m.map(curTo, Assoc.before).position;
+    }
+    return false;
+  }
+
+  @override
+  bool restructured(BlockId id) => _mappings.any((m) => m.restructured(id));
+}

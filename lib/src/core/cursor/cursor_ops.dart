@@ -1,16 +1,68 @@
+/// Cursor movement and marker-skipping helpers.
+///
+/// Port of `cursor/cursor-ops.ts`.
 library;
 
-import '../state/block_position.dart';
 import '../state/block_id.dart';
+import '../state/block_position.dart';
+import '../state/block_traversal.dart';
+import '../state/embed_markers.dart';
 import '../state/inline_content.dart';
 import '../state/state.dart';
-import '../state/block_traversal.dart';
 import 'grapheme_utils.dart';
 
+bool _isMarkerItem(InlineItem item) =>
+    item is EmbedItem && isStructuralMarkerEmbedType(item.embedType);
+
+int _offsetAfterMarkers(InlineContent content, int offset) {
+  final located = findItemAtOffset(content, offset);
+  if (located.withinItem != 0) return offset;
+  var at = offset;
+  for (var i = located.itemIndex;
+      i < content.items.length && _isMarkerItem(content.items[i]);
+      i++) {
+    at++;
+  }
+  return at;
+}
+
+int _offsetBeforeMarkers(InlineContent content, int offset) {
+  final located = findItemAtOffset(content, offset);
+  if (located.withinItem != 0) return offset;
+  var at = offset;
+  for (var i = located.itemIndex - 1;
+      i >= 0 && _isMarkerItem(content.items[i]);
+      i--) {
+    at--;
+  }
+  return at;
+}
+
+/// Caret-affinity normalization: [position] moved past every structural marker
+/// adjacent on its right.
+Position caretAfterMarkers(Document document, Position position) {
+  final content = resolveBlock(document, position.blockId)?.block.inlineContent;
+  if (content == null) return position;
+  final at = _offsetAfterMarkers(content, position.offset);
+  return at == position.offset
+      ? position
+      : Position(blockId: position.blockId, offset: at);
+}
+
+/// [position] moved back before every structural marker adjacent on its left.
+Position caretBeforeMarkers(Document document, Position position) {
+  final content = resolveBlock(document, position.blockId)?.block.inlineContent;
+  if (content == null) return position;
+  final at = _offsetBeforeMarkers(content, position.offset);
+  return at == position.offset
+      ? position
+      : Position(blockId: position.blockId, offset: at);
+}
+
 /// Finds the next leaf block that owns inline content, skipping structural
-/// containers in document order.
+/// containers in document order (across all three trees via [resolveBlock]).
 BlockId? findNextContentBlock(State state, BlockId id) {
-  var next = getBlock(state, id);
+  var next = resolveBlock(state, id)?.block;
   while (next != null) {
     next = nextBlockInDocOrder(state, next);
     if (next?.inlineContent != null) return next?.id;
@@ -18,10 +70,10 @@ BlockId? findNextContentBlock(State state, BlockId id) {
   return null;
 }
 
-/// Finds the previous leaf block that owns inline content, skipping
-/// structural containers in document order.
+/// Finds the previous leaf block that owns inline content, skipping structural
+/// containers in document order (across all three trees via [resolveBlock]).
 BlockId? findPrevContentBlock(State state, BlockId id) {
-  var previous = getBlock(state, id);
+  var previous = resolveBlock(state, id)?.block;
   while (previous != null) {
     previous = prevBlockInDocOrder(state, previous);
     if (previous?.inlineContent != null) return previous?.id;
@@ -68,19 +120,25 @@ Position moveByCharacter(State state, Position position, String direction) {
   final content = block.inlineContent ?? InlineContent.empty;
   final total = inlineContentLength(content);
   if (direction == 'forward') {
-    if (position.offset >= total) {
+    final from = _offsetAfterMarkers(content, position.offset);
+    if (from >= total) {
       final next = findNextContentBlock(state, position.blockId);
-      return next == null ? position : Position(blockId: next, offset: 0);
+      return next == null
+          ? position
+          : caretAfterMarkers(state, Position(blockId: next, offset: 0));
     }
     return Position(
       blockId: position.blockId,
-      offset: _advanceForward(content, position.offset, word: false),
+      offset: _offsetAfterMarkers(
+          content, _advanceForward(content, from, word: false)),
     );
   }
-  if (position.offset <= 0) {
+  final from = _offsetBeforeMarkers(content, position.offset);
+  if (from <= 0) {
     final previous = findPrevContentBlock(state, position.blockId);
     if (previous == null) return position;
-    final previousBlock = getBlock(state, previous)!;
+    final previousBlock = resolveBlock(state, previous)?.block;
+    if (previousBlock == null) return position;
     return Position(
       blockId: previous,
       offset: inlineContentLength(
@@ -89,7 +147,7 @@ Position moveByCharacter(State state, Position position, String direction) {
   }
   return Position(
     blockId: position.blockId,
-    offset: _advanceBackward(content, position.offset, word: false),
+    offset: _advanceBackward(content, from, word: false),
   );
 }
 
@@ -99,19 +157,25 @@ Position moveByWord(State state, Position position, String direction) {
   final content = block.inlineContent ?? InlineContent.empty;
   final total = inlineContentLength(content);
   if (direction == 'forward') {
-    if (position.offset >= total) {
+    final from = _offsetAfterMarkers(content, position.offset);
+    if (from >= total) {
       final next = findNextContentBlock(state, position.blockId);
-      return next == null ? position : Position(blockId: next, offset: 0);
+      return next == null
+          ? position
+          : caretAfterMarkers(state, Position(blockId: next, offset: 0));
     }
     return Position(
       blockId: position.blockId,
-      offset: _advanceForward(content, position.offset, word: true),
+      offset: _offsetAfterMarkers(
+          content, _advanceForward(content, from, word: true)),
     );
   }
-  if (position.offset <= 0) {
+  final from = _offsetBeforeMarkers(content, position.offset);
+  if (from <= 0) {
     final previous = findPrevContentBlock(state, position.blockId);
     if (previous == null) return position;
-    final previousBlock = getBlock(state, previous)!;
+    final previousBlock = resolveBlock(state, previous)?.block;
+    if (previousBlock == null) return position;
     final previousContent = previousBlock.inlineContent ?? InlineContent.empty;
     var base = 0;
     var lastWordStart = 0;
@@ -126,7 +190,6 @@ Position moveByWord(State state, Position position, String direction) {
         }
         base += item.text.length;
       } else {
-        // Embeds consume one logical offset and separate adjacent words.
         base++;
       }
     }
@@ -135,14 +198,15 @@ Position moveByWord(State state, Position position, String direction) {
   }
   return Position(
     blockId: position.blockId,
-    offset: _advanceBackward(content, position.offset, word: true),
+    offset: _advanceBackward(content, from, word: true),
   );
 }
 
 Span selectWord(State state, Position position) {
   final block = resolveBlock(state, position.blockId)?.block;
-  if (block == null || block.inlineContent == null)
+  if (block == null || block.inlineContent == null) {
     return Span(anchor: position, focus: position);
+  }
   final content = block.inlineContent!;
   final located = findItemAtOffset(content, position.offset);
   if (located.itemIndex >= content.items.length ||
@@ -166,10 +230,12 @@ Span selectWord(State state, Position position) {
       word = (start: segment.start, end: segment.end);
       break;
     }
-    if (segment.end <= located.withinItem)
+    if (segment.end <= located.withinItem) {
       previous = (start: segment.start, end: segment.end);
-    if (segment.start > located.withinItem && next == null)
+    }
+    if (segment.start > located.withinItem && next == null) {
       next = (start: segment.start, end: segment.end);
+    }
   }
   word ??= previous ?? next;
   if (word == null) return Span(anchor: position, focus: position);

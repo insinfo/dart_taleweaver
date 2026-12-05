@@ -1,27 +1,20 @@
 import { describe, it, expect } from "vitest";
 import {
-  createInitialEditorState,
-  reduceEditor,
-  createDefaultComponentRegistry,
-  createDefaultAttrRegistry,
-  asBlockId,
-  createPosition,
-  createSpan,
-  type EditorState,
-  type EditorConfig,
-} from "@taleweaver/core";
+  createEditor,
+  type Editor,
+  type EditorConfig, createDefaultComponentRegistry, createDefaultAttrRegistry, asBlockId, createPosition, createSpan, setBlockAttrs, paragraphComponent, createElementBox, getBlock } from "@taleweaver/core";
 import { createDigitalReconciler } from "./digital-reconciler";
 
-function makeEditor(): { editor: EditorState; config: EditorConfig } {
+function makeEditor(): { editor: Editor; config: EditorConfig } {
   const componentRegistry = createDefaultComponentRegistry();
   const attrRegistry = createDefaultAttrRegistry();
   const config: EditorConfig = { componentRegistry, attrRegistry, containerWidth: 800 };
-  return { editor: createInitialEditorState(config), config };
+  return { editor: createEditor(config), config };
 }
 
-function type(editor: EditorState, config: EditorConfig, text: string): EditorState {
+function type(editor: Editor, text: string): Editor {
   let cur = editor;
-  for (const ch of text) cur = reduceEditor(cur, { type: "INSERT_TEXT", text: ch }, config);
+  for (const ch of text) cur.dispatch({ type: "INSERT_TEXT", text: ch });
   return cur;
 }
 
@@ -44,7 +37,7 @@ function paraBlocks(container: HTMLElement): HTMLElement[] {
 describe("DigitalReconciler.mount (2c)", () => {
   it("full-renders the document and indexes block elements by data-block-id", () => {
     const { editor, config } = makeEditor();
-    const typed = type(editor, config, "hi");
+    const typed = type(editor, "hi");
     const container = document.createElement("div");
     document.body.appendChild(container);
     const r = createDigitalReconciler(config.componentRegistry, config.attrRegistry, document);
@@ -59,9 +52,9 @@ describe("DigitalReconciler.reconcile — incremental keying (2c)", () => {
   it("replaces the dirty block's element and leaves untouched blocks' elements by reference", () => {
     const { editor, config } = makeEditor();
     // Two paragraphs: "aa" <Enter> "bb".
-    let st = type(editor, config, "aa");
-    st = reduceEditor(st, { type: "SPLIT_NODE" }, config);
-    st = type(st, config, "bb");
+    let st = type(editor, "aa");
+    st.dispatch({ type: "SPLIT_NODE" });
+    st = type(st, "bb");
     const container = document.createElement("div");
     document.body.appendChild(container);
     const r = createDigitalReconciler(config.componentRegistry, config.attrRegistry, document);
@@ -73,9 +66,9 @@ describe("DigitalReconciler.reconcile — incremental keying (2c)", () => {
     const secondElBefore = blocksBefore[1];
 
     // Edit ONLY the second paragraph (append "c").
-    const next = reduceEditor(st, { type: "INSERT_TEXT", text: "c" }, config);
-    expect(next.lastDirtyIds).not.toBeNull();
-    r.reconcile(st, next, false);
+    st.dispatch({ type: "INSERT_TEXT", text: "c" });
+    expect(st.lastDirtyIds).not.toBeNull();
+    r.reconcile(st, st, false);
 
     const blocksAfter = paraBlocks(container);
     // First paragraph element is the SAME reference (untouched).
@@ -92,9 +85,9 @@ describe("DigitalReconciler.reconcile — incremental keying (2c)", () => {
     // must replace BOTH standalone. A regression that walked the whole dirty set instead of the
     // ancestor chain would wrongly skip the second sibling.
     const { editor, config } = makeEditor();
-    let st = type(editor, config, "aa");
-    st = reduceEditor(st, { type: "SPLIT_NODE" }, config);
-    st = type(st, config, "bb");
+    let st = type(editor, "aa");
+    st.dispatch({ type: "SPLIT_NODE" });
+    st = type(st, "bb");
     const container = document.createElement("div");
     document.body.appendChild(container);
     const r = createDigitalReconciler(config.componentRegistry, config.attrRegistry, document);
@@ -113,16 +106,16 @@ describe("DigitalReconciler.reconcile — incremental keying (2c)", () => {
 
     // Select across BOTH paragraphs and toggle bold — dirties both blocks, not the root.
     const span = createSpan(createPosition(asBlockId(id1), 0), createPosition(asBlockId(id2), 1));
-    const selected = reduceEditor(st, { type: "SET_SELECTION", selection: span }, config);
-    const next = reduceEditor(selected, { type: "TOGGLE_STYLE", style: "bold" }, config);
-    expect(next.lastDirtyIds).not.toBeNull();
-    expect(next.lastDirtyIds?.has(asBlockId(id1))).toBe(true);
-    expect(next.lastDirtyIds?.has(asBlockId(id2))).toBe(true);
+    st.dispatch({ type: "SET_SELECTION", selection: span });
+    st.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    expect(st.lastDirtyIds).not.toBeNull();
+    expect(st.lastDirtyIds?.has(asBlockId(id1))).toBe(true);
+    expect(st.lastDirtyIds?.has(asBlockId(id2))).toBe(true);
     // The root must NOT be dirty, so each sibling goes through the standalone replace path
     // (the case hasDirtyBlockAncestor governs), not a root parent-replace.
-    if (rootId !== null) expect(next.lastDirtyIds?.has(asBlockId(rootId))).toBe(false);
+    if (rootId !== null) expect(st.lastDirtyIds?.has(asBlockId(rootId))).toBe(false);
 
-    r.reconcile(selected, next, false);
+    r.reconcile(st, st, false);
 
     const blocksAfter = paraBlocks(container);
     expect(blocksAfter.length).toBe(2);
@@ -135,7 +128,7 @@ describe("DigitalReconciler.reconcile — incremental keying (2c)", () => {
 
   it("skips the actively-composed block while isComposing (IME guard)", () => {
     const { editor, config } = makeEditor();
-    const st = type(editor, config, "aa");
+    const st = type(editor, "aa");
     const container = document.createElement("div");
     document.body.appendChild(container);
     const r = createDigitalReconciler(config.componentRegistry, config.attrRegistry, document);
@@ -148,16 +141,16 @@ describe("DigitalReconciler.reconcile — incremental keying (2c)", () => {
     const sel = window.getSelection();
     const textNode = blockEl.firstChild ?? blockEl;
     sel?.setBaseAndExtent(textNode, 0, textNode, 0);
-    const next = reduceEditor(st, { type: "INSERT_TEXT", text: "x" }, config);
+    st.dispatch({ type: "INSERT_TEXT", text: "x" });
     // The composed paragraph IS in the dirty set; without the guard it would be replaced.
     const blockId = blockEl.getAttribute("data-block-id");
     if (blockId === null) throw new Error("block id");
-    expect(next.lastDirtyIds?.has(asBlockId(blockId))).toBe(true);
-    r.reconcile(st, next, true);
+    expect(st.lastDirtyIds?.has(asBlockId(blockId))).toBe(true);
+    r.reconcile(st, st, true);
     // The composed block's element is NOT replaced (same reference) despite being dirty.
     expect(paraBlocks(container)[0]).toBe(blockEl);
     // Sanity: WITHOUT the IME guard the same dirty block WOULD be replaced.
-    r.reconcile(st, next, false);
+    r.reconcile(st, st, false);
     expect(paraBlocks(container)[0]).not.toBe(blockEl);
   });
 });
@@ -165,7 +158,7 @@ describe("DigitalReconciler.reconcile — incremental keying (2c)", () => {
 describe("DigitalReconciler.reconcile — structural deltas (F3)", () => {
   it("an INSERT (Enter splitting a paragraph) adds the new block's DOM via the parent-replace", () => {
     const { editor, config } = makeEditor();
-    const st = type(editor, config, "aabb");
+    const st = type(editor, "aabb");
     const container = document.createElement("div");
     document.body.appendChild(container);
     const r = createDigitalReconciler(config.componentRegistry, config.attrRegistry, document);
@@ -173,16 +166,16 @@ describe("DigitalReconciler.reconcile — structural deltas (F3)", () => {
     expect(paraBlocks(container).length).toBe(1);
 
     // Place caret mid-paragraph and split (Enter). This inserts a new block; its PARENT is dirty.
-    const next = reduceEditor(st, { type: "SPLIT_NODE" }, config);
-    r.reconcile(st, next, false);
+    st.dispatch({ type: "SPLIT_NODE" });
+    r.reconcile(st, st, false);
     expect(paraBlocks(container).length).toBe(2);
   });
 
   it("an UNDO that REMOVES a block drops its DOM via the parent-replace", () => {
     const { editor, config } = makeEditor();
-    let st = type(editor, config, "aa");
-    st = reduceEditor(st, { type: "SPLIT_NODE" }, config); // now 2 blocks
-    st = type(st, config, "bb");
+    let st = type(editor, "aa");
+    st.dispatch({ type: "SPLIT_NODE" }); // now 2 blocks
+    st = type(st, "bb");
     const container = document.createElement("div");
     document.body.appendChild(container);
     const r = createDigitalReconciler(config.componentRegistry, config.attrRegistry, document);
@@ -190,11 +183,11 @@ describe("DigitalReconciler.reconcile — structural deltas (F3)", () => {
     expect(paraBlocks(container).length).toBe(2);
 
     // Undo the "bb" typing then undo the split → back to 1 block. Undo carries a real dirty set (F3).
-    const undone = reduceEditor(st, { type: "UNDO" }, config); // undo bb
-    r.reconcile(st, undone, false);
+    st.dispatch({ type: "UNDO" }); // undo bb
+    r.reconcile(st, st, false);
     const afterFirstUndo = paraBlocks(container).length;
-    const undone2 = reduceEditor(undone, { type: "UNDO" }, config); // undo split → merge
-    r.reconcile(undone, undone2, false);
+    st.dispatch({ type: "UNDO" }); // undo split → merge
+    r.reconcile(st, st, false);
     expect(paraBlocks(container).length).toBeLessThanOrEqual(afterFirstUndo);
     expect(paraBlocks(container).length).toBe(1);
   });
@@ -203,7 +196,7 @@ describe("DigitalReconciler.reconcile — structural deltas (F3)", () => {
 describe("DigitalReconciler.reconcile — selection-only no-op (full-rebuild path)", () => {
   it("a SET_SELECTION (null dirty, same state) repositions DOM selection WITHOUT rebuilding the DOM", () => {
     const { editor, config } = makeEditor();
-    const st = type(editor, config, "hi");
+    const st = type(editor, "hi");
     const container = document.createElement("div");
     document.body.appendChild(container);
     const r = createDigitalReconciler(config.componentRegistry, config.attrRegistry, document);
@@ -217,13 +210,14 @@ describe("DigitalReconciler.reconcile — selection-only no-op (full-rebuild pat
 
     // Move the caret only: SET_SELECTION yields a null dirty set with the state object unchanged.
     const caret = createPosition(asBlockId(blockId), 1);
-    const next = reduceEditor(st, { type: "SET_SELECTION", selection: createSpan(caret, caret) }, config);
-    expect(next.lastDirtyIds).toBeNull();
-    expect(next.state).toBe(st.state);
+    const prev = st.snapshot();
+    st.dispatch({ type: "SET_SELECTION", selection: createSpan(caret, caret) });
+    expect(st.lastDirtyIds).toBeNull();
+    expect(st.document).toBe(prev.document);
 
     // Clear the live selection so we can prove positionToDom re-establishes it.
     window.getSelection()?.removeAllRanges();
-    r.reconcile(st, next, false);
+    r.reconcile(prev, st, false);
 
     // No DOM rebuild: the root element and child set are the SAME references as before.
     expect(container.firstElementChild).toBe(rootBefore);
@@ -234,5 +228,32 @@ describe("DigitalReconciler.reconcile — selection-only no-op (full-rebuild pat
     if (sel !== null && sel.focusNode !== null) {
       expect(container.contains(sel.focusNode)).toBe(true);
     }
+  });
+});
+
+describe("DigitalReconciler.reconcile — host-hidden blocks", () => {
+  it("a block a host component un-hides appears (the in-place fast path never skips a missing element)", () => {
+    const { config } = makeEditor();
+    // Host component: a paragraph with `attrs.hidden` renders display:none.
+    const base = paragraphComponent;
+    const render: typeof base.render = (view, ctx, inline) =>
+      view.attrs.hidden === true ? createElementBox(view.id, { display: "none" }, []) : base.render(view, ctx, inline);
+    config.componentRegistry.register({ ...base, render });
+    let st = type(createEditor(config), "ab");
+    st.dispatch({ type: "SPLIT_NODE" });
+    st = type(st, "cd");
+    const root = getBlock(st.document, st.document.rootId);
+    const second = getBlock(st.document, root?.lastChildId ?? st.document.rootId)?.lastChildId; // root → final section → paragraphs
+    if (second == null) throw new Error("setup");
+    const hide = setBlockAttrs(st.document, second, { hidden: true });
+    const hidden = { selection: st.selection, document: hide.document, lastDirtyIds: hide.dirtyIds };
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const r = createDigitalReconciler(config.componentRegistry, config.attrRegistry, document);
+    r.mount(container, hidden);
+    expect(container.querySelector(`[data-block-id="${second}"]`)).toBeNull();
+    const show = setBlockAttrs(hidden.document, second, { hidden: false });
+    r.reconcile(hidden, { ...hidden, document: show.document, lastDirtyIds: show.dirtyIds }, false);
+    expect(container.querySelector(`[data-block-id="${second}"]`)?.textContent).toBe("cd");
   });
 });

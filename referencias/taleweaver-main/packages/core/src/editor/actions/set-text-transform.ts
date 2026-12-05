@@ -1,8 +1,9 @@
-import type { EditorState, EditorConfig } from "../editor-state";
-import type { TextTransform } from "../../styles";
+import type { Editor } from "../editor";
 import { isCollapsed } from "../../cursor/selection";
-import { applyAttrsOrSuggest } from "./suggestion-mode";
-import { rebuildTrees } from "./helpers";
+import { applyAttrsOrSuggest } from "./helpers/apply-attrs-or-suggest";
+import { storeTypingAttrs } from "../typing-attrs";
+import type { Edit } from "../edit";
+import type { ActionOf } from "../editor-action";
 
 /**
  * Set the text-transform on the current selection. Used by the toolbar's
@@ -24,39 +25,32 @@ import { rebuildTrees } from "./helpers";
  * would compare unequal to a bare `{}` run and fragment it). This mirrors how
  * the color handler clears to its default.
  *
- * Mirrors set-text-color.ts: collapsed selection short-circuits to a no-op (no
- * transform can be applied to a single cursor position); state-equality
+ * Mirrors set-text-color.ts: a collapsed caret records the transform as pending
+ * typing attrs for the next typed text; state-equality
  * short-circuit; the selection is preserved unchanged (attr-only edit); dirtyIds
  * threaded through to the incremental render pipeline.
  */
 export function handleSetTextTransform(
-  editor: EditorState,
-  value: TextTransform,
-  config: EditorConfig,
-): EditorState {
+  editor: Editor,
+  { value }: ActionOf<"SET_TEXT_TRANSFORM">,
+): Edit | null {
   const { selection } = editor;
-  if (isCollapsed(selection)) return editor;
+  // Collapsed caret: the transform applies to the next typed text (typing attrs).
+  if (isCollapsed(selection)) {
+    return storeTypingAttrs(editor, { textTransform: value === "none" ? undefined : value });
+  }
 
   // `"none"` is the initial value → remove the attr (undefined = removal in
   // mergeAttrs) so the run re-merges with untransformed neighbours; any other
   // keyword is written explicitly.
   const attrValue = value === "none" ? undefined : value;
-  const result = applyAttrsOrSuggest(editor.state, selection, { textTransform: attrValue }, config);
-  if (result.state === editor.state) return editor;
+  const result = applyAttrsOrSuggest(editor, selection, { textTransform: attrValue });
+  if (result.document === editor.document) return null;
 
   // An attr-only edit shifts no offsets, so the selection is unchanged — it is
   // committed and rebuilt AS-IS, preserving both endpoints and the anchor/focus
   // DIRECTION (a backward drag-selection stays backward — Google-Docs parity).
   // Normalizing via spanStart/spanEnd would silently flip a backward selection
   // to forward, so a following Shift+Arrow would extend from the wrong end.
-  editor.history.commit(result, {
-    before: selection,
-    after: selection,
-  });
-  return rebuildTrees(
-    { ...editor, state: result.state, selection },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  return { change: result };
 }

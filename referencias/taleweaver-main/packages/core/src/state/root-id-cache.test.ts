@@ -10,45 +10,29 @@ import {
   getEmbedContentIds,
   getTemplateContentIds,
   applyOperation,
-} from "./state";
+} from "./document";
 import { insertText } from "./ops/insert-text";
 import { createPosition } from "./block-position";
-import { buildBlock, buildState, inlineContent, text } from "../test-utils/state-builders";
-import {
-  getEmbedContentsMap,
-  getTemplateContentsMap,
-} from "./yjs-doc";
-import { buildYBlock } from "./y-block";
-import { STATE_INTERNAL } from "./state-internal";
+import { buildBlock, buildDocument, inlineContent, text } from "../test-utils/document-builders";
+import { getRegistry } from "./registry";
+import { insertChildren, writeRoot } from "./flow-ops";
+import { DOCUMENT_INTERNAL } from "./document-internal";
 import type { BlockId } from "./block-id";
 
-/**
- * Build a body-block Y.Map fixture (footnote / header body) for direct
- * insertion into a tree map in tests.
- */
-function ybody(args: {
-  type: string;
-  parentId?: string | null;
-  inlineText?: string;
-}): Y.Map<unknown> {
-  return buildYBlock({
-    type: args.type,
+/** A body root (footnote / header body) holding one paragraph `${id}-p` with `inlineText`. */
+function body(id: string, type: string, inlineText: string) {
+  return {
+    id: id as BlockId,
+    type,
     attrs: {},
-    parentId: (args.parentId ?? null) as BlockId | null,
-    prevSiblingId: null,
-    nextSiblingId: null,
-    firstChildId: null,
-    lastChildId: null,
-    inlineContent:
-      args.inlineText === undefined
-        ? null
-        : { items: [text(args.inlineText)] },
-  });
+    inlineContent: null,
+    children: [{ id: `${id}-p` as BlockId, type: "paragraph", attrs: {}, inlineContent: { items: [text(inlineText)] }, children: [] }],
+  };
 }
 
 describe("root-id-cache: #313 root-only contract preserved", () => {
   it("getEmbedContentIds yields ONLY the root of a multi-level embed body", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       embedContents: [
@@ -74,11 +58,11 @@ describe("root-id-cache: #313 root-only contract preserved", () => {
         }),
       ],
     });
-    expect(Array.from(getEmbedContentIds(state))).toEqual(["emb-root"]);
+    expect(Array.from(getEmbedContentIds(document))).toEqual(["emb-root"]);
   });
 
   it("getTemplateContentIds yields ONLY the root of a multi-level template body", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       templateContents: [
@@ -104,11 +88,11 @@ describe("root-id-cache: #313 root-only contract preserved", () => {
         }),
       ],
     });
-    expect(Array.from(getTemplateContentIds(state))).toEqual(["tpl-root"]);
+    expect(Array.from(getTemplateContentIds(document))).toEqual(["tpl-root"]);
   });
 
   it("yields a single-level leaf root and an empty set when empty", () => {
-    const leaf = buildState({
+    const leaf = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       embedContents: [
@@ -117,7 +101,7 @@ describe("root-id-cache: #313 root-only contract preserved", () => {
     });
     expect(Array.from(getEmbedContentIds(leaf))).toEqual(["fn-leaf"]);
 
-    const empty = buildState({
+    const empty = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
     });
@@ -126,7 +110,7 @@ describe("root-id-cache: #313 root-only contract preserved", () => {
   });
 
   it("yields both roots when two sibling roots exist", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       embedContents: [
@@ -134,7 +118,7 @@ describe("root-id-cache: #313 root-only contract preserved", () => {
         buildBlock({ id: "fn-2", type: "paragraph", inlineContent: inlineContent([text("b")]) }),
       ],
     });
-    expect(Array.from(getEmbedContentRootIds(state[STATE_INTERNAL].doc)).sort()).toEqual([
+    expect(Array.from(getEmbedContentRootIds(document[DOCUMENT_INTERNAL].doc)).sort()).toEqual([
       "fn-1",
       "fn-2",
     ]);
@@ -143,70 +127,67 @@ describe("root-id-cache: #313 root-only contract preserved", () => {
 
 describe("root-id-cache: invalidation across add/remove", () => {
   it("includes a newly added root and drops a removed root (embed)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       embedContents: [
         buildBlock({ id: "fn-1", type: "paragraph", inlineContent: inlineContent([text("a")]) }),
       ],
     });
-    const doc = state[STATE_INTERNAL].doc;
+    const doc = document[DOCUMENT_INTERNAL].doc;
     // Prime the cache (lazy attach + initial scan).
     expect(Array.from(getEmbedContentRootIds(doc)).sort()).toEqual(["fn-1"]);
 
     // Add a second root.
     doc.transact(() => {
-      getEmbedContentsMap(doc).set("fn-2", ybody({ type: "paragraph", inlineText: "b" }));
+      writeRoot(doc, body("fn-2", "footnote-body", "b"), "embedContent");
     });
     expect(Array.from(getEmbedContentRootIds(doc)).sort()).toEqual(["fn-1", "fn-2"]);
 
     // Remove the first root.
     doc.transact(() => {
-      getEmbedContentsMap(doc).delete("fn-1");
+      getRegistry(doc).delete("fn-1");
     });
     expect(Array.from(getEmbedContentRootIds(doc)).sort()).toEqual(["fn-2"]);
   });
 
   it("includes a newly added root and drops a removed root (template)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       templateContents: [
         buildBlock({ id: "tpl-1", type: "header-body", inlineContent: inlineContent([text("a")]) }),
       ],
     });
-    const doc = state[STATE_INTERNAL].doc;
+    const doc = document[DOCUMENT_INTERNAL].doc;
     expect(Array.from(getTemplateContentRootIds(doc)).sort()).toEqual(["tpl-1"]);
 
     doc.transact(() => {
-      getTemplateContentsMap(doc).set("tpl-2", ybody({ type: "header-body", inlineText: "b" }));
+      writeRoot(doc, body("tpl-2", "header-body", "b"), "templateContent");
     });
     expect(Array.from(getTemplateContentRootIds(doc)).sort()).toEqual(["tpl-1", "tpl-2"]);
 
     doc.transact(() => {
-      getTemplateContentsMap(doc).delete("tpl-1");
+      getRegistry(doc).delete("tpl-1");
     });
     expect(Array.from(getTemplateContentRootIds(doc)).sort()).toEqual(["tpl-2"]);
   });
 
-  it("excludes a non-root child added to the map (parentId !== null)", () => {
-    const state = buildState({
+  it("excludes a non-root child added to a body", () => {
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       embedContents: [
         buildBlock({ id: "fn-root", type: "body-container" }),
       ],
     });
-    const doc = state[STATE_INTERNAL].doc;
+    const doc = document[DOCUMENT_INTERNAL].doc;
     expect(Array.from(getEmbedContentRootIds(doc)).sort()).toEqual(["fn-root"]);
 
-    // A body child (parentId points at the root) is registered in the same
-    // map; the accessor must still yield ONLY the root.
+    // A body child is registered in the same registry; the accessor must
+    // still yield ONLY the root.
     doc.transact(() => {
-      getEmbedContentsMap(doc).set(
-        "fn-child",
-        ybody({ type: "paragraph", parentId: "fn-root", inlineText: "child" }),
-      );
+      insertChildren(doc, "fn-root", null, body("fn-child", "paragraph", "child").children, "embedContent");
     });
     expect(Array.from(getEmbedContentRootIds(doc)).sort()).toEqual(["fn-root"]);
   });
@@ -219,15 +200,15 @@ describe("root-id-cache: invalidation across UNDO/REDO (Yjs surgery path)", () =
   // internal transaction so the cache stays correct — an op-hook would miss
   // this and silently stale the cache.
   it("reflects a resurrected embed root after undo, and re-removal after redo", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       embedContents: [
         buildBlock({ id: "fn-1", type: "paragraph", inlineContent: inlineContent([text("a")]) }),
       ],
     });
-    const doc = state[STATE_INTERNAL].doc;
-    const yEmbeds = getEmbedContentsMap(doc);
+    const doc = document[DOCUMENT_INTERNAL].doc;
+    const yEmbeds = getRegistry(doc);
 
     // Prime the cache before any UndoManager activity.
     expect(Array.from(getEmbedContentRootIds(doc))).toEqual(["fn-1"]);
@@ -254,15 +235,15 @@ describe("root-id-cache: invalidation across UNDO/REDO (Yjs surgery path)", () =
   });
 
   it("reflects a resurrected template root after undo", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       templateContents: [
         buildBlock({ id: "tpl-1", type: "header-body", inlineContent: inlineContent([text("a")]) }),
       ],
     });
-    const doc = state[STATE_INTERNAL].doc;
-    const yTemplates = getTemplateContentsMap(doc);
+    const doc = document[DOCUMENT_INTERNAL].doc;
+    const yTemplates = getRegistry(doc);
     expect(Array.from(getTemplateContentRootIds(doc))).toEqual(["tpl-1"]);
 
     const undoManager = new Y.UndoManager([yTemplates], {
@@ -286,7 +267,7 @@ describe("root-id-cache: recompute-counter (perf shape)", () => {
   });
 
   it("N main-tree keystrokes trigger 0 embed/template root-set recomputes", () => {
-    let state = buildState({
+    let document = buildDocument({
       rootId: "root",
       blocks: [
         buildBlock({ id: "root", type: "document", firstChildId: "p1", lastChildId: "p1" }),
@@ -307,40 +288,40 @@ describe("root-id-cache: recompute-counter (perf shape)", () => {
 
     // Prime both caches (initial scan happens inside getHolder, NOT via the
     // recompute counter — the counter only counts stale-triggered rescans).
-    void Array.from(getEmbedContentIds(state));
-    void Array.from(getTemplateContentIds(state));
+    void Array.from(getEmbedContentIds(document));
+    void Array.from(getTemplateContentIds(document));
     __resetRootIdRecomputesForTest();
 
     // Simulate 5 keystrokes into the MAIN tree, calling both accessors each
     // time (mirroring render.ts calling both on every render).
     for (let i = 0; i < 5; i++) {
-      const r = insertText(state, createPosition("p1" as BlockId, 2 + i), "x", {});
-      state = r.state;
-      void Array.from(getEmbedContentIds(state));
-      void Array.from(getTemplateContentIds(state));
+      const r = insertText(document, createPosition("p1" as BlockId, 2 + i), "x", {});
+      document = r.document;
+      void Array.from(getEmbedContentIds(document));
+      void Array.from(getTemplateContentIds(document));
     }
 
     expect(__getRootIdRecomputesForTest()).toBe(0);
   });
 
   it("editing an embed BODY's text (not key-set) triggers 0 recomputes", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       embedContents: [
         buildBlock({ id: "fn-1", type: "paragraph", inlineContent: inlineContent([text("a")]) }),
       ],
     });
-    const doc = state[STATE_INTERNAL].doc;
+    const doc = document[DOCUMENT_INTERNAL].doc;
     void Array.from(getEmbedContentRootIds(doc));
     __resetRootIdRecomputesForTest();
 
     // Mutate a NESTED value inside the body block (not the map key-set). With
     // a flat `observe` (not observeDeep), this must NOT flag staleness.
-    applyOperation(state, () => {
-      const body = getEmbedContentsMap(doc).get("fn-1");
-      if (body === undefined) throw new Error("fn-1 missing");
-      body.set("type", "paragraph-edited");
+    applyOperation(document, () => {
+      const entry = getRegistry(doc).get("fn-1");
+      if (entry === undefined) throw new Error("fn-1 missing");
+      entry.set("type", "paragraph-edited");
     });
     void Array.from(getEmbedContentRootIds(doc));
 
@@ -348,19 +329,19 @@ describe("root-id-cache: recompute-counter (perf shape)", () => {
   });
 
   it("exactly ONE root add triggers exactly ONE recompute of that map's set", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       embedContents: [
         buildBlock({ id: "fn-1", type: "paragraph", inlineContent: inlineContent([text("a")]) }),
       ],
     });
-    const doc = state[STATE_INTERNAL].doc;
+    const doc = document[DOCUMENT_INTERNAL].doc;
     void Array.from(getEmbedContentRootIds(doc));
     __resetRootIdRecomputesForTest();
 
     doc.transact(() => {
-      getEmbedContentsMap(doc).set("fn-2", ybody({ type: "paragraph", inlineText: "b" }));
+      writeRoot(doc, body("fn-2", "footnote-body", "b"), "embedContent");
     });
     // First read after the add recomputes once.
     void Array.from(getEmbedContentRootIds(doc));
@@ -372,7 +353,7 @@ describe("root-id-cache: recompute-counter (perf shape)", () => {
   });
 
   it("exactly ONE root remove triggers exactly ONE recompute of that map's set", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "root",
       blocks: [buildBlock({ id: "root", type: "document" })],
       templateContents: [
@@ -380,12 +361,12 @@ describe("root-id-cache: recompute-counter (perf shape)", () => {
         buildBlock({ id: "tpl-2", type: "header-body", inlineContent: inlineContent([text("b")]) }),
       ],
     });
-    const doc = state[STATE_INTERNAL].doc;
+    const doc = document[DOCUMENT_INTERNAL].doc;
     void Array.from(getTemplateContentRootIds(doc));
     __resetRootIdRecomputesForTest();
 
     doc.transact(() => {
-      getTemplateContentsMap(doc).delete("tpl-1");
+      getRegistry(doc).delete("tpl-1");
     });
     void Array.from(getTemplateContentRootIds(doc));
     void Array.from(getTemplateContentRootIds(doc));

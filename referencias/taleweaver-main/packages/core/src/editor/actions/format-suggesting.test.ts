@@ -15,13 +15,13 @@
  * Plus a guard-lock: CLEAR_FORMATTING in DIRECT mode must NOT strip a
  * suggestion-provenance id (`INLINE_FORMAT_ATTR_KEYS` is a curated allow-list).
  */
+import { finalSectionOf } from "../../test-utils/document-builders";
 import { describe, it, expect } from "vitest";
 import {
   config as directConfig,
-  reduceEditor,
-  createInitialEditorState,
+  createEditor,
   type EditorConfig,
-  type EditorState,
+  type Editor,
 } from "./test-helpers";
 
 /** Throwing indexed access for tests: stronger than the old undefined-deref TypeError. */
@@ -40,10 +40,11 @@ import {
 } from "../../state";
 import type { EditorAction } from "../editor-action";
 import { INLINE_FORMAT_ATTR_KEYS } from "../inline-format-keys";
+import { formattingSuggestionIds } from "../../state";
 
 /** The first body paragraph id under the document root. */
-function bodyParaId(editor: EditorState): BlockId {
-  const root = getBlock(editor.state, editor.state.rootId);
+function bodyParaId(editor: Editor): BlockId {
+  const root = getBlock(editor.document, finalSectionOf(editor.document));
   const id = root?.firstChildId;
   if (id === undefined || id === null) {
     throw new Error("document root has no first child paragraph");
@@ -60,36 +61,31 @@ const suggestingConfig: EditorConfig = {
 
 /** Select `[start, end)` of `paraId` (under `config`). */
 function selectIn(
-  editor: EditorState,
+  editor: Editor,
   paraId: BlockId,
   start: number,
   end: number,
   config: EditorConfig,
-): EditorState {
-  return reduceEditor(
-    editor,
-    {
-      type: "SET_SELECTION",
-      selection: createSpan(createPosition(paraId, start), createPosition(paraId, end)),
-    },
-    config,
-  );
+): Editor {
+  editor.setConfig(config);
+  editor.dispatch({
+    type: "SET_SELECTION",
+    selection: createSpan(createPosition(paraId, start), createPosition(paraId, end)),
+  });
+  return editor;
 }
 
 /** Build "abcdef" (direct), then select [0,6) under `config`. */
-function seededSelection(config: EditorConfig): { editor: EditorState; paraId: BlockId } {
-  const seeded = reduceEditor(
-    createInitialEditorState(directConfig),
-    { type: "INSERT_TEXT", text: "abcdef" },
-    directConfig,
-  );
+function seededSelection(config: EditorConfig): { editor: Editor; paraId: BlockId } {
+  const seeded = createEditor(directConfig);
+  seeded.dispatch({ type: "INSERT_TEXT", text: "abcdef" });
   const paraId = bodyParaId(seeded);
   return { editor: selectIn(seeded, paraId, 0, 6, config), paraId };
 }
 
 /** Every text item of `paraId`. */
-function textItems(editor: EditorState, paraId: BlockId) {
-  return (getBlock(editor.state, paraId)?.inlineContent?.items ?? []).filter(
+function textItems(editor: Editor, paraId: BlockId) {
+  return (getBlock(editor.document, paraId)?.inlineContent?.items ?? []).filter(
     (it): it is Extract<typeof it, { kind: "text" }> => it.kind === "text",
   );
 }
@@ -157,18 +153,18 @@ describe("inline-format handlers — suggesting mode (slice 4d-format)", () => {
   for (const c of CASES) {
     it(`${c.name}: suggesting mode stamps a formatting record with the action's delta; LIVE attr unchanged`, () => {
       const { editor, paraId } = seededSelection(suggestingConfig);
-      const next = reduceEditor(editor, c.action, suggestingConfig);
+      editor.dispatch(c.action);
 
-      const runs = textItems(next, paraId);
+      const runs = textItems(editor, paraId);
       expect(runs.length).toBeGreaterThan(0);
       // (a) every selected run carries the provenance id; (c) live attr unchanged.
       for (const run of runs) {
-        expect(run.attrs.formattingSuggestionId).toBeDefined();
+        expect(formattingSuggestionIds(run.attrs)[0]).toBeDefined();
         expect(run.attrs[c.liveKey]).toBeUndefined();
       }
 
       // (b) one formatting record, by "alice", proposing the action's delta.
-      const suggestions = getSuggestions(next.state);
+      const suggestions = getSuggestions(editor.document);
       expect(suggestions).toHaveLength(1);
       expect(nth(suggestions, 0, "suggestion").kind).toBe("formatting");
       expect(nth(suggestions, 0, "suggestion").author).toBe("alice");
@@ -179,23 +175,23 @@ describe("inline-format handlers — suggesting mode (slice 4d-format)", () => {
       expect(Object.keys(nth(suggestions, 0, "suggestion").proposedAttrs ?? {}).sort()).toEqual(
         Object.keys(c.proposed).sort(),
       );
-      expect(nth(runs, 0, "run").attrs.formattingSuggestionId).toBe(nth(suggestions, 0, "suggestion").id);
+      expect(formattingSuggestionIds(nth(runs, 0, "run").attrs)[0]).toBe(nth(suggestions, 0, "suggestion").id);
     });
 
     it(`${c.name}: direct mode applies the delta live with NO suggestion`, () => {
       const { editor, paraId } = seededSelection(directConfig);
-      const next = reduceEditor(editor, c.action, directConfig);
+      editor.dispatch(c.action);
 
-      expect(getSuggestions(next.state)).toHaveLength(0);
+      expect(getSuggestions(editor.document)).toHaveLength(0);
       // The single non-CLEAR cases set their key live; assert that key landed.
       // CLEAR_FORMATTING on already-clean text is a state no-op (nothing to
       // clear), so we only check it produced no suggestion above.
       if (c.name !== "CLEAR_FORMATTING") {
         const proposedEntry = Object.entries(c.proposed)[0];
         if (proposedEntry === undefined) throw new Error("expected a proposed attr entry");
-        for (const run of textItems(next, paraId)) {
+        for (const run of textItems(editor, paraId)) {
           expect(run.attrs[proposedEntry[0]]).toEqual(proposedEntry[1]);
-          expect(run.attrs.formattingSuggestionId).toBeUndefined();
+          expect(formattingSuggestionIds(run.attrs)[0]).toBeUndefined();
         }
       }
     });
@@ -206,19 +202,16 @@ describe("inline-format handlers — suggesting mode (slice 4d-format)", () => {
     // toggle first (stamps the id without changing live attrs), then dispatch a
     // direct-mode CLEAR_FORMATTING over the same selection.
     const { editor, paraId } = seededSelection(suggestingConfig);
-    const suggested = reduceEditor(editor, { type: "TOGGLE_STYLE", style: "bold" }, suggestingConfig);
-    const provenanceId = nth(textItems(suggested, paraId), 0, "run").attrs.formattingSuggestionId;
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    const provenanceId = formattingSuggestionIds(nth(textItems(editor, paraId), 0, "run").attrs)[0];
     expect(provenanceId).toBeDefined();
 
-    const cleared = reduceEditor(
-      selectIn(suggested, paraId, 0, 6, directConfig),
-      { type: "CLEAR_FORMATTING" },
-      directConfig,
-    );
+    const cleared = selectIn(editor, paraId, 0, 6, directConfig);
+    cleared.dispatch({ type: "CLEAR_FORMATTING" });
 
     // The provenance id SURVIVES the clear — it is not an inline-format key.
     for (const run of textItems(cleared, paraId)) {
-      expect(run.attrs.formattingSuggestionId).toBe(provenanceId);
+      expect(formattingSuggestionIds(run.attrs)[0]).toBe(provenanceId);
     }
   });
 
@@ -226,22 +219,19 @@ describe("inline-format handlers — suggesting mode (slice 4d-format)", () => {
     // The id survived the clear (previous test) — prove it is still a LIVE,
     // resolvable suggestion, not a dangling attr.
     const { editor, paraId } = seededSelection(suggestingConfig);
-    const suggested = reduceEditor(editor, { type: "TOGGLE_STYLE", style: "bold" }, suggestingConfig);
-    const cleared = reduceEditor(
-      selectIn(suggested, paraId, 0, 6, directConfig),
-      { type: "CLEAR_FORMATTING" },
-      directConfig,
-    );
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    const cleared = selectIn(editor, paraId, 0, 6, directConfig);
+    cleared.dispatch({ type: "CLEAR_FORMATTING" });
 
-    const id = nth(getSuggestions(cleared.state), 0, "suggestion").id;
-    const accepted = acceptSuggestion(cleared.state, id);
-    const runs = (getBlock(accepted.state, paraId)?.inlineContent?.items ?? []).filter(
+    const id = nth(getSuggestions(cleared.document), 0, "suggestion").id;
+    const accepted = acceptSuggestion(cleared.document, id);
+    const runs = (getBlock(accepted.document, paraId)?.inlineContent?.items ?? []).filter(
       (it): it is Extract<typeof it, { kind: "text" }> => it.kind === "text",
     );
     for (const run of runs) {
       expect(run.attrs.bold).toBe(true);
-      expect(run.attrs.formattingSuggestionId).toBeUndefined();
+      expect(formattingSuggestionIds(run.attrs)[0]).toBeUndefined();
     }
-    expect(getSuggestions(accepted.state)).toHaveLength(0);
+    expect(getSuggestions(accepted.document)).toHaveLength(0);
   });
 });

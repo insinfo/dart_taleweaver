@@ -1,6 +1,6 @@
-import type { EditorState, EditorConfig } from "./editor-state";
-import { createEditorStateFromState } from "./editor-state";
-import { initialSelectionForState } from "./actions";
+import type { Editor } from "./editor";
+import type { EditorConfig } from "./editor-config";
+import { createEditor } from "./editor";
 import {
   serializeDocument,
   deserializeDocument,
@@ -15,19 +15,19 @@ import {
  * if `format` is not registered.
  */
 export function exportDocument(
-  editor: EditorState,
+  editor: Editor,
   format: string,
   registry: SerializerRegistry,
 ): SerializedDocument {
-  return serializeDocument(editor.state, format, registry);
+  return serializeDocument(editor.document, format, registry);
 }
 
 /**
- * Load a serialized document into a fresh `EditorState` — the engine-level
+ * Load a serialized document into a fresh `Editor` — the engine-level
  * "open document" operation. Deserializes via the registry, derives a valid
- * initial caret (`initialSelectionForState`), and builds the full editor
- * (fresh History bound to the loaded State + render/cascade/layout) via
- * `createEditorStateFromState`. Throws `UnknownSerializerFormatError` for an
+ * initial caret (`initialSelectionForDocument`), and builds the full editor
+ * (fresh History bound to the loaded Document + render/cascade/layout) via
+ * `createEditor`. Throws `UnknownSerializerFormatError` for an
  * unregistered format / `MalformedDocumentError` for invalid wire data (both
  * surfaced from the serializer's decode).
  */
@@ -36,8 +36,6 @@ export function loadDocument(
   format: string,
   registry: SerializerRegistry,
   config: EditorConfig,
-): EditorState {
-  const state = deserializeDocument(source, format, registry);
-  const selection = initialSelectionForState(state);
-  return createEditorStateFromState(state, selection, config);
+): Editor {
+  return createEditor(config, { document: deserializeDocument(source, format, registry) });
 }

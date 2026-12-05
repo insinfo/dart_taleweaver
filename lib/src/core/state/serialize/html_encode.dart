@@ -7,8 +7,11 @@ import '../../url_safety.dart';
 import '../attrs.dart';
 import '../block.dart';
 import '../block_id.dart';
+import '../block_position.dart';
+import '../block_traversal.dart';
+import '../bookmarks.dart';
 import '../document_order.dart';
-
+import '../extract_text.dart';
 import '../inline_content.dart';
 import '../list_defs.dart';
 import '../../numbering/numbering.dart';
@@ -82,15 +85,7 @@ void Function(String) _makeDropWarner() {
   final warned = <String>{};
   return (String embedType) {
     if (!_warnDropEmbedTypes.contains(embedType)) return;
-    if (warned.contains(embedType)) return;
     warned.add(embedType);
-    // In dev mode, we could print a warning. For now we just print it.
-    print(
-      '[@taleweaver/core] taleweaver-html encode dropped a content-bearing '
-      '"$embedType" embed — the HTML format does not support it, so this '
-      'content is LOST on export. Use the "taleweaver-binary" format for '
-      'lossless, id-preserving interchange.',
-    );
   };
 }
 
@@ -103,7 +98,17 @@ String _emitImgTag(String? src, num? width, num? height, String? alt) {
   return '<img$attrsStr>';
 }
 
-String _encodeInline(InlineContent? content, void Function(String) warnDrop) {
+class _EncodeCtx {
+  final void Function(String) warnDrop;
+  final String Function(EmbedItem item) encodeCrossReference;
+
+  const _EncodeCtx({
+    required this.warnDrop,
+    required this.encodeCrossReference,
+  });
+}
+
+String _encodeInline(InlineContent? content, _EncodeCtx ctx) {
   if (content == null) return '';
   var out = '';
   for (final item in content.items) {
@@ -119,16 +124,28 @@ String _encodeInline(InlineContent? content, void Function(String) warnDrop) {
           _numAttr(item.properties['height']),
           _strAttr(item.properties['alt']),
         );
+      } else if (item.embedType == bookmarkStartEmbedType) {
+        final bmId = _strAttr(item.properties['bookmarkId']);
+        if (bmId != null && bmId.isNotEmpty) {
+          out += '<a id="${_escapeHtml(bmId)}">';
+        }
+      } else if (item.embedType == bookmarkEndEmbedType) {
+        final bmId = _strAttr(item.properties['bookmarkId']);
+        if (bmId != null && bmId.isNotEmpty) {
+          out += '</a>';
+        }
+      } else if (item.embedType == crossReferenceEmbedType) {
+        out += ctx.encodeCrossReference(item);
       } else {
-        warnDrop(item.embedType);
+        ctx.warnDrop(item.embedType);
       }
     }
   }
   return out;
 }
 
-String _encodeLeaf(Block block, void Function(String) warnDrop) {
-  final inner = _encodeInline(block.inlineContent, warnDrop);
+String _encodeLeaf(Block block, _EncodeCtx ctx) {
+  final inner = _encodeInline(block.inlineContent, ctx);
   switch (block.type) {
     case 'heading':
       final level = _headingLevel(block.attrs);
@@ -235,7 +252,7 @@ String _encodeTable(
   Block table,
   Map<String, ListDef> listDefs,
   Map<BlockId, CounterValue> counters,
-  void Function(String) warnDrop,
+  _EncodeCtx ctx,
 ) {
   var out = '<table>';
 
@@ -244,7 +261,9 @@ String _encodeTable(
     out += '<colgroup>';
     for (final w in widths) {
       if (w is num) {
-        out += '<col style="width:${(w * 100).toStringAsFixed(4)}%">';
+        final pct =
+            (w * 100).toStringAsFixed(4).replaceFirst(RegExp(r'\.?0+$'), '');
+        out += '<col style="width:$pct%">';
       } else {
         out += '<col>';
       }
@@ -263,7 +282,7 @@ String _encodeTable(
         final cellBlock = getBlock(state, cellId);
         if (cellBlock == null) break;
         if (cellBlock.type == 'table-cell') {
-          out += _encodeCell(state, cellBlock, listDefs, counters, warnDrop);
+          out += _encodeCell(state, cellBlock, listDefs, counters, ctx);
         }
         cellId = cellBlock.nextSiblingId;
       }
@@ -280,34 +299,25 @@ String _encodeCell(
   Block cell,
   Map<String, ListDef> listDefs,
   Map<BlockId, CounterValue> counters,
-  void Function(String) warnDrop,
+  _EncodeCtx ctx,
 ) {
   final rowSpan = _numAttr(cell.attrs['rowSpan']);
   final colSpan = _numAttr(cell.attrs['colSpan']);
   var attrsStr = '';
   if (rowSpan != null && rowSpan > 1) attrsStr += ' rowspan="$rowSpan"';
   if (colSpan != null && colSpan > 1) attrsStr += ' colspan="$colSpan"';
-  final inner = _encodeBlockSequence(
-      state, cell.firstChildId, listDefs, counters, warnDrop);
+  final inner =
+      _encodeBlockSequence(state, cell.firstChildId, listDefs, counters, ctx);
   return '<td$attrsStr>$inner</td>';
 }
 
-String _encodeBlockSequence(
+String _encodeBlockList(
   State state,
-  BlockId? firstChildId,
+  List<Block> blocks,
   Map<String, ListDef> listDefs,
   Map<BlockId, CounterValue> counters,
-  void Function(String) warnDrop,
+  _EncodeCtx ctx,
 ) {
-  final blocks = <Block>[];
-  var childId = firstChildId;
-  while (childId != null) {
-    final block = getBlock(state, childId);
-    if (block == null) break;
-    blocks.add(block);
-    childId = block.nextSiblingId;
-  }
-
   var out = '';
   var i = 0;
   while (i < blocks.length) {
@@ -325,7 +335,7 @@ String _encodeBlockSequence(
         final level = levelRaw != null && levelRaw >= 0 ? levelRaw.toInt() : 0;
         runItems.add(_RunItem(
           level: level,
-          inner: _encodeInline(itemBlock.inlineContent, warnDrop),
+          inner: _encodeInline(itemBlock.inlineContent, ctx),
           value: counters[itemBlock.id]?.value,
         ));
         j++;
@@ -336,14 +346,32 @@ String _encodeBlockSequence(
       out += _encodeListRun(runItems, tag);
       i = j;
     } else if (block.type == 'table') {
-      out += _encodeTable(state, block, listDefs, counters, warnDrop);
+      out += _encodeTable(state, block, listDefs, counters, ctx);
       i++;
     } else {
-      out += _encodeLeaf(block, warnDrop);
+      out += _encodeLeaf(block, ctx);
       i++;
     }
   }
   return out;
+}
+
+String _encodeBlockSequence(
+  State state,
+  BlockId? firstChildId,
+  Map<String, ListDef> listDefs,
+  Map<BlockId, CounterValue> counters,
+  _EncodeCtx ctx,
+) {
+  final blocks = <Block>[];
+  var childId = firstChildId;
+  while (childId != null) {
+    final block = getBlock(state, childId);
+    if (block == null) break;
+    blocks.add(block);
+    childId = block.nextSiblingId;
+  }
+  return _encodeBlockList(state, blocks, listDefs, counters, ctx);
 }
 
 /// Encode the document State to an HTML string.
@@ -354,7 +382,68 @@ String encodeHtml(State state) {
   final counters = docHasLists(state)
       ? computeCounters(collectListEvents(state), listDefs)
       : <BlockId, CounterValue>{};
-  final body = _encodeBlockSequence(
-      state, root.firstChildId, listDefs, counters, _makeDropWarner());
+
+  Map<String, BookmarkRange>? bookmarks;
+  Map<String, BookmarkRange> pairs() => bookmarks ??= collectBookmarks(state);
+
+  final ctx = _EncodeCtx(
+    warnDrop: _makeDropWarner(),
+    encodeCrossReference: (item) {
+      final bmId = _strAttr(item.properties['bookmarkId']);
+      final targetId = _strAttr(item.properties['targetId']);
+      final refMode = _strAttr(item.properties['refMode']) ?? 'text';
+
+      if (bmId != null && bmId.isNotEmpty) {
+        final range = pairs()[bmId];
+        final String resolved;
+        if (range == null) {
+          resolved = brokenCrossReferenceText;
+        } else if (refMode == 'number') {
+          resolved = counters[range.start.blockId]?.formatted ??
+              brokenCrossReferenceText;
+        } else if (refMode == 'text') {
+          resolved = extractText(
+            state,
+            createSpan(range.start, range.end),
+            captionEmbedSerializer,
+          );
+        } else {
+          resolved = '';
+        }
+        return '<a href="#${_escapeHtml(bmId)}">${_escapeHtml(resolved)}</a>';
+      }
+
+      if (targetId != null && targetId.isNotEmpty) {
+        final target = getBlock(state, BlockId(targetId));
+        final String resolved;
+        if (target == null || target.inlineContent == null) {
+          resolved = brokenCrossReferenceText;
+        } else if (refMode == 'number') {
+          resolved = counters[target.id]?.formatted ?? brokenCrossReferenceText;
+        } else if (refMode == 'text') {
+          final len = inlineContentLength(target.inlineContent!);
+          resolved = extractText(
+            state,
+            createSpan(
+              Position(blockId: target.id, offset: 0),
+              Position(blockId: target.id, offset: len),
+            ),
+            captionEmbedSerializer,
+          );
+        } else {
+          resolved = '';
+        }
+        return '<a href="#${_escapeHtml(targetId)}">${_escapeHtml(resolved)}</a>';
+      }
+
+      return _escapeHtml(brokenCrossReferenceText);
+    },
+  );
+
+  final topBlocks = <Block>[
+    for (final id in topLevelBlockIds(state))
+      if (getBlock(state, id) != null) getBlock(state, id)!,
+  ];
+  final body = _encodeBlockList(state, topBlocks, listDefs, counters, ctx);
   return '<body>$body</body>';
 }

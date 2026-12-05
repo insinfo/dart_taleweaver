@@ -1,7 +1,8 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
 import { getBlock, mergeBlockAttrs, iterateBlocksInSpan, positionsEqual } from "../../state";
-import type { State, BlockId } from "../../state";
-import { rebuildTrees } from "./helpers";
+import type { Document, BlockId } from "../../state";
+import type { ActionOf } from "../editor-action";
 
 /**
  * `SET_PARAGRAPH_SPACING` handler — sets the per-block vertical-margin attr
@@ -39,18 +40,16 @@ import { rebuildTrees } from "./helpers";
  * when a write actually occurred.
  *
  * No-op (return the input `editor` unchanged, never calling `history.commit`):
- *  - No target leaf changed (the running state is still `editor.state`) — the
- *    T7 identity guard.
+ *  - No target leaf changed (the running state is still `editor.document`) — the
+ *    identity guard.
  *
  * Selection is UNCHANGED: paragraph spacing is a block-geometry change, not a
  * caret move.
  */
 export function handleSetParagraphSpacing(
-  editor: EditorState,
-  edge: "before" | "after",
-  value: number | null,
-  config: EditorConfig,
-): EditorState {
+  editor: Editor,
+  { edge, value }: ActionOf<"SET_PARAGRAPH_SPACING">,
+): Edit | null {
   const attrKey = edge === "before" ? "marginBlockStart" : "marginBlockEnd";
   // null OR a negative value clears (reverts to the component default); a finite
   // `>= 0` (including 0, an explicit override) is set.
@@ -58,33 +57,28 @@ export function handleSetParagraphSpacing(
 
   const targetIds = targetLeafBlockIds(editor);
 
-  let state: State = editor.state;
+  let document: Document = editor.document;
   const dirtyIds = new Set<BlockId>();
   for (const blockId of targetIds) {
     // Defensive: skip a block that resolved into the target list but is now
     // missing (never expected — the ids come from the live state).
-    if (getBlock(state, blockId) === null) continue;
+    if (getBlock(document, blockId) === null) continue;
     const result = mergeBlockAttrs(
-      state,
+      document,
       blockId,
       { [attrKey]: nextValue },
-      config.attrRegistry,
     );
     // No-op merge (value unchanged): same state ref → skip.
-    if (result.state === state) continue;
-    state = result.state;
+    if (result.document === document) continue;
+    document = result.document;
     for (const id of result.dirtyIds) dirtyIds.add(id);
   }
 
-  // T7 identity contract: nothing changed → return the input editor unchanged.
+  // the identity-no-op contract: nothing changed → return the input editor unchanged.
   // (`history.commit` is itself no-op-safe.)
-  if (state === editor.state) return editor;
+  if (document === editor.document) return null;
 
-  editor.history.commit(
-    { state, dirtyIds },
-    { before: editor.selection, after: editor.selection },
-  );
-  return rebuildTrees({ ...editor, state }, editor, config, dirtyIds);
+  return { change: { document, dirtyIds } };
 }
 
 /**
@@ -96,17 +90,17 @@ export function handleSetParagraphSpacing(
  * lists, the document root — have `inlineContent === null`). Spacing a
  * container is nonsensical: it owns no text. Mirrors `handleSetLineSpacing`.
  */
-function targetLeafBlockIds(editor: EditorState): BlockId[] {
-  const { state, selection } = editor;
+function targetLeafBlockIds(editor: Editor): BlockId[] {
+  const { document, selection } = editor;
 
   if (positionsEqual(selection.anchor, selection.focus)) {
-    const focus = getBlock(state, selection.focus.blockId);
+    const focus = getBlock(document, selection.focus.blockId);
     if (focus === null || focus.inlineContent === null) return [];
     return [focus.id];
   }
 
   const ids: BlockId[] = [];
-  for (const block of iterateBlocksInSpan(state, selection)) {
+  for (const block of iterateBlocksInSpan(document, selection)) {
     if (block.inlineContent !== null) ids.push(block.id);
   }
   return ids;

@@ -4,6 +4,8 @@ library;
 import '../../attrs.dart';
 import '../../block_compare.dart';
 import '../../block_position.dart';
+import '../../block_schema.dart';
+import '../../inline_content.dart';
 import '../../state.dart';
 import '../../suggestions.dart';
 
@@ -22,13 +24,18 @@ OperationResult mintInsertion(
     return OperationResult(state: state, dirtyIds: {});
   }
 
-  final decision = resolveCoalesce(
-    state,
-    createSpan(position, position),
-    input.id,
-    insertionSuggestionAttr,
-    (record) => record.kind == 'insertion' && record.author == input.author,
-  );
+  final decision = input.noCoalesce
+      ? CoalesceDecision(id: input.id, reusing: false)
+      : resolveCoalesce(
+          state,
+          createSpan(position, position),
+          input.id,
+          insertionSuggestionAttr,
+          (record) =>
+              record.kind == 'insertion' &&
+              record.author == input.author &&
+              record.groupId == input.groupId,
+        );
 
   final insertAttrs = {...attrs, insertionSuggestionAttr: decision.id.value};
   final plan = planInsertText(state, position, text, insertAttrs);
@@ -43,7 +50,82 @@ OperationResult mintInsertion(
             kind: 'insertion',
             author: input.author,
             createdAt: input.createdAt,
+            order: input.order ?? nextSuggestionOrder(),
+            groupId: input.groupId,
+            metadata: input.metadata,
           ));
+    }
+  });
+}
+
+/// Insert a tracked soft line break (`hard-break` embed) tagged with
+/// `insertionSuggestionId`.
+OperationResult mintLineBreak(
+  State state,
+  Position position,
+  SuggestionMintInput input,
+) {
+  final resolved = resolveBlock(state, position.blockId);
+  if (resolved == null) {
+    throw StateError('mintLineBreak: block "${position.blockId}" not found');
+  }
+  final block = resolved.block;
+  if (block.inlineContent == null) {
+    throw StateError(
+        'mintLineBreak: block "${position.blockId}" is not a leaf');
+  }
+  final totalLen = inlineContentLength(block.inlineContent!);
+  if (position.offset < 0 || position.offset > totalLen) {
+    throw RangeError('mintLineBreak: offset out of range');
+  }
+
+  final decision = input.noCoalesce
+      ? CoalesceDecision(id: input.id, reusing: false)
+      : resolveCoalesce(
+          state,
+          createSpan(position, position),
+          input.id,
+          insertionSuggestionAttr,
+          (record) =>
+              record.kind == 'insertion' &&
+              record.author == input.author &&
+              record.groupId == input.groupId,
+        );
+
+  final embed = EmbedItem(
+    embedType: hardBreakEmbedType,
+    attrs: {insertionSuggestionAttr: decision.id.value},
+    properties: const {},
+  );
+
+  return applyOperation(state, (doc) {
+    final map = resolved.kind == ResolvedBlockKind.embed
+        ? doc.getEmbedContentMap(position.blockId.value)
+        : (resolved.kind == ResolvedBlockKind.template
+            ? doc.getTemplateContentMap(position.blockId.value)
+            : doc.getBlockMap(position.blockId.value));
+    if (map != null) {
+      final content = map[BlockFields.inlineContent] as InlineContent? ??
+          InlineContent.empty;
+      final (left, right) =
+          splitInlineContentAtOffset(content, position.offset);
+      map[BlockFields.inlineContent] =
+          InlineContent(mergeAdjacentTextItems([...left, embed, ...right]));
+      doc.markDirty(position.blockId.value);
+    }
+    if (!decision.reusing) {
+      writeSuggestionRecordInTx(
+        doc,
+        SuggestionRecord(
+          id: decision.id,
+          kind: 'insertion',
+          author: input.author,
+          createdAt: input.createdAt,
+          order: input.order ?? nextSuggestionOrder(),
+          groupId: input.groupId,
+          metadata: input.metadata,
+        ),
+      );
     }
   });
 }
@@ -139,7 +221,7 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
       : planInsertText(state, start, text, insertAttrs,
           customEquals: customEquals);
 
-  return applyOperation(state, (d) {
+  final applied = applyOperation(state, (d) {
     for (final write in delPlan.writes) {
       if (startWrite != null && write.blockId == start.blockId) continue;
       applyDeletionStrikeInTx(
@@ -170,6 +252,9 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
     }
 
     insertTextInTx(d, insertPlan);
+    // The ¶s inside the struck span, keyed AFTER the insert at the seam (an
+    // own-insertion ¶ removal merges the next paragraph into the start block).
+    applyMarkStepKeysInTx(d, delPlan.steps, delPlan.id);
 
     if (delPlan.taggedAny && !delPlan.reusing) {
       writeSuggestionRecordInTx(
@@ -193,4 +278,6 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
           ));
     }
   });
+  return applyMarkStepRemovals(applied, delPlan.steps,
+      customEquals: customEquals);
 }

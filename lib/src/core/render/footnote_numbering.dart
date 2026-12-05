@@ -1,64 +1,77 @@
 /// Deterministic footnote numbering derived from document-order anchors.
+///
+/// Delegates to Wave 1's `lib/src/core/footnotes/` (`collectFootnoteAnchors`,
+/// `footnoteNumbers`, `formatCounter`) while preserving [buildFootnoteNumberIndex].
 library;
 
+import '../footnotes/collect_anchors.dart';
+import '../footnotes/format_counter.dart' as fn_counter;
+import '../footnotes/numbering.dart';
+import '../footnotes/policy.dart';
+import '../footnotes/types.dart';
 import '../state/block_id.dart';
-import '../state/block_traversal.dart';
-import '../state/inline_content.dart';
-import '../state/ops/insert_footnote.dart';
 import '../state/state.dart';
-import '../styles/format_counter.dart';
 
-Map<BlockId, String> buildFootnoteNumberIndex(State state,
-    {String? reset, String? format, Map<BlockId, int>? pageByBlock}) {
-  final result = <BlockId, String>{};
-  final root = getBlock(state, state.rootId);
-  final rawReset = root?.attrs['footnoteNumberingReset'];
-  final rawFormat = root?.attrs['footnoteNumberingFormat'];
-  final policyReset = reset ?? (rawReset is String ? rawReset : null);
-  final policyFormat = format ?? (rawFormat is String ? rawFormat : null);
-  final safeFormat = const {
-    'decimal',
-    'lower-alpha',
-    'upper-alpha',
-    'lower-roman',
-    'upper-roman',
-  }.contains(policyFormat)
-      ? policyFormat!
-      : 'decimal';
-  var number = 0;
-  Object? previousSection;
-  int? previousPage;
-  for (final block in iterateBlocksInDocumentOrder(state)) {
-    final content = block.inlineContent;
-    if (content == null) continue;
-    for (final item in content.items) {
-      if (item is! EmbedItem || item.embedType != footnoteAnchorEmbedType) {
-        continue;
-      }
-      final raw = item.properties['contentBlockId'];
-      if (raw is! String) continue;
-      Object? section;
-      var ancestor = block.parentId;
-      while (ancestor != null) {
-        final parent = getBlock(state, ancestor);
-        if (parent == null) break;
-        if (parent.type == 'section' || parent.attrs['sectionId'] != null) {
-          section = parent.id.value;
-          break;
-        }
-        ancestor = parent.parentId;
-      }
-      final page = pageByBlock?[block.id];
-      if ((policyReset == 'restart-per-section' &&
-              section != previousSection) ||
-          (policyReset == 'restart-per-page' && page != previousPage)) {
-        number = 0;
-      }
-      number++;
-      result[BlockId(raw)] = formatCounter(number, safeFormat);
-      previousSection = section;
-      previousPage = page;
-    }
+export '../footnotes/collect_anchors.dart'
+    show collectFootnoteAnchors, emptyFootnoteAnchors;
+export '../footnotes/numbering.dart'
+    show footnoteNumbers, footnoteRenumberedBlocks;
+export '../footnotes/policy.dart'
+    show
+        defaultFootnoteNumberingPolicy,
+        documentFootnotePolicy,
+        isValidFootnoteFormat,
+        isValidFootnoteReset;
+export '../footnotes/types.dart'
+    show
+        CounterFormat,
+        FootnoteAnchorRef,
+        FootnoteNumber,
+        FootnoteNumberingPolicy;
+
+/// Format a 1-based footnote counter under [format] (including `'symbol'` cycle).
+String formatFootnoteCounter(int value, CounterFormat format) =>
+    fn_counter.formatCounter(value, format);
+
+Map<BlockId, String> buildFootnoteNumberIndex(
+  State state, {
+  String? reset,
+  String? format,
+  Map<BlockId, int>? pageByBlock,
+}) {
+  final anchors = collectFootnoteAnchors(state);
+  if (anchors.isEmpty) return const <BlockId, String>{};
+
+  final docPolicy = documentFootnotePolicy(state);
+  final effectiveReset = isValidFootnoteReset(reset) ? reset! : docPolicy.reset;
+  final effectiveFormat =
+      isValidFootnoteFormat(format) ? format! : docPolicy.format;
+
+  // `restart-per-page` requires a per-contentBlockId page assignment. If the
+  // caller did not provide `pageByBlock` (e.g. pre-pagination render), fall
+  // back to `continuous` just like upstream `effectiveRenderPolicy`.
+  final canRestartPerPage =
+      effectiveReset == 'restart-per-page' && pageByBlock != null;
+  final policy = FootnoteNumberingPolicy(
+    reset: effectiveReset == 'restart-per-page' && !canRestartPerPage
+        ? 'continuous'
+        : effectiveReset,
+    format: effectiveFormat,
+  );
+
+  Map<BlockId, int>? pageAssignment;
+  if (canRestartPerPage) {
+    pageAssignment = <BlockId, int>{
+      for (final a in anchors) a.contentBlockId: pageByBlock[a.blockId] ?? 0,
+    };
   }
-  return result;
+
+  final numbered = footnoteNumbers(
+    anchors,
+    policy,
+    pageAssignment: pageAssignment,
+  );
+  return <BlockId, String>{
+    for (final entry in numbered.entries) entry.key: entry.value.formatted,
+  };
 }

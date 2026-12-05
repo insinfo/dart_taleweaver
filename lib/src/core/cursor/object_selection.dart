@@ -23,7 +23,7 @@ Selection? moveOffObjectSelection(
       ? findPrevContentBlock(state, objectId)
       : findNextContentBlock(state, objectId);
   if (target == null) return null;
-  final block = getBlock(state, target);
+  final block = resolveBlock(state, target)?.block;
   if (block == null) return null;
   final offset = direction == 'backward'
       ? inlineContentLength(block.inlineContent ?? InlineContent.empty)

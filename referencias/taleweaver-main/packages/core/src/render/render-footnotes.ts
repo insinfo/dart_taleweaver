@@ -5,7 +5,7 @@
  * footnotes module (numbering policy, anchor collection) and the render
  * walker. Holds the render-only policy adjustment (`effectiveRenderPolicy`),
  * the `RenderContext` factory that wires the body's leading-number lookup
- * (`makeRenderContext`), and the FN-8 incremental anchor-reuse guard
+ * (`makeRenderContext`), and the incremental anchor-reuse guard
  * (`footnoteAnchorsUnchanged` and its helpers).
  *
  * Dependency direction: this module imports render-side TYPES
@@ -18,7 +18,8 @@ import {
   docHasFootnotes,
   FOOTNOTE_ANCHOR_EMBED_TYPE,
 } from "../state";
-import type { Block, BlockId, State, SuggestionView } from "../state";
+import type { BookmarkRange } from "../state";
+import type { Block, BlockId, Document, SuggestionView } from "../state";
 import {
   documentFootnotePolicy,
   SECTION_BLOCK_TYPE,
@@ -30,30 +31,30 @@ import type { RenderContext } from "./block-view";
 import type { RenderOutput } from "./render";
 
 /**
- * FN-6.3: the EFFECTIVE footnote numbering policy for the RENDER pass. Reads the
+ * The EFFECTIVE footnote numbering policy for the RENDER pass. Reads the
  * document-level policy from the root block's raw attrs (`documentFootnotePolicy`
  * — the Google Docs default `{ continuous, decimal }` when unset/invalid), then
  * applies one render-only adjustment:
  *
  * **restart-per-page falls back to continuous here.** `restart-per-page`
  * numbering depends on which page each footnote lands on, which is only known
- * AFTER the `resolveFootnotes` layout pass (FN-4/FN-6.4). The render pass has no
+ * AFTER the `resolveFootnotes` layout pass. The render pass has no
  * `pageAssignment`, and `footnoteNumbers` THROWS for `restart-per-page` without
  * one. Substituting `continuous` renders a valid (if not yet per-page) sequence
- * instead of crashing. This is the documented FN-6.3 → FN-6.4 phasing: FN-6.3
- * lands the policy infrastructure; FN-6.4's two-pass cycle feeds per-page numbers
+ * instead of crashing. The backend layout-driver
+ * runs a second pass that feeds per-page numbers (via `footnoteNumbersOverride`)
  * from `resolveFootnotes` into the markers. Continuous and restart-per-section are
  * state-derivable and pass through unchanged.
  */
-export function effectiveRenderPolicy(state: State): FootnoteNumberingPolicy {
-  const policy = documentFootnotePolicy(state);
+export function effectiveRenderPolicy(document: Document): FootnoteNumberingPolicy {
+  const policy = documentFootnotePolicy(document);
   return policy.reset === "restart-per-page"
     ? { ...policy, reset: "continuous" }
     : policy;
 }
 
 /**
- * FN-8: shared frozen empty numbering map for the footnote-free path. A document
+ * Shared frozen empty numbering map for the footnote-free path. A document
  * with no footnotes (`docHasFootnotes(state) === false`) skips the O(N_blocks)
  * `collectFootnoteAnchors` walk entirely and uses `EMPTY_FOOTNOTE_ANCHORS` (from
  * the footnotes module) + this empty map instead — identical downstream behavior
@@ -78,15 +79,16 @@ export const EMPTY_FOOTNOTE_NUMBERS: ReadonlyMap<BlockId, FootnoteNumber> =
  * body number renders identically regardless of path.
  */
 export function makeRenderContext(
-  state: State,
+  document: Document,
   fnNumbers: ReadonlyMap<BlockId, FootnoteNumber>,
   listCounters: ReadonlyMap<BlockId, CounterValue>,
   suggestionView: SuggestionView = "suggesting",
+  bookmarks: ReadonlyMap<string, BookmarkRange> = new Map(),
 ): RenderContext {
-  const format = documentFootnotePolicy(state).format;
+  const format = documentFootnotePolicy(document).format;
   const suffix = format === "symbol" ? "" : ".";
   return {
-    state,
+    document,
     suggestionView,
     footnoteNumber: (contentBlockId: BlockId): string | undefined => {
       const formatted = fnNumbers.get(contentBlockId)?.formatted;
@@ -101,11 +103,12 @@ export function makeRenderContext(
       _scopeKey: string,
       blockId: BlockId,
     ): CounterValue | undefined => listCounters.get(blockId),
+    bookmarkRange: (bookmarkId: string): BookmarkRange | undefined => bookmarks.get(bookmarkId),
   };
 }
 
 /**
- * FN-8: decide whether the prior render cycle's cached footnote anchors (and
+ * Decide whether the prior render cycle's cached footnote anchors (and
  * thus the derived continuous numbering) can be REUSED for this incremental
  * cycle, skipping the O(N_blocks) `collectFootnoteAnchors` walk.
  *
@@ -113,7 +116,7 @@ export function makeRenderContext(
  *  1. the document has footnotes (`docHasFootnotes`) — a footnote-free doc has
  *     no cached anchors worth reusing and takes the empty-list short-circuit;
  *  2. NO block in `dirtyIds` carries a footnote anchor in its NEW (current
- *     state) OR PREV (prevState) inline content — the complete test for an
+ *     state) OR PREV (prevDocument) inline content — the complete test for an
  *     anchor add / remove / move, since every such block is dirty and either
  *     its new content (added/moved) or its prev content (removed/moved) holds
  *     the anchor; and
@@ -124,28 +127,28 @@ export function makeRenderContext(
  * Moving a NON-anchor block cannot reorder anchors, so it does not block reuse.
  */
 export function footnoteAnchorsUnchanged(
-  state: State,
-  prevState: State,
+  document: Document,
+  prevDocument: Document,
   dirtyIds: ReadonlySet<BlockId>,
   prev: RenderOutput,
 ): boolean {
-  if (!docHasFootnotes(state)) return false;
+  if (!docHasFootnotes(document)) return false;
   // Reuse only when `prev` actually cached anchors. Every render path (full +
   // incremental) populates `footnoteAnchors` whenever the doc has footnotes, so
   // this is true on any normal `prev`; the check doubles as the guard that we
   // have a list to reuse before scanning the dirty set.
   if (prev.footnoteAnchors.length === 0) return false;
-  // FN-6.3: the numbering map also depends on the DOCUMENT-LEVEL policy, which
+  // The numbering map also depends on the DOCUMENT-LEVEL policy, which
   // lives in the ROOT block's raw attrs (read by `documentFootnotePolicy`). A
   // policy change dirties the root but touches no anchor-bearing or section
   // block, so the per-block scan below would NOT catch it — reusing the stale
   // numbers. Force a recompute whenever the policy-bearing root is dirty (O(1)).
-  if (dirtyIds.has(state.rootId)) return false;
+  if (dirtyIds.has(document.rootId)) return false;
   for (const id of dirtyIds) {
-    if (blockIsSection(state, id) || blockIsSection(prevState, id)) return false;
+    if (blockIsSection(document, id) || blockIsSection(prevDocument, id)) return false;
     if (
-      blockHasFootnoteAnchor(getBlock(state, id)) ||
-      blockHasFootnoteAnchor(getBlock(prevState, id))
+      blockHasFootnoteAnchor(getBlock(document, id)) ||
+      blockHasFootnoteAnchor(getBlock(prevDocument, id))
     ) {
       return false;
     }
@@ -164,7 +167,7 @@ export function blockHasFootnoteAnchor(block: Block | null): boolean {
   return false;
 }
 
-/** True if the block with `id` in `state` is a `section`-type block. */
-export function blockIsSection(state: State, id: BlockId): boolean {
-  return getBlock(state, id)?.type === SECTION_BLOCK_TYPE;
+/** True if the block with `id` in `document` is a `section`-type block. */
+export function blockIsSection(document: Document, id: BlockId): boolean {
+  return getBlock(document, id)?.type === SECTION_BLOCK_TYPE;
 }

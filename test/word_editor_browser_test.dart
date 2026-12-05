@@ -71,7 +71,12 @@ void main() {
     test('Ctrl+Enter creates a manual page break through the host pipeline',
         () {
       final container = _appendContainer();
-      final editor = DigitalEditorHost.mount(container);
+      // Pin the platform: on macOS the primary modifier is Cmd, so a
+      // Ctrl+Enter event would (correctly) not map to a page break there.
+      final editor = DigitalEditorHost.mount(
+        container,
+        config: const DigitalEditorHostConfig(mac: false),
+      );
       addTearDown(() {
         editor.destroy();
         container.remove();

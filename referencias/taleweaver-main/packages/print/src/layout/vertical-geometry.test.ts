@@ -26,7 +26,7 @@
 import { describe, it, expect } from "vitest";
 import { INITIAL_COMPUTED_STYLE } from "@taleweaver/core";
 import type { WritingMode } from "@taleweaver/core";
-import { buildBlock, buildState, inlineContent, text } from "@taleweaver/core";
+import { buildBlock, buildDocument, inlineContent, text } from "@taleweaver/core";
 import { render } from "@taleweaver/core";
 import { cascadePass } from "@taleweaver/core";
 import { createDefaultComponentRegistry } from "@taleweaver/core";
@@ -36,6 +36,7 @@ import { makeRootContext } from "./layout-context";
 import { paginateRoot } from "./paginate";
 import { buildBlockFitMetas } from "./build-fit-metas";
 import { measurePass } from "./measure-pass";
+import { flattenContents } from "./group-children";
 import { IMPLICIT_SECTION_PLAN } from "./section-plan";
 import { makeVirtualLayoutTree } from "./virtual-layout-tree";
 import type { PageConfig } from "./page-config";
@@ -71,8 +72,8 @@ const pageConfig: PageConfig = {
  * (belt-and-braces; inheritance alone would suffice). The paragraph text wraps
  * into three lines under the narrow page.
  */
-function buildVerticalDoc(wm: WritingMode): ReturnType<typeof buildState> {
-  return buildState({
+function buildVerticalDoc(wm: WritingMode): ReturnType<typeof buildDocument> {
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({
@@ -95,8 +96,8 @@ function buildVerticalDoc(wm: WritingMode): ReturnType<typeof buildState> {
 
 /** Render + cascade the doc into a layout-ready ElementBox root. */
 function cascadedRoot(wm: WritingMode): ElementBox {
-  const state = buildVerticalDoc(wm);
-  const renderOutput = render(state, componentRegistry, attrRegistry);
+  const document = buildVerticalDoc(wm);
+  const renderOutput = render(document, componentRegistry, attrRegistry);
   const cascaded = cascadePass(renderOutput.root);
   if (cascaded.type !== "element") throw new Error("expected element root");
   return cascaded;
@@ -122,7 +123,7 @@ function virtualPage(root: ElementBox): PageBox {
     pageConfig.pageMargins.inlineEnd;
   const shaper = createMockShaper(CHAR_W, LINE_CROSS);
   const metas = buildBlockFitMetas(root, shaper, undefined, contentInline);
-  const plan = measurePass(metas, pageConfig, IMPLICIT_SECTION_PLAN, root.children);
+  const plan = measurePass(metas, pageConfig, IMPLICIT_SECTION_PLAN, flattenContents(root.children));
   const ctx = makeRootContext(
     root.computedStyle ?? INITIAL_COMPUTED_STYLE,
     pageConfig.pageInlineSize,

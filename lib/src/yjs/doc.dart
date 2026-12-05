@@ -8,6 +8,12 @@ import 'types.dart';
 typedef YDocObserver = void Function(YTransaction transaction);
 typedef YBeforeTransactionObserver = void Function(Object? origin);
 typedef YUpdateObserver = void Function(List<YStruct> structs, Object? origin);
+typedef YSubdocsObserver = void Function({
+  required Set<YDoc> added,
+  required Set<YDoc> removed,
+  required Set<YDoc> loaded,
+});
+typedef YLifecycleObserver = void Function();
 
 class YTransaction {
   final YDoc doc;
@@ -19,26 +25,219 @@ class YTransaction {
 
 class YDoc {
   static int _nextClientId = 1;
+  static int _nextGuidCounter = 1;
   final Map<String, YType> _share = {};
   final List<YDocObserver> _afterTransaction = [];
   final List<YBeforeTransactionObserver> _beforeTransaction = [];
   final List<YUpdateObserver> _updateObservers = [];
+  final List<YSubdocsObserver> _subdocsObservers = [];
+  final List<YLifecycleObserver> _loadObservers = [];
+  final List<YLifecycleObserver> _destroyObservers = [];
   final List<YEvent> _pendingEvents = [];
   final List<YStruct> _pendingStructs = [];
+  final Set<YDoc> _subdocs = {};
+  final Set<YDoc> _pendingSubdocsAdded = {};
+  final Set<YDoc> _pendingSubdocsRemoved = {};
+  final Set<YDoc> _pendingSubdocsLoaded = {};
   int _transactionDepth = 0;
   Object? _origin;
+  YStateVector? _beforeState;
+  bool _cleanupRunning = false;
+  final List<_TransactionCleanup> _cleanupQueue = [];
+  YDoc? _parentDoc;
+  bool _isLoaded = false;
+  bool _isDestroyed = false;
 
   final int clientId;
+  final String guid;
+  final bool autoLoad;
+  final bool shouldLoad;
+  final Map<String, dynamic>? meta;
   final YStructStore store = YStructStore();
 
   bool get inTransaction => _transactionDepth > 0;
+  bool get isLoaded => _isLoaded;
+  bool get isDestroyed => _isDestroyed;
+  Set<YDoc> get subdocs => Set<YDoc>.unmodifiable(_subdocs);
+  Set<String> getSubdocGuids() => _subdocs.map((d) => d.guid).toSet();
 
   /// Root shared types declared by this document, exposed for causal snapshot
   /// reconstruction without relying on JSON type erasure.
   Iterable<MapEntry<String, YType>> get sharedTypes =>
       _share.entries.map((entry) => MapEntry(entry.key, entry.value));
 
-  YDoc({int? clientId}) : clientId = clientId ?? _nextClientId++;
+  YDoc({
+    int? clientId,
+    String? guid,
+    this.autoLoad = false,
+    bool? shouldLoad,
+    this.meta,
+  })  : clientId = clientId ?? _nextClientId++,
+        guid = guid ?? 'doc-${_nextGuidCounter++}',
+        shouldLoad = shouldLoad ?? autoLoad {
+    store.onTypeItemDeleted = _deleteTypeChildren;
+  }
+
+  /// Yjs `ContentType.delete`: deleting a shared-type item deletes all of the
+  /// type's child items (recursively, through [YStructStore.deleteRange]).
+  void _deleteTypeChildren(YId id) {
+    final type = typeForItemId(id);
+    if (type == null) return;
+    for (final (start, length) in type.childRanges()) {
+      final end = start.clock + length;
+      var clock = start.clock;
+      while (clock < end) {
+        final entry = store.getIndex(YId(start.client, clock));
+        if (entry.index < 0) break;
+        final struct = entry.structs[entry.index];
+        final structEnd = struct.id.clock + struct.length;
+        final take = (end < structEnd ? end : structEnd) - clock;
+        if (struct is YItem && !struct.deleted) {
+          store.deleteRange(YId(start.client, clock), take);
+        }
+        clock += take;
+      }
+    }
+  }
+
+  /// Materialized shared type held by the item [id] (a [YTypeContent] item).
+  YType? typeForItemId(YId id) {
+    final entry = store.getIndex(id);
+    if (entry.index < 0) return null;
+    final struct = entry.structs[entry.index];
+    if (struct is! YItem || struct.content is! YTypeContent) return null;
+    return switch (_parentTypeFor(struct)) {
+      final YMap owner => owner.typeForItemId(id),
+      final YArray owner => owner.typeForItemId(id),
+      final YText owner => owner.typeForItemId(id),
+      _ => null,
+    };
+  }
+
+  /// Id of the shared-type item that contains [item], following origins
+  /// for items whose parent is implied (encoded without parent info).
+  /// `null` for children of root types.
+  YId? parentItemIdOf(YItem item) {
+    var current = item;
+    while (true) {
+      final parent = current.parent;
+      if (parent is YId) return parent;
+      if (parent is String && parent.isNotEmpty) return null;
+      final causal = current.origin ?? current.rightOrigin;
+      if (causal == null) return null;
+      final entry = store.getIndex(causal);
+      if (entry.index < 0) return null;
+      final previous = entry.structs[entry.index];
+      if (previous is! YItem || identical(previous, current)) return null;
+      current = previous;
+    }
+  }
+
+  /// Root name or parent item id of [item], suitable as an explicit
+  /// `parent` for a struct that carries no origins.
+  Object? explicitParentOf(YItem item) {
+    final parentItem = parentItemIdOf(item);
+    if (parentItem != null) return parentItem;
+    final owner = _parentTypeFor(item);
+    for (final entry in _share.entries) {
+      if (identical(entry.value, owner)) return entry.key;
+    }
+    return null;
+  }
+
+  void onSubdocs(YSubdocsObserver observer) => _subdocsObservers.add(observer);
+  void offSubdocs(YSubdocsObserver observer) =>
+      _subdocsObservers.remove(observer);
+  void onLoad(YLifecycleObserver observer) => _loadObservers.add(observer);
+  void offLoad(YLifecycleObserver observer) => _loadObservers.remove(observer);
+  void onDestroy(YLifecycleObserver observer) =>
+      _destroyObservers.add(observer);
+  void offDestroy(YLifecycleObserver observer) =>
+      _destroyObservers.remove(observer);
+
+  void load() {
+    if (_isLoaded) return;
+    _isLoaded = true;
+    for (final observer in List<YLifecycleObserver>.of(_loadObservers)) {
+      observer();
+    }
+    final parent = _parentDoc;
+    if (parent != null) {
+      for (final observer
+          in List<YSubdocsObserver>.of(parent._subdocsObservers)) {
+        observer(added: const {}, removed: const {}, loaded: {this});
+      }
+    }
+  }
+
+  void destroy() {
+    if (_isDestroyed) return;
+    _isDestroyed = true;
+    for (final sub in List<YDoc>.of(_subdocs)) {
+      sub.destroy();
+    }
+    _subdocs.clear();
+    final parent = _parentDoc;
+    if (parent != null) {
+      parent.unregisterSubdoc(this);
+    }
+    for (final observer in List<YLifecycleObserver>.of(_destroyObservers)) {
+      observer();
+    }
+    _afterTransaction.clear();
+    _beforeTransaction.clear();
+    _updateObservers.clear();
+    _subdocsObservers.clear();
+    _loadObservers.clear();
+    _destroyObservers.clear();
+  }
+
+  void registerSubdoc(YDoc subdoc) {
+    subdoc._parentDoc = this;
+    final added = _subdocs.add(subdoc);
+    if (!added) return;
+    if (_transactionDepth > 0) {
+      _pendingSubdocsAdded.add(subdoc);
+      _pendingSubdocsRemoved.remove(subdoc);
+      if (subdoc.shouldLoad) {
+        subdoc._isLoaded = true;
+        _pendingSubdocsLoaded.add(subdoc);
+      }
+    } else {
+      final loaded = <YDoc>{};
+      if (subdoc.shouldLoad) {
+        subdoc._isLoaded = true;
+        loaded.add(subdoc);
+      }
+      _notifySubdocs(added: {subdoc}, removed: const {}, loaded: loaded);
+    }
+  }
+
+  void unregisterSubdoc(YDoc subdoc) {
+    if (!_subdocs.remove(subdoc)) return;
+    if (identical(subdoc._parentDoc, this)) subdoc._parentDoc = null;
+    if (_transactionDepth > 0) {
+      _pendingSubdocsRemoved.add(subdoc);
+      _pendingSubdocsAdded.remove(subdoc);
+      _pendingSubdocsLoaded.remove(subdoc);
+    } else {
+      _notifySubdocs(added: const {}, removed: {subdoc}, loaded: const {});
+    }
+  }
+
+  void _notifySubdocs({
+    required Set<YDoc> added,
+    required Set<YDoc> removed,
+    required Set<YDoc> loaded,
+  }) {
+    if (added.isEmpty && removed.isEmpty && loaded.isEmpty) return;
+    final a = Set<YDoc>.unmodifiable(added);
+    final r = Set<YDoc>.unmodifiable(removed);
+    final l = Set<YDoc>.unmodifiable(loaded);
+    for (final observer in List<YSubdocsObserver>.of(_subdocsObservers)) {
+      observer(added: a, removed: r, loaded: l);
+    }
+  }
 
   YType get(String name) => _share.putIfAbsent(name, () {
         final type = YMap();
@@ -83,6 +282,7 @@ class YDoc {
     _transactionDepth++;
     if (_transactionDepth == 1) {
       _origin = origin;
+      _beforeState = store.stateVector;
       for (final observer
           in List<YBeforeTransactionObserver>.of(_beforeTransaction)) {
         observer(origin);
@@ -93,27 +293,83 @@ class YDoc {
     } finally {
       _transactionDepth--;
       if (_transactionDepth == 0) {
-        final events = List<YEvent>.of(_pendingEvents);
+        final cleanup = _TransactionCleanup(
+          origin: _origin,
+          events: List<YEvent>.of(_pendingEvents),
+          structs: List<YStruct>.of(_pendingStructs),
+          subdocsAdded: Set<YDoc>.of(_pendingSubdocsAdded),
+          subdocsRemoved: Set<YDoc>.of(_pendingSubdocsRemoved),
+          subdocsLoaded: Set<YDoc>.of(_pendingSubdocsLoaded),
+        );
         _pendingEvents.clear();
-        final structs = List<YStruct>.of(_pendingStructs);
         _pendingStructs.clear();
-        final transaction = YTransaction(this, _origin, events);
+        _pendingSubdocsAdded.clear();
+        _pendingSubdocsRemoved.clear();
+        _pendingSubdocsLoaded.clear();
         _origin = null;
-        if (events.isNotEmpty) {
-          final deepNotified = <YType>{};
-          final targets = <YType>{for (final event in events) event.target};
-          for (final type in targets) {
-            type.notifyTransaction(events, deepNotified);
+        _beforeState = null;
+        if (_cleanupRunning) {
+          // Like Yjs `cleanupTransactions`: a transaction started by an
+          // observer is not cleaned up re-entrantly; its observers run after
+          // the current transaction's observers have finished.
+          _cleanupQueue.add(cleanup);
+        } else {
+          _cleanupRunning = true;
+          final errors = <(Object, StackTrace)>[];
+          try {
+            _runCleanup(cleanup, errors);
+            while (_cleanupQueue.isNotEmpty) {
+              _runCleanup(_cleanupQueue.removeAt(0), errors);
+            }
+          } finally {
+            _cleanupQueue.clear();
+            _cleanupRunning = false;
+          }
+          if (errors.isNotEmpty) {
+            // Every observer ran and the update was emitted; surface the
+            // first observer failure like Yjs `callAll`.
+            Error.throwWithStackTrace(errors.first.$1, errors.first.$2);
           }
         }
-        for (final observer in List<YDocObserver>.of(_afterTransaction)) {
-          observer(transaction);
-        }
-        if (structs.isNotEmpty) {
-          for (final observer in List<YUpdateObserver>.of(_updateObservers)) {
-            observer(List<YStruct>.unmodifiable(structs), transaction.origin);
-          }
-        }
+      }
+    }
+  }
+
+  void _runCleanup(
+      _TransactionCleanup cleanup, List<(Object, StackTrace)> errors) {
+    void guarded(void Function() call) {
+      try {
+        call();
+      } catch (error, stack) {
+        errors.add((error, stack));
+      }
+    }
+
+    final events = cleanup.events;
+    final transaction = YTransaction(this, cleanup.origin, events);
+    if (events.isNotEmpty) {
+      final deepNotified = <YType>{};
+      final targets = <YType>{for (final event in events) event.target};
+      for (final type in targets) {
+        type.notifyTransaction(events, deepNotified,
+            transaction: transaction, errors: errors);
+      }
+    }
+    if (cleanup.subdocsAdded.isNotEmpty ||
+        cleanup.subdocsRemoved.isNotEmpty ||
+        cleanup.subdocsLoaded.isNotEmpty) {
+      guarded(() => _notifySubdocs(
+          added: cleanup.subdocsAdded,
+          removed: cleanup.subdocsRemoved,
+          loaded: cleanup.subdocsLoaded));
+    }
+    for (final observer in List<YDocObserver>.of(_afterTransaction)) {
+      guarded(() => observer(transaction));
+    }
+    if (cleanup.structs.isNotEmpty) {
+      for (final observer in List<YUpdateObserver>.of(_updateObservers)) {
+        guarded(() => observer(
+            List<YStruct>.unmodifiable(cleanup.structs), transaction.origin));
       }
     }
   }
@@ -189,7 +445,17 @@ class YDoc {
         target.restoreFromJson('');
         var offset = 0;
         for (final entry in delta) {
-          if (entry is! Map || entry['insert'] is! String) continue;
+          if (entry is! Map || !entry.containsKey('insert')) continue;
+          if (entry['insert'] is! String) {
+            target.insertEmbed(
+                offset,
+                entry['insert'],
+                entry['attributes'] is Map
+                    ? Map<String, dynamic>.from(entry['attributes'] as Map)
+                    : null);
+            offset += 1;
+            continue;
+          }
           final text = entry['insert'] as String;
           target.insert(offset, text);
           final attrs = entry['attributes'];
@@ -285,41 +551,94 @@ class YDoc {
   /// a second local update.
   void applyRemoteItem(YItem item) {
     if (item.deleted || item.content is YDeletedContent) return;
+    // Yjs Item.integrate: an item whose parent type was deleted is
+    // integrated as deleted.
+    final parentItem = parentItemIdOf(item);
+    if (parentItem != null) {
+      final entry = store.getIndex(parentItem);
+      if (entry.index >= 0 &&
+          entry.structs[entry.index].deleted &&
+          store.getIndex(item.id).index >= 0) {
+        store.deleteRange(item.id, item.length);
+        return;
+      }
+    }
+    final resolvedSub = _parentSubFor(item);
     if (item.content case YTypeContent(:final typeRef)) {
       final nested = switch (typeRef) {
         0 => YArray(),
         1 => YMap(),
-        3 => YText(),
+        // 2 = YTextRefID; 6 = YXmlTextRefID (a Y.Text subtype). 3 is kept
+        // for documents written by earlier versions of this port.
+        2 || 3 || 6 => YText(),
         _ => null,
       };
       if (nested == null) return;
       final owner = _parentTypeFor(item);
-      if (owner is YMap && item.parentSub != null) {
-        owner.applyRemote(item.parentSub!, nested, id: item.id);
+      if (owner is YMap && resolvedSub != null) {
+        owner.applyRemote(resolvedSub, nested,
+            id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
       } else if (owner is YArray) {
         owner.applyRemote([nested],
+            id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+      } else if (owner is YText) {
+        owner.applyRemote(_embedPlaceholder,
+            id: item.id,
+            origin: item.origin,
+            rightOrigin: item.rightOrigin,
+            isEmbed: true,
+            embed: nested);
+      }
+      return;
+    }
+    if (item.content case YDocContent(:final guid, :final options)) {
+      final existing = _subdocs.where((d) => d.guid == guid).firstOrNull;
+      final opts = options is Map ? Map<String, dynamic>.from(options) : null;
+      final subdoc = existing ??
+          YDoc(
+            guid: guid,
+            autoLoad: opts?['autoLoad'] == true,
+            meta: opts?['meta'] is Map
+                ? Map<String, dynamic>.from(opts!['meta'] as Map)
+                : null,
+          );
+      final owner = _parentTypeFor(item);
+      if (owner is YMap && resolvedSub != null) {
+        owner.applyRemote(resolvedSub, subdoc,
+            id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+      } else if (owner is YArray) {
+        owner.applyRemote([subdoc],
             id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
       }
       return;
     }
-    final owner =
-        (item.parent is String && (item.parent as String).isNotEmpty) ||
-                item.parent is YId ||
-                item.parentSub != null ||
-                item.origin != null ||
-                item.rightOrigin != null
-            ? _parentTypeFor(item)
-            : null;
-    if (owner is YMap && item.parentSub != null) {
+    final owner = item.parent is String ||
+            item.parent is YId ||
+            resolvedSub != null ||
+            item.origin != null ||
+            item.rightOrigin != null
+        ? _parentTypeFor(item)
+        : null;
+    if (owner is YMap && resolvedSub != null) {
       if (item.content is List && item.content.length == 1) {
-        owner.applyRemote(item.parentSub!, item.content.first, id: item.id);
+        owner.applyRemote(resolvedSub, item.content.first,
+            id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
         return;
       }
     }
     if (owner is YText && item.content is YFormatContent) {
       final marker = item.content as YFormatContent;
       owner.applyRemoteFormat(marker.key, marker.value,
-          origin: item.origin, rightOrigin: item.rightOrigin);
+          id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+      return;
+    }
+    if (owner is YText && item.content is YEmbedContent) {
+      owner.applyRemote(_embedPlaceholder,
+          id: item.id,
+          origin: item.origin,
+          rightOrigin: item.rightOrigin,
+          isEmbed: true,
+          embed: (item.content as YEmbedContent).value);
       return;
     }
     if (owner is YText && item.content is String) {
@@ -333,20 +652,50 @@ class YDoc {
       return;
     }
     final parent = _rootNameFor(item);
-    if (parent == null || parent.isEmpty) return;
+    if (parent == null || (parent.isEmpty && !_share.containsKey(''))) {
+      return;
+    }
     final content = item.content;
-    if (content is String) {
+    if (content is YFormatContent) {
+      getText(parent).applyRemoteFormat(content.key, content.value,
+          id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+    } else if (content is YEmbedContent) {
+      getText(parent).applyRemote(_embedPlaceholder,
+          id: item.id,
+          origin: item.origin,
+          rightOrigin: item.rightOrigin,
+          isEmbed: true,
+          embed: content.value);
+    } else if (content is String) {
       final target = getText(parent);
       target.applyRemote(content,
           id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
     } else if (content is List) {
-      if (item.parentSub != null && content.length == 1) {
-        getMap(parent).applyRemote(item.parentSub!, content.first, id: item.id);
+      if (resolvedSub != null && content.length == 1) {
+        getMap(parent).applyRemote(resolvedSub, content.first,
+            id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
       } else {
         getArray(parent).applyRemote(content,
             id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
       }
     }
+  }
+
+  YType? resolveParentType(YItem item) => _parentTypeFor(item);
+
+  String? resolveParentSub(YItem item) => _parentSubFor(item);
+
+  String? _parentSubFor(YItem item) {
+    if (item.parentSub != null) return item.parentSub;
+    final causal = item.origin ?? item.rightOrigin;
+    if (causal == null) return null;
+    final index = store.getIndex(causal);
+    if (index.index >= 0 && index.structs[index.index] is YItem) {
+      final prev = index.structs[index.index] as YItem;
+      if (identical(prev, item)) return null;
+      return _parentSubFor(prev);
+    }
+    return null;
   }
 
   YType? _parentTypeFor(YItem item) {
@@ -356,17 +705,29 @@ class YDoc {
       if (causal != null) {
         final index = store.getIndex(causal);
         if (index.index >= 0 && index.structs[index.index] is YItem) {
-          return _parentTypeFor(index.structs[index.index] as YItem);
+          final prev = index.structs[index.index] as YItem;
+          if (!identical(prev, item)) return _parentTypeFor(prev);
         }
+        return null;
       }
-      return null;
+      // No origins: the item carries its parent explicitly, so an empty
+      // name is the root type named '' (Yjs `doc.get()`). It is only
+      // resolved when that root was declared, because low-level structs
+      // recorded without a parent also use ''.
+      return _share[''];
     }
-    if (parent is String && parent.isNotEmpty) {
+    if (parent is String) {
       final existing = _share[parent];
       if (existing != null) return existing;
       if (item.parentSub != null) return getMap(parent);
-      if (item.content is String) return getText(parent);
-      if (item.content is List) return getArray(parent);
+      if (item.content is String ||
+          item.content is YEmbedContent ||
+          item.content is YFormatContent) {
+        return getText(parent);
+      }
+      if (item.content is List || item.content is YDocContent) {
+        return getArray(parent);
+      }
       return getMap(parent);
     }
     if (parent is! YId) return null;
@@ -375,11 +736,18 @@ class YDoc {
     final parentStruct = index.structs[index.index];
     if (parentStruct is! YItem) return null;
     final owner = _parentTypeFor(parentStruct);
-    if (owner is YMap && parentStruct.parentSub != null) {
-      final nested = owner.get(parentStruct.parentSub!);
-      return nested is YType ? nested : null;
+    if (owner is YMap) {
+      final byId = owner.typeForItemId(parentStruct.id);
+      if (byId != null) return byId;
+      final sub = _parentSubFor(parentStruct);
+      if (sub != null) {
+        final nested = owner.get(sub);
+        return nested is YType ? nested : null;
+      }
+      return null;
     }
     if (owner is YArray) return owner.typeForItemId(parentStruct.id) ?? owner;
+    if (owner is YText) return owner.typeForItemId(parentStruct.id) ?? owner;
     return owner;
   }
 
@@ -387,31 +755,45 @@ class YDoc {
     if (struct is! YItem) return;
     final take = length ?? struct.length;
     final owner = _parentTypeFor(struct);
-    if (owner is YText && struct.content is String) {
+    final sub = _parentSubFor(struct);
+    if (owner is YText &&
+        (struct.content is String ||
+            struct.content is YEmbedContent ||
+            struct.content is YFormatContent ||
+            struct.content is YTypeContent)) {
       owner.applyRemoteDeleteRange(struct.id, offset, take);
       return;
     }
-    if (owner is YArray && struct.content is List) {
+    if (owner is YArray &&
+        (struct.content is List ||
+            struct.content is YTypeContent ||
+            struct.content is YDocContent)) {
       owner.applyRemoteDeleteRange(struct.id, offset, take);
       return;
     }
-    if (owner is YMap && struct.content is List && struct.parentSub != null) {
-      owner.applyRemoteDelete(struct.id, key: struct.parentSub);
+    if (owner is YMap && sub != null) {
+      owner.applyRemoteDelete(struct.id, key: sub);
       return;
     }
     final parent = _rootNameFor(struct);
-    if (parent == null || parent.isEmpty) return;
-    if (struct.content is String) {
+    if (parent == null || (parent.isEmpty && !_share.containsKey(''))) {
+      return;
+    }
+    if (struct.content is String ||
+        struct.content is YEmbedContent ||
+        struct.content is YFormatContent) {
       getText(parent).applyRemoteDeleteRange(struct.id, offset, take);
-    } else if (struct.content is List && struct.parentSub != null) {
-      getMap(parent).applyRemoteDelete(struct.id, key: struct.parentSub);
+    } else if (sub != null) {
+      getMap(parent).applyRemoteDelete(struct.id, key: sub);
     } else if (struct.content is List) {
       getArray(parent).applyRemoteDeleteRange(struct.id, offset, take);
     }
   }
 
   String? _rootNameFor(YItem item) {
-    if (item.parent is String && (item.parent as String).isNotEmpty) {
+    if (item.parent is String &&
+        ((item.parent as String).isNotEmpty ||
+            (item.origin == null && item.rightOrigin == null))) {
       return item.parent as String;
     }
     final origin = item.origin ?? item.rightOrigin;
@@ -423,6 +805,17 @@ class YDoc {
   }
 
   void recordChange(YEvent event) {
+    // Yjs only reports changes on types that existed before the transaction
+    // (`addChangedTypeToTransaction`): a type created in this transaction is
+    // announced by its parent's insertion event instead.
+    final itemId = event.target.parentItemId;
+    final before = _beforeState;
+    if (_transactionDepth > 0 &&
+        before != null &&
+        itemId != null &&
+        itemId.clock >= before[itemId.client]) {
+      return;
+    }
     if (_transactionDepth == 0) {
       transact(() {
         _pendingEvents.add(event);
@@ -484,4 +877,24 @@ class YDoc {
     _pendingStructs.add(struct);
     return id;
   }
+}
+
+const _embedPlaceholder = '\uFFFC';
+
+class _TransactionCleanup {
+  final Object? origin;
+  final List<YEvent> events;
+  final List<YStruct> structs;
+  final Set<YDoc> subdocsAdded;
+  final Set<YDoc> subdocsRemoved;
+  final Set<YDoc> subdocsLoaded;
+
+  _TransactionCleanup({
+    required this.origin,
+    required this.events,
+    required this.structs,
+    required this.subdocsAdded,
+    required this.subdocsRemoved,
+    required this.subdocsLoaded,
+  });
 }

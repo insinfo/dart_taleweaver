@@ -7,7 +7,7 @@
  *
  * Runs under `@taleweaver/print`'s jsdom test env so `browserHtmlParser`'s
  * `DOMParser` is present. Fixtures are built via the core barrel —
- * `buildDocumentFromTree` lowers a declarative `BlockNode` tree to a `State`.
+ * `buildDocumentFromTree` lowers a declarative `BlockNode` tree to a `Document`.
  *
  * Round-trip fidelity is SEMANTIC, not id-level: decode mints fresh block ids
  * (the binary serializer owns id-preserving interchange), so every assertion
@@ -18,14 +18,15 @@ import {
   createTestAllocator,
   buildDocumentFromTree,
   getBlock,
+  lastLeafBlock,
   newListId,
   classifyListDef,
-  getListDefsForState,
+  getListDefsForDocument,
   FOOTNOTE_ANCHOR_EMBED_TYPE,
   INLINE_IMAGE_EMBED_TYPE,
   HTML_FORMAT,
   createHtmlDocumentSerializer,
-  type State,
+  type Document,
   type BlockId,
   type ContainerBlockNode,
   type BlockNode,
@@ -36,6 +37,9 @@ import {
   type ReadonlyAttrs,
 } from "@taleweaver/core";
 import { browserHtmlParser } from "./html-parser";
+import { createDefaultComponentRegistry } from "@taleweaver/core";
+
+const TEST_RESOLVER = createDefaultComponentRegistry();
 
 function nth<T>(arr: readonly T[], i: number, what = "element"): T {
   const v = arr[i];
@@ -44,7 +48,7 @@ function nth<T>(arr: readonly T[], i: number, what = "element"): T {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Fixture builders (declarative BlockNode trees → State).
+// Fixture builders (declarative BlockNode trees → Document).
 // ─────────────────────────────────────────────────────────────────────────
 
 function text(s: string, attrs: ReadonlyAttrs = {}): TextItem {
@@ -81,13 +85,13 @@ function table(rows: ContainerBlockNode[], attrs: ReadonlyAttrs = {}): Container
 function build(
   children: BlockNode[],
   listDefs: Record<string, ListDef> = {},
-): State {
+): Document {
   const root: ContainerBlockNode = { type: "document", children };
-  return buildDocumentFromTree(root, listDefs, createTestAllocator("fx"));
+  return buildDocumentFromTree(root, listDefs, createTestAllocator("fx"), TEST_RESOLVER);
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Semantic readers over a State (compare by content, never by id).
+// Semantic readers over a Document (compare by content, never by id).
 // ─────────────────────────────────────────────────────────────────────────
 
 interface SemBlock {
@@ -104,12 +108,12 @@ function markSet(attrs: ReadonlyAttrs): string[] {
 }
 
 /** Walk the main tree in document order, returning the FLAT leaf sequence. */
-function readLeaves(state: State): SemBlock[] {
+function readLeaves(document: Document): SemBlock[] {
   const out: SemBlock[] = [];
-  const root = getBlock(state, state.rootId);
+  const root = getBlock(document, document.rootId);
   if (root === null) return out;
   const visit = (id: BlockId): void => {
-    const block = getBlock(state, id);
+    const block = getBlock(document, id);
     if (block === null) return;
     if (block.inlineContent !== null) {
       const inlineParts: Array<[string, string[]]> = [];
@@ -121,23 +125,26 @@ function readLeaves(state: State): SemBlock[] {
         }
       }
       out.push({ type: block.type, attrs: block.attrs, inline: inlineParts });
+    } else if (block.firstChildId === null) {
+      // An atomic leaf (image, hr) stores no inline content; a childless container reads as an implicit paragraph.
+      out.push({ type: block.type, attrs: block.attrs, inline: [] });
     } else {
-      let childId = block.firstChildId;
+      let childId: BlockId | null = block.firstChildId;
       while (childId !== null) {
-        const child = getBlock(state, childId);
+        const child = getBlock(document, childId);
         if (child === null) break;
         visit(childId);
         childId = child.nextSiblingId;
       }
     }
   };
-  visit(state.rootId);
+  visit(document.rootId);
   return out;
 }
 
-function roundTrip(state: State): State {
-  const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("dec") });
-  return ser.decode(ser.encode(state));
+function roundTrip(document: Document): Document {
+  const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("dec") });
+  return ser.decode(ser.encode(document));
 }
 
 afterEach(() => {
@@ -146,7 +153,7 @@ afterEach(() => {
 
 describe("createHtmlDocumentSerializer", () => {
   it("exposes the taleweaver-html format id", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("d") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("d") });
     expect(ser.format).toBe(HTML_FORMAT);
     expect(HTML_FORMAT).toBe("taleweaver-html");
   });
@@ -155,7 +162,7 @@ describe("createHtmlDocumentSerializer", () => {
   it("semantically round-trips headings, paragraphs, nested lists, marks, image, hard-break", () => {
     const olId = newListId();
     const ulId = newListId();
-    const state = build(
+    const document = build(
       [
         heading(1, inline(text("Chapter One"))),
         para(inline(text("Once "), text("upon", { italic: true }), text(" a time."))),
@@ -170,8 +177,8 @@ describe("createHtmlDocumentSerializer", () => {
       { [olId]: decimalDef(), [ulId]: discDef() },
     );
 
-    const before = readLeaves(state);
-    const after = readLeaves(roundTrip(state));
+    const before = readLeaves(document);
+    const after = readLeaves(roundTrip(document));
 
     // Same doc-order sequence of block types.
     expect(after.map((b) => b.type)).toEqual(before.map((b) => b.type));
@@ -184,17 +191,17 @@ describe("createHtmlDocumentSerializer", () => {
     const listItems = after.filter((b) => b.type === "list-item");
     expect(listItems.map((b) => b.attrs.listLevel)).toEqual([0, 1, 0, 0]);
     // The first three share ONE listId (the ordered list); the fourth is the bullet list.
-    const defs = getListDefsForState(roundTrip(state));
+    const defs = getListDefsForDocument(roundTrip(document));
     // Re-derive from a single decode so ids line up:
-    const dec = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("once") });
-    const decoded = dec.decode(dec.encode(state));
+    const dec = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("once") });
+    const decoded = dec.decode(dec.encode(document));
     const decItems = readLeaves(decoded).filter((b) => b.type === "list-item");
     const olDecId = nth(decItems, 0, "list-item").attrs.listId;
     expect(nth(decItems, 1, "list-item").attrs.listId).toBe(olDecId);
     expect(nth(decItems, 2, "list-item").attrs.listId).toBe(olDecId);
     const ulDecId = nth(decItems, 3, "list-item").attrs.listId;
     expect(ulDecId).not.toBe(olDecId);
-    const decDefs = getListDefsForState(decoded);
+    const decDefs = getListDefsForDocument(decoded);
     const olDef = decDefs.get(typeof olDecId === "string" ? olDecId : "");
     const ulDef = decDefs.get(typeof ulDecId === "string" ? ulDecId : "");
     expect(olDef).toBeDefined();
@@ -230,7 +237,7 @@ describe("createHtmlDocumentSerializer", () => {
   // alt has three meaningful states: non-empty (labeled), "" (decorative —
   // PRESERVED as alt=""), absent (unlabeled — NO alt attribute).
   it("encodes image alt: labeled → alt=\"…\", decorative → alt=\"\", absent → no alt attr", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("enc") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("enc") });
 
     const labeled = build([
       { type: "image", attrs: { src: "barn.png", alt: 'A "red" barn' }, inlineContent: inline() },
@@ -253,7 +260,7 @@ describe("createHtmlDocumentSerializer", () => {
   });
 
   it("decodes <img alt>: \"Cat\" → alt:\"Cat\", \"\" → alt:\"\", missing → no alt key", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("dec-alt") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("dec-alt") });
 
     const labeled = readLeaves(ser.decode('<body><img src="x" alt="Cat"></body>'))
       .find((b) => b.type === "image");
@@ -271,12 +278,12 @@ describe("createHtmlDocumentSerializer", () => {
   });
 
   it("round-trips image alt through encode→decode (all 3 states preserved)", () => {
-    const state = build([
+    const document = build([
       { type: "image", attrs: { src: "barn.png", alt: "A red barn" }, inlineContent: inline() },
       { type: "image", attrs: { src: "spacer.png", alt: "" }, inlineContent: inline() },
       { type: "image", attrs: { src: "plain.png" }, inlineContent: inline() },
     ]);
-    const after = readLeaves(roundTrip(state)).filter((b) => b.type === "image");
+    const after = readLeaves(roundTrip(document)).filter((b) => b.type === "image");
     expect(nth(after, 0, "image").attrs.alt).toBe("A red barn");
     expect(nth(after, 1, "image").attrs.alt).toBe("");
     expect("alt" in nth(after, 1, "image").attrs).toBe(true);
@@ -289,7 +296,7 @@ describe("createHtmlDocumentSerializer", () => {
   // src/width/height/alt. Binary owns lossless round-trip; HTML must at least
   // emit the <img> so it survives an HTML export.
   it("encodes an inline-image embed as an inline <img> inside its <p>", () => {
-    const state = build([
+    const document = build([
       para(inline(
         text("see "),
         {
@@ -301,8 +308,8 @@ describe("createHtmlDocumentSerializer", () => {
         text(" here"),
       )),
     ]);
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("inimg") });
-    const html = ser.encode(state);
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("inimg") });
+    const html = ser.encode(document);
     // The <img> is INLINE — it sits inside the <p>, between the two text runs,
     // NOT as a block sibling of the <p>.
     expect(html).toContain(
@@ -315,7 +322,7 @@ describe("createHtmlDocumentSerializer", () => {
   // vbscript:/file: from <img src> for consistency with <a href> + the decode
   // side (defense-in-depth), keeping the two image paths byte-identical.
   it("sanitizes a dangerous src on an inline-image <img> (mirrors block <img>)", () => {
-    const inlineState = build([
+    const inlineDocument = build([
       para(inline({
         kind: "embed",
         embedType: INLINE_IMAGE_EMBED_TYPE,
@@ -323,12 +330,12 @@ describe("createHtmlDocumentSerializer", () => {
         properties: { src: "javascript:alert(1)", width: 40, height: 30, alt: "x" },
       })),
     ]);
-    const blockState = build([
+    const blockDocument = build([
       { type: "image", attrs: { src: "javascript:alert(1)", width: 40, height: 30, alt: "x" }, inlineContent: inline() },
     ]);
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("xssimg") });
-    const inlineHtml = ser.encode(inlineState);
-    const blockHtml = ser.encode(blockState);
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("xssimg") });
+    const inlineHtml = ser.encode(inlineDocument);
+    const blockHtml = ser.encode(blockDocument);
     // The dangerous scheme is dropped from BOTH, identically.
     expect(inlineHtml).not.toContain("javascript:");
     expect(blockHtml).not.toContain("javascript:");
@@ -343,7 +350,7 @@ describe("createHtmlDocumentSerializer", () => {
       "<h1>The Brave Tailor</h1>" +
       "<p>Once there was a <strong>brave</strong> little tailor.</p>" +
       "<p>He set out into the world.</p>";
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("frag") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("frag") });
     const leaves = readLeaves(ser.decode(html));
     expect(leaves.map((b) => b.type)).toEqual(["heading", "paragraph", "paragraph"]);
     expect(nth(leaves, 0, "leaf").attrs.level).toBe(1);
@@ -382,7 +389,7 @@ describe("createHtmlDocumentSerializer", () => {
       "</ol>" +
       "<p>The <a href=\"https://example.com/keepers-log\">keepers' log</a> waits.</p>";
 
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("fairy") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("fairy") });
     const leaves = readLeaves(ser.decode(html));
 
     // The full doc-order block-type sequence.
@@ -421,7 +428,7 @@ describe("createHtmlDocumentSerializer", () => {
     const decItems = readLeaves(decoded).filter((b) => b.type === "list-item");
     const decUlId = nth(decItems, 0, "list-item").attrs.listId;
     const decOlId = nth(decItems, 3, "list-item").attrs.listId;
-    const defs = getListDefsForState(decoded);
+    const defs = getListDefsForDocument(decoded);
     const ulDef = defs.get(typeof decUlId === "string" ? decUlId : "");
     const olDef = defs.get(typeof decOlId === "string" ? decOlId : "");
     expect(ulDef).toBeDefined();
@@ -448,8 +455,8 @@ describe("createHtmlDocumentSerializer", () => {
     ]);
     // The link is the document's last block; assert the href round-tripped (the
     // SemBlock mark-set drops the URL, so read the raw TextItem).
-    const decRoot = getBlock(decoded, decoded.rootId);
-    const linkPara = getBlock(decoded, decRoot?.lastChildId ?? decoded.rootId);
+    // the root holds sections — the last paragraph is the last LEAF.
+    const linkPara = getBlock(decoded, lastLeafBlock(decoded, decoded.rootId) ?? decoded.rootId);
     const linkItem = linkPara?.inlineContent?.items.find(
       (i): i is TextItem => i.kind === "text" && i.attrs.link !== undefined,
     );
@@ -468,7 +475,7 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §5 / M1 — order-independent mark accumulation.
   it("accumulates marks order-independently (<strong><em> ≡ <em><strong>)", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("oi") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("oi") });
     const a = readLeaves(ser.decode("<p><strong><em>x</em></strong></p>"));
     const b = readLeaves(ser.decode("<p><em><strong>x</strong></em></p>"));
     expect(nth(a, 0, "leaf").inline).toEqual([["x", ["bold", "italic"]]]);
@@ -477,7 +484,7 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §5 / M2 — <a href> round-trips the URL into attrs.link.
   it("round-trips <a href> into attrs.link", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("a") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("a") });
     const html = '<p>visit <a href="https://example.test/page">my site</a> now</p>';
     const decoded = ser.decode(html);
     const block = getBlock(decoded, getMainFirstLeaf(decoded));
@@ -498,7 +505,7 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §5 / C2 — arbitrarily-nested lists round-trip levels (one listId across levels).
   it("round-trips a 2-level nested list to listLevels 0 and 1 sharing one listId", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("nest") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("nest") });
     const html = "<ul><li>outer<ul><li>inner</li></ul></li></ul>";
     const decoded = ser.decode(html);
     const items = readLeaves(decoded).filter((b) => b.type === "list-item");
@@ -515,17 +522,17 @@ describe("createHtmlDocumentSerializer", () => {
   // #554 — DECODE reads <ol start>/<li value> back into the list model, closing
   // the round-trip half of #552 (the encode side already emits them).
   it("decodes <ol start=N> into the list def's level-0 start", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("olstart") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("olstart") });
     const decoded = ser.decode(`<body><ol start="5"><li>a</li><li>b</li></ol></body>`);
     const items = readLeaves(decoded).filter((b) => b.type === "list-item");
     const listId = nth(items, 0, "list-item").attrs.listId;
-    const def = getListDefsForState(decoded).get(typeof listId === "string" ? listId : "");
+    const def = getListDefsForDocument(decoded).get(typeof listId === "string" ? listId : "");
     expect(def).toBeDefined();
     expect(def?.levels[0]?.start).toBe(5);
   });
 
   it("decodes <li value=N> into the item's listCounterOverride attr", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("livalue") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("livalue") });
     const decoded = ser.decode(`<body><ol><li>a</li><li value="5">b</li><li>c</li></ol></body>`);
     const items = readLeaves(decoded).filter((b) => b.type === "list-item");
     expect(nth(items, 0, "list-item").attrs.listCounterOverride).toBeUndefined();
@@ -534,11 +541,11 @@ describe("createHtmlDocumentSerializer", () => {
   });
 
   it("decodes <ol start=N> on a NESTED level into that level's def start", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("nestolstart") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("nestolstart") });
     const decoded = ser.decode(`<body><ol><li>a<ol start="3"><li>b</li></ol></li></ol></body>`);
     const items = readLeaves(decoded).filter((b) => b.type === "list-item");
     const listId = nth(items, 0, "list-item").attrs.listId;
-    const def = getListDefsForState(decoded).get(typeof listId === "string" ? listId : "");
+    const def = getListDefsForDocument(decoded).get(typeof listId === "string" ? listId : "");
     expect(def).toBeDefined();
     // level 0 default start 1; level 1 start 3.
     expect(def?.levels[0]?.start).toBe(1);
@@ -553,7 +560,7 @@ describe("createHtmlDocumentSerializer", () => {
     // renumber from 5 and re-encode would emit <ol start="5">, diverging from the
     // original bare <ol>. This is the ONLY assertion that fails if the fill is removed.
     const listId = "L";
-    const state = build(
+    const document = build(
       [
         listItem(listId, 0, inline(text("a"))),
         listItem(listId, 1, inline(text("b"))),
@@ -569,8 +576,8 @@ describe("createHtmlDocumentSerializer", () => {
         },
       },
     );
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("fill") });
-    const html = ser.encode(state);
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("fill") });
+    const html = ser.encode(document);
     // Level 1 carries the explicit start; level 2 is a BARE <ol> (default 1).
     expect(html).toContain(`<ol start="5">`);
     expect(html).toContain(`<ol><li>c`);
@@ -580,7 +587,7 @@ describe("createHtmlDocumentSerializer", () => {
   it("ROUND-TRIPS list start/restart ordinals through HTML (encode→decode→encode stable) [#554]", () => {
     // An ordered list that starts at 5 with a mid-list restart to 9.
     const listId = "L1";
-    const state = build(
+    const document = build(
       [
         listItem(listId, 0, inline(text("a"))),
         { type: "list-item", attrs: { listId, listLevel: 0, listCounterOverride: 9 }, inlineContent: inline(text("b")) },
@@ -588,8 +595,8 @@ describe("createHtmlDocumentSerializer", () => {
       ],
       { [listId]: { levels: [{ style: "decimal", start: 5, restart: "after-break" }] } },
     );
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("rt") });
-    const html = ser.encode(state);
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("rt") });
+    const html = ser.encode(document);
     // Sanity: the encode side emits the ordinals (already shipped in #552).
     expect(html).toBe(`<body><ol start="5"><li>a</li><li value="9">b</li><li>c</li></ol></body>`);
     // The round-trip is STABLE: decoding then re-encoding reproduces the same HTML
@@ -600,7 +607,7 @@ describe("createHtmlDocumentSerializer", () => {
   // §4 — inline MARKS inside an <li> are preserved (regression: walkList used to
   // descend into the mark element and drop the mark).
   it("preserves inline marks inside a list item", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("limk") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("limk") });
     const decoded = ser.decode("<ul><li><strong>bold</strong> rest</li></ul>");
     const items = readLeaves(decoded).filter((b) => b.type === "list-item");
     expect(items.length).toBe(1);
@@ -610,7 +617,7 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §4 — a <br> inside an <li> becomes a hard-break embed (same regression).
   it("preserves a hard-break inside a list item", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("libr") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("libr") });
     const decoded = ser.decode("<ol><li>a<br>b</li></ol>");
     const items = readLeaves(decoded).filter((b) => b.type === "list-item");
     expect(items.length).toBe(1);
@@ -619,7 +626,7 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §4 / §5 — unsupported elements ignored but recursed into.
   it("ignores unsupported wrappers but keeps their inline text", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("u") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("u") });
     const html = "<p>hello <span>brave</span> world</p><div>aside text</div>";
     const leaves = readLeaves(ser.decode(html));
     // The <span>'s text survives inside the paragraph.
@@ -631,7 +638,7 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §4 / §5 — empty / whitespace HTML → single empty-paragraph doc (no throw).
   it("decodes empty or whitespace HTML to a single empty-paragraph doc", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("e") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("e") });
     for (const html of ["", "   \n  ", "<div></div>", "<!-- comment -->"]) {
       const leaves = readLeaves(ser.decode(html));
       expect(leaves.length).toBe(1);
@@ -646,15 +653,15 @@ describe("createHtmlDocumentSerializer", () => {
     setNodeEnv("development");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
-      const state = build([
+      const document = build([
         para(inline(
           text("body "),
           { kind: "embed", embedType: FOOTNOTE_ANCHOR_EMBED_TYPE, attrs: {}, properties: {} },
           text(" more"),
         )),
       ]);
-      const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("fn") });
-      const html = ser.encode(state);
+      const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("fn") });
+      const html = ser.encode(document);
       // (a) The anchor is omitted from the HTML.
       expect(html).not.toContain(FOOTNOTE_ANCHOR_EMBED_TYPE);
       // (b) A dev-mode warning fired, naming the dropped type + the binary escape.
@@ -678,7 +685,7 @@ describe("createHtmlDocumentSerializer", () => {
   // decode to two distinct listIds.
   it("encodes non-consecutive same-listId runs as two lists → two distinct ids (I4)", () => {
     const shared = newListId();
-    const state = build(
+    const document = build(
       [
         listItem(shared, 0, inline(text("a"))),
         para(inline(text("interlude"))),
@@ -686,8 +693,8 @@ describe("createHtmlDocumentSerializer", () => {
       ],
       { [shared]: decimalDef() },
     );
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("i4") });
-    const html = ser.encode(state);
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("i4") });
+    const html = ser.encode(document);
     // Two separate <ol> elements in the output.
     expect((html.match(/<ol>/g) ?? []).length).toBe(2);
     const decoded = ser.decode(html);
@@ -698,9 +705,9 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §4 — HTML escaping on encode.
   it("HTML-escapes special characters in text on encode", () => {
-    const state = build([para(inline(text('a < b & c > d "q"')))]);
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("esc") });
-    const html = ser.encode(state);
+    const document = build([para(inline(text('a < b & c > d "q"')))]);
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("esc") });
+    const html = ser.encode(document);
     expect(html).toContain("&lt;");
     expect(html).toContain("&amp;");
     expect(html).toContain("&gt;");
@@ -711,7 +718,7 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §4 — decode accepts alt tags (<b>/<i>/<del>).
   it("decodes alt mark tags <b>/<i>/<del> equivalently", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("alt") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("alt") });
     const leaves = readLeaves(ser.decode("<p><b>x</b><i>y</i><del>z</del></p>"));
     const marksOf = (t: string) => nth(leaves, 0, "leaf").inline.find(([tt]) => tt === t)?.[1];
     expect(marksOf("x")).toEqual(["bold"]);
@@ -721,12 +728,12 @@ describe("createHtmlDocumentSerializer", () => {
 
   // §4 — <hr> round-trips to a horizontal-line block.
   it("round-trips <hr> to a horizontal-line block", () => {
-    const state = build([
+    const document = build([
       para(inline(text("above"))),
       { type: "horizontal-line", inlineContent: inline() },
       para(inline(text("below"))),
     ]);
-    const after = readLeaves(roundTrip(state));
+    const after = readLeaves(roundTrip(document));
     expect(after.map((b) => b.type)).toEqual(["paragraph", "horizontal-line", "paragraph"]);
   });
 
@@ -734,21 +741,21 @@ describe("createHtmlDocumentSerializer", () => {
   // (where a downstream consumer could open it and run script). The wrapper is
   // dropped; the link TEXT is preserved. Mirrors the Cmd/Ctrl-click allowlist.
   it("drops the <a> wrapper for a javascript: link on encode (keeps the text)", () => {
-    const state = build([para(inline(text("click "), text("here", { link: "javascript:alert(1)" })))]);
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("xss") });
-    const html = ser.encode(state);
+    const document = build([para(inline(text("click "), text("here", { link: "javascript:alert(1)" })))]);
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("xss") });
+    const html = ser.encode(document);
     expect(html).not.toContain("javascript:");
     expect(html).not.toContain("<a ");
     expect(html).toContain("here"); // the link text still renders
   });
 
   it("keeps the <a> wrapper for a safe https link AND a relative link on encode", () => {
-    const state = build([
+    const document = build([
       para(inline(text("a", { link: "https://ok.test/x" }))),
       para(inline(text("b", { link: "/relative/path" }))),
     ]);
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("safe") });
-    const html = ser.encode(state);
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("safe") });
+    const html = ser.encode(document);
     expect(html).toContain('<a href="https://ok.test/x">a</a>');
     expect(html).toContain('<a href="/relative/path">b</a>');
   });
@@ -756,13 +763,13 @@ describe("createHtmlDocumentSerializer", () => {
   // #470: tables were silently dropped on encode (a container block hit
   // encodeLeaf's default → ""). They now serialize to <table>/<tr>/<td>.
   it("encodes a table (was silently dropped) — <table>/<tr>/<td> with cell text", () => {
-    const state = build([
+    const document = build([
       table([
         tableRow([cell([para(inline(text("A")))]), cell([para(inline(text("B")))])]),
         tableRow([cell([para(inline(text("C")))]), cell([para(inline(text("D")))])]),
       ]),
     ]);
-    const html = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("t") }).encode(state);
+    const html = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("t") }).encode(document);
     expect(html).toContain("<table>");
     expect(html).toContain("</table>");
     expect(html).toContain("<tr><td><p>A</p></td><td><p>B</p></td></tr>");
@@ -770,43 +777,45 @@ describe("createHtmlDocumentSerializer", () => {
   });
 
   it("emits a <colgroup> with per-column widths from columnWidths", () => {
-    const state = build([
+    const document = build([
       table(
         [tableRow([cell([para(inline(text("X")))]), cell([para(inline(text("Y")))])])],
         { columnWidths: [0.25, 0.75] },
       ),
     ]);
-    const html = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("cw") }).encode(state);
+    const html = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("cw") }).encode(document);
     expect(html).toContain("<colgroup>");
     expect(html).toContain('<col style="width:25%">');
     expect(html).toContain('<col style="width:75%">');
   });
 
   it("emits rowspan/colspan only for a cell whose span attr is > 1", () => {
-    const state = build([
+    const document = build([
       table([
         tableRow([
           cell([para(inline(text("S")))], { rowSpan: 2, colSpan: 3 }),
           cell([para(inline(text("T")))]),
         ]),
+        // The grid model clamps a span to the table's rows: rowspan=2 needs a second row.
+        tableRow([cell([para(inline(text("U")))])]),
       ]),
     ]);
-    const html = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("sp") }).encode(state);
+    const html = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("sp") }).encode(document);
     expect(html).toContain('<td rowspan="2" colspan="3"><p>S</p></td>');
     expect(html).toContain("<td><p>T</p></td>"); // omitted span → no attrs
   });
 
   it("encodes an empty cell as <td></td> (common in pasted tables)", () => {
-    const state = build([
+    const document = build([
       table([tableRow([cell([para(inline())]), cell([para(inline(text("Z")))])])]),
     ]);
-    const html = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("ec") }).encode(state);
+    const html = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("ec") }).encode(document);
     expect(html).toContain("<td><p></p></td><td><p>Z</p></td>");
   });
 
   it("recursively encodes block content inside a cell (a nested list)", () => {
     const lid = "L1";
-    const state = build(
+    const document = build(
       [
         table([
           tableRow([
@@ -816,23 +825,23 @@ describe("createHtmlDocumentSerializer", () => {
       ],
       { [lid]: discDef() },
     );
-    const html = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("nl") }).encode(state);
+    const html = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("nl") }).encode(document);
     expect(html).toContain("<td><ul><li>one</li><li>two</li></ul></td>");
   });
 });
 
 // First leaf of the main tree (helper for link assertions).
-function getMainFirstLeaf(state: State): BlockId {
-  const root = getBlock(state, state.rootId);
+function getMainFirstLeaf(document: Document): BlockId {
+  const root = getBlock(document, document.rootId);
   let id = root?.firstChildId ?? null;
   while (id !== null) {
-    const b = getBlock(state, id);
+    const b = getBlock(document, id);
     if (b === null) break;
     if (b.inlineContent !== null) return id;
     id = b.firstChildId;
   }
   // Fallback to root (never expected in these fixtures).
-  return state.rootId;
+  return document.rootId;
 }
 
 // NODE_ENV helpers (typed globalThis read/write — mirrors the dom dev-gate).
@@ -866,7 +875,7 @@ describe("html-decode hardening", () => {
   });
 
   it("decode recovers items from a directly-nested <ul><ul> (no intervening <li>) (F1)", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("nest") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("nest") });
     const decoded = ser.decode("<body><ul><li>a<ul><ul><li>b</li></ul></ul></li></ul></body>");
     const items = readLeaves(decoded).filter((b) => b.type === "list-item");
     expect(items.map((b) => b.inline[0]?.[0])).toEqual(["a", "b"]);
@@ -876,21 +885,21 @@ describe("html-decode hardening", () => {
   // F2: decode is the untrusted-input trust boundary; sanitize dangerous URL
   // schemes symmetrically with the #466 export fix (isExportSafeLinkUrl).
   it("decode drops a dangerous-scheme <a href> but keeps the link text (F2)", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("xss-a") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("xss-a") });
     const decoded = ser.decode('<body><p><a href="javascript:alert(1)">x</a></p></body>');
     const p = readLeaves(decoded).find((b) => b.type === "paragraph");
     expect(p?.inline).toEqual([["x", []]]); // text survives, no `link` mark
   });
 
   it("decode drops a dangerous-scheme <img src> (F2)", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("xss-i") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("xss-i") });
     const decoded = ser.decode('<body><img src="javascript:alert(1)"></body>');
     const img = readLeaves(decoded).find((b) => b.type === "image");
     expect(img?.attrs.src).toBe("");
   });
 
   it("decode KEEPS safe http(s) <a href> and <img src> (F2 precision)", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("safe") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("safe") });
     const decoded = ser.decode(
       '<body><p><a href="https://ok.test">x</a></p><img src="https://ok.test/i.png"></body>',
     );
@@ -904,7 +913,7 @@ describe("html-decode hardening", () => {
   // into auto-hyphenation without repeating attrs on every paragraph. (Auto-
   // hyphenation Slice 5: the example app authors `<div lang="en" hyphens="auto">`.)
   it("decode inherits lang/hyphens/text-align from a wrapping element to descendant blocks", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("inh") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("inh") });
     const decoded = ser.decode(
       '<body><div lang="en" hyphens="auto" style="text-align: justify">' +
         "<p>first</p><h2>head</h2><ul><li>item</li></ul></div></body>",
@@ -925,7 +934,7 @@ describe("html-decode hardening", () => {
   });
 
   it("decode lets a child element's own lang override the inherited one; invalid hyphens is ignored", () => {
-    const ser = createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("ovr") });
+    const ser = createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("ovr") });
     const decoded = ser.decode(
       '<body><div lang="en" hyphens="auto">' +
         '<p lang="de" hyphens="sometimes">x</p><p>y</p></div></body>',
@@ -942,9 +951,9 @@ describe("html-decode hardening", () => {
 
 describe("createHtmlDocumentSerializer — table DECODE (#480)", () => {
   function makeSer() {
-    return createHtmlDocumentSerializer({ parseHtml: browserHtmlParser, allocator: createTestAllocator("tbl") });
+    return createHtmlDocumentSerializer({ blockKindResolver: TEST_RESOLVER, parseHtml: browserHtmlParser, allocator: createTestAllocator("tbl") });
   }
-  function decodeBody(html: string): State {
+  function decodeBody(html: string): Document {
     return makeSer().decode(`<body>${html}</body>`);
   }
   function reencode(html: string): string {
@@ -956,9 +965,9 @@ describe("createHtmlDocumentSerializer — table DECODE (#480)", () => {
   interface TableShape { attrs: ReadonlyAttrs; rows: CellShape[][] }
 
   /** Find the first `table` block; return its attrs + a per-cell [colSpan,rowSpan,text] matrix. */
-  function firstTable(state: State): TableShape | null {
+  function firstTable(document: Document): TableShape | null {
     const collectText = (bid: BlockId): string => {
-      const blk = getBlock(state, bid);
+      const blk = getBlock(document, bid);
       if (blk === null) return "";
       if (blk.inlineContent !== null) {
         return blk.inlineContent.items.map((it) => (it.kind === "text" ? it.text : "")).join("");
@@ -966,7 +975,7 @@ describe("createHtmlDocumentSerializer — table DECODE (#480)", () => {
       let out = "";
       let c = blk.firstChildId;
       while (c !== null) {
-        const cb = getBlock(state, c);
+        const cb = getBlock(document, c);
         if (cb === null) break;
         out += collectText(c);
         c = cb.nextSiblingId;
@@ -974,27 +983,28 @@ describe("createHtmlDocumentSerializer — table DECODE (#480)", () => {
       return out;
     };
 
-    const root = getBlock(state, state.rootId);
-    let id = root?.firstChildId ?? null;
+    // the root holds sections only; the body blocks live in the final section.
+    const section = getBlock(document, getBlock(document, document.rootId)?.lastChildId ?? document.rootId);
+    let id = section?.firstChildId ?? null;
     let tableId: BlockId | null = null;
     while (id !== null) {
-      const b = getBlock(state, id);
+      const b = getBlock(document, id);
       if (b === null) break;
       if (b.type === "table") { tableId = id; break; }
       id = b.nextSiblingId;
     }
     if (tableId === null) return null;
-    const tableB = getBlock(state, tableId);
+    const tableB = getBlock(document, tableId);
     if (tableB === null) return null;
     const rows: CellShape[][] = [];
     let rowId = tableB.firstChildId;
     while (rowId !== null) {
-      const rowB = getBlock(state, rowId);
+      const rowB = getBlock(document, rowId);
       if (rowB === null) break;
       const cells: CellShape[] = [];
       let cellId = rowB.firstChildId;
       while (cellId !== null) {
-        const cellB = getBlock(state, cellId);
+        const cellB = getBlock(document, cellId);
         if (cellB === null) break;
         cells.push({ colSpan: cellB.attrs.colSpan, rowSpan: cellB.attrs.rowSpan, text: collectText(cellId) });
         cellId = cellB.nextSiblingId;
@@ -1026,7 +1036,10 @@ describe("createHtmlDocumentSerializer — table DECODE (#480)", () => {
   });
 
   it("reads colspan/rowspan > 1 as attrs; = 1 omitted", () => {
-    const t = firstTable(decodeBody('<table><tr><td colspan="2" rowspan="3">x</td><td>y</td></tr></table>'));
+    const t = firstTable(decodeBody(
+      // rowspan=3 needs three rows: the grid model clamps a span to the table's rows.
+      '<table><tr><td colspan="2" rowspan="3">x</td><td>y</td></tr><tr><td>z</td></tr><tr><td>w</td></tr></table>',
+    ));
     expect(t?.rows[0]?.[0]?.colSpan).toBe(2);
     expect(t?.rows[0]?.[0]?.rowSpan).toBe(3);
     expect(t?.rows[0]?.[1]?.colSpan).toBeUndefined();
@@ -1063,7 +1076,9 @@ describe("createHtmlDocumentSerializer — table DECODE (#480)", () => {
 
   it("recovers a nested table inside a cell", () => {
     const html = "<table><tr><td><table><tr><td><p>inner</p></td></tr></table></td></tr></table>";
-    expect(reencode(html)).toContain(html);
+    // A block object is always followed by a paragraph — the cell (and
+    // the document) gain a trailing empty paragraph after the nested table.
+    expect(reencode(html)).toContain("<table><tr><td><table><tr><td><p>inner</p></td></tr></table><p></p></td></tr></table>");
   });
 
   it("treats <th> like <td> and preserves cell marks", () => {

@@ -22,6 +22,9 @@ import { emitPdf, type EmitPdfInput } from "./emit-pdf";
 import { mapAccessibilityTree, type PdfStructureNode } from "./pdf-structure";
 import { parsePdf, type ParsedPdf } from "./pdf-parse";
 import { createMockImageProvider } from "./mock-image-provider";
+import { createDefaultComponentRegistry } from "@taleweaver/core";
+
+const TEST_RESOLVER = createDefaultComponentRegistry();
 
 function nth<T>(arr: readonly T[], i: number, what = "element"): T {
   const v = arr[i];
@@ -83,10 +86,10 @@ function buildTaggedInput(): {
     ],
   };
 
-  const state = core.buildDocumentFromTree(
+  const document = core.buildDocumentFromTree(
     tree,
     { L1: ORDERED_DEF },
-    core.createTestAllocator("blk"),
+    core.createTestAllocator("blk"), TEST_RESOLVER
   );
 
   // Geometry-free editor config (Phase 0b: `measurer` moved to the print
@@ -110,25 +113,20 @@ function buildTaggedInput(): {
   // Insert a page header and type into it (a `banner` template body → /Artifact,
   // dropped from the structure tree). Done through the REAL editor so the header
   // materializes into each page's `headerSlot`.
-  const selection = core.initialSelectionForState(state);
-  let editor = core.createEditorStateFromState(state, selection, config);
-  editor = core.reduceEditor(editor, { type: "INSERT_HEADER" }, config);
-  editor = core.reduceEditor(editor, { type: "INSERT_TEXT", text: "Header" }, config);
+  const selection = core.initialSelectionForDocument(document);
+  let editor = core.createEditor(config, { document, selection: selection });
+  editor.dispatch({ type: "INSERT_HEADER" });
+  editor.dispatch({ type: "INSERT_TEXT", text: "Header" });
 
   // Run the print backend's render → cascade → layout pipeline (the geometric
   // half that left core in the dual-mode split) to get the paginated tree.
-  const layoutConfig: LayoutConfig = {
-    measurer: core.createMockMeasurer(8, 16),
-    componentRegistry,
-    attrRegistry,
-    pageConfig,
-  };
-  const layoutTree = createLayoutDriver(layoutConfig).rebuild(editor.state, containerWidth, null);
+  const layoutConfig: LayoutConfig = { measurer: core.createMockMeasurer(8, 16) };
+  const layoutTree = createLayoutDriver(layoutConfig).rebuild({ document: editor.document, config: editor.config, containerWidth, lastDirtyIds: null });
   if (layoutTree.type !== "virtual-root") {
     throw new Error("tagged-pdf test: expected a paginated VirtualLayoutTree");
   }
 
-  const mapped = mapAccessibilityTree(core.buildAccessibilityTree(editor.state));
+  const mapped = mapAccessibilityTree(core.buildAccessibilityTree(editor.document));
   if (mapped === null) throw new Error("tagged-pdf test: structureTree mapped to null");
 
   // A real image provider so the labeled figure draws an XObject (the structRef
@@ -271,8 +269,10 @@ describe("emitPdf — tagged PDF (#526 T5)", () => {
     const top = childElems(pdf, doc.body);
     const roles = top.map((c) => c.role);
 
-    // Order-faithful top-level roles. NO Lbl/LBody/TR/TH/TD here (nested).
-    expect(roles).toEqual(["H1", "P", "P", "L", "Figure", "Table"]);
+    // Order-faithful top-level roles. NO Lbl/LBody/TR/TH/TD here (nested). Each block
+    // object (both images, the rule, the table) is followed by its mandatory empty
+    // paragraph (invariant I) — tagged P like any paragraph.
+    expect(roles).toEqual(["H1", "P", "P", "L", "Figure", "P", "P", "P", "Table", "P"]);
 
     // No banner StructElem anywhere (header is /Artifact); no separator/HR element.
     const allElems = Array.from({ length: pdf.objectCount }, (_, i) => pdf.object(i + 1) ?? "")

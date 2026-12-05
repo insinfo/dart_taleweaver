@@ -13,35 +13,30 @@ import * as Y from "yjs";
 import {
   createYDoc,
   getSuggestionsMap,
-  getBlocksMap,
-  getEmbedContentsMap,
-  getTemplateContentsMap,
-  getTreeMaps,
 } from "./yjs-doc";
+import { getRegistry } from "./registry";
 import {
   writeSuggestionRecordInTx,
   readSuggestionRecord,
   buildSuggestionRangeIndex,
   resolveSuggestionRange,
   getSuggestions,
-  SUGGESTION_RESOLVE_ORIGIN,
   INSERTION_SUGGESTION_ATTR,
   DELETION_SUGGESTION_ATTR,
-  FORMATTING_SUGGESTION_ATTR,
-  BLOCK_JOIN_SUGGESTION_EMBED_TYPE,
+  formattingSuggestionKey,
   type SuggestionId,
   type SuggestionRecord,
 } from "./suggestions";
+import { markParagraphMarkDeletion } from "./ops/merge-blocks";
 import {
-  buildState,
+  buildDocument,
   buildBlock,
   inlineContent,
   text,
-  embed,
-} from "../test-utils/state-builders";
+} from "../test-utils/document-builders";
 import { asBlockId } from "./block-id";
-import { applyOperation, type State } from "./state";
-import { STATE_INTERNAL } from "./state-internal";
+import { applyOperation, type Document } from "./document";
+import { DOCUMENT_INTERNAL } from "./document-internal";
 import { createHistory } from "./history";
 import { insertText } from "./ops/insert-text";
 import { createPosition } from "./block-position";
@@ -60,17 +55,9 @@ describe("suggestions — 6th side-table Y.Map (slice 1.1)", () => {
     expect(getSuggestionsMap(doc)).toBe(getSuggestionsMap(doc));
   });
 
-  it("the suggestions map is NOT one of the block-tree maps (excluded from TREE_MAP_GETTERS)", () => {
+  it("the suggestions map is NOT the block registry (side-tables are not block trees)", () => {
     const doc = createYDoc();
-    const suggestions = getSuggestionsMap(doc);
-    const treeMaps = getTreeMaps(doc);
-    // The block-tree maps are exactly blocks / embedContents / templateContents.
-    expect(treeMaps).toContain(getBlocksMap(doc));
-    expect(treeMaps).toContain(getEmbedContentsMap(doc));
-    expect(treeMaps).toContain(getTemplateContentsMap(doc));
-    // The suggestions side-table must NOT be among them (mirror the comments /
-    // listDefs exclusion — side-tables are not block trees).
-    expect(treeMaps).not.toContain(suggestions);
+    expect(getSuggestionsMap(doc)).not.toBe(getRegistry(doc));
   });
 });
 
@@ -140,8 +127,8 @@ describe("suggestions — 6th Y.UndoManager tracked scope (slice 1.4)", () => {
   const ROOT = asBlockId("doc");
   const PARA = asBlockId("p");
 
-  function freshDoc(): State {
-    return buildState({
+  function freshDoc(): Document {
+    return buildDocument({
       rootId: ROOT,
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -174,13 +161,13 @@ describe("suggestions — 6th Y.UndoManager tracked scope (slice 1.4)", () => {
     });
     history.commit(written, { before: null, after: null });
 
-    const docAfterWrite = written.state[STATE_INTERNAL].doc;
+    const docAfterWrite = written.document[DOCUMENT_INTERNAL].doc;
     expect(getSuggestionsMap(docAfterWrite).size).toBe(1);
     expect(readSuggestionRecord(docAfterWrite, record.id)).toEqual(record);
 
     const undone = history.undo();
     if (undone === null) throw new Error("expected undo to return a result");
-    const docAfterUndo = undone.state[STATE_INTERNAL].doc;
+    const docAfterUndo = undone.document[DOCUMENT_INTERNAL].doc;
     expect(getSuggestionsMap(docAfterUndo).size).toBe(0);
     expect(readSuggestionRecord(docAfterUndo, record.id)).toBeNull();
   });
@@ -206,13 +193,13 @@ describe("suggestions — 6th Y.UndoManager tracked scope (slice 1.4)", () => {
     // undo entry (beginEntry closes the prior group) whose transaction never
     // touches the suggestions map.
     history.beginEntry("insert", 10_000);
-    const typed = insertText(written.state, createPosition(PARA, 0), "X", {});
+    const typed = insertText(written.document, createPosition(PARA, 0), "X", {});
     history.commit(typed, { before: null, after: null });
 
     // Undo the text edit: the suggestion record must SURVIVE.
     const undone = history.undo();
     if (undone === null) throw new Error("expected undo to return a result");
-    const docAfterUndo = undone.state[STATE_INTERNAL].doc;
+    const docAfterUndo = undone.document[DOCUMENT_INTERNAL].doc;
     expect(getSuggestionsMap(docAfterUndo).size).toBe(1);
     expect(readSuggestionRecord(docAfterUndo, record.id)).toEqual(record);
   });
@@ -223,8 +210,8 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
    * doc > [ p("AB" tagged s1, "C") ] — the first text item carries the
    * insertion suggestion id `s1`, the second is untagged.
    */
-  function oneTaggedRun(): State {
-    return buildState({
+  function oneTaggedRun(): Document {
+    return buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -242,8 +229,8 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
   }
 
   it("buildSuggestionRangeIndex resolves a tagged run's [start, end-after] span", () => {
-    const state = oneTaggedRun();
-    const index = buildSuggestionRangeIndex(state);
+    const document = oneTaggedRun();
+    const index = buildSuggestionRangeIndex(document);
     const range = index.get("s1" as SuggestionId);
     expect(range).toBeDefined();
     // "AB" occupies offsets [0,2); range start = offset 0, end = offset 2.
@@ -252,16 +239,16 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
   });
 
   it("resolveSuggestionRange returns the single id's range, null for an unknown id", () => {
-    const state = oneTaggedRun();
-    const range = resolveSuggestionRange(state, "s1" as SuggestionId);
+    const document = oneTaggedRun();
+    const range = resolveSuggestionRange(document, "s1" as SuggestionId);
     expect(range?.start).toEqual(createPosition(asBlockId("p"), 0));
     expect(range?.end).toEqual(createPosition(asBlockId("p"), 2));
-    expect(resolveSuggestionRange(state, "nope" as SuggestionId)).toBeNull();
+    expect(resolveSuggestionRange(document, "nope" as SuggestionId)).toBeNull();
   });
 
-  it("indexes all three attr dimensions + a break-suggestion embed by its properties.suggestionId", () => {
-    // p1: "X"(del s-del) "Y"(fmt s-fmt) [block-join-suggestion s-join] ; p2: "Z"(ins s-ins)
-    const state = buildState({
+  it("indexes all three attr dimensions + a paragraph-join boundary tag", () => {
+    // p1: "X"(del s-del) "Y"(fmt s-fmt) ; p2: "Z"(ins s-ins), tagged with join s-join
+    const base = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({
@@ -277,8 +264,7 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
           nextSiblingId: "p2",
           inlineContent: inlineContent([
             text("X", { [DELETION_SUGGESTION_ATTR]: "s-del" }),
-            text("Y", { [FORMATTING_SUGGESTION_ATTR]: "s-fmt" }),
-            embed(BLOCK_JOIN_SUGGESTION_EMBED_TYPE, { suggestionId: "s-join" }),
+            text("Y", { [formattingSuggestionKey("s-fmt" as SuggestionId)]: true }),
           ]),
         }),
         buildBlock({
@@ -292,7 +278,12 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
         }),
       ],
     });
-    const index = buildSuggestionRangeIndex(state);
+    const document = markParagraphMarkDeletion(base, asBlockId("p1"), {
+      id: "s-join" as SuggestionId,
+      author: "alice",
+      createdAt: 1,
+    }).document;
+    const index = buildSuggestionRangeIndex(document);
 
     expect(index.get("s-del" as SuggestionId)).toEqual({
       start: createPosition(asBlockId("p1"), 0),
@@ -302,10 +293,10 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
       start: createPosition(asBlockId("p1"), 1),
       end: createPosition(asBlockId("p1"), 2),
     });
-    // The join embed sits at offset 2 (after "X","Y"), occupying [2,3).
+    // The join boundary runs from the end of p1 to the start of p2.
     expect(index.get("s-join" as SuggestionId)).toEqual({
       start: createPosition(asBlockId("p1"), 2),
-      end: createPosition(asBlockId("p1"), 3),
+      end: createPosition(asBlockId("p2"), 0),
     });
     expect(index.get("s-ins" as SuggestionId)).toEqual({
       start: createPosition(asBlockId("p2"), 0),
@@ -316,7 +307,7 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
   it("a cross-block insertion (same id on text in two blocks) spans both blocks", () => {
     // Same id `s1` tags "AB" in p1 and "CD" in p2 — the range runs from p1:0
     // to p2:2 (after the last tagged item in document order).
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({
@@ -345,7 +336,7 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
         }),
       ],
     });
-    const range = resolveSuggestionRange(state, "s1" as SuggestionId);
+    const range = resolveSuggestionRange(document, "s1" as SuggestionId);
     expect(range?.start).toEqual(createPosition(asBlockId("p1"), 0));
     expect(range?.end).toEqual(createPosition(asBlockId("p2"), 2));
   });
@@ -355,7 +346,7 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
     // footnote-body block (`embedContents`) must resolve to that body block's
     // span — pre-MT-2 the scan only visited the main tree and returned null.
     // A main-tree suggestion in the SAME doc still resolves unchanged.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -381,16 +372,16 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
       ],
     });
 
-    const bodyRange = resolveSuggestionRange(state, "s-body" as SuggestionId);
+    const bodyRange = resolveSuggestionRange(document, "s-body" as SuggestionId);
     expect(bodyRange?.start).toEqual(createPosition(asBlockId("fnp"), 0));
     expect(bodyRange?.end).toEqual(createPosition(asBlockId("fnp"), 4));
 
-    const mainRange = resolveSuggestionRange(state, "s-main" as SuggestionId);
+    const mainRange = resolveSuggestionRange(document, "s-main" as SuggestionId);
     expect(mainRange?.start).toEqual(createPosition(asBlockId("p"), 0));
     expect(mainRange?.end).toEqual(createPosition(asBlockId("p"), 1));
   });
 
-  it("getSuggestions joins records with their ranges and flags orphaned-by-absence", () => {
+  it("getSuggestions joins records with their ranges and never surfaces a rangeless record", () => {
     const liveRecord: SuggestionRecord = {
       id: "s1" as SuggestionId,
       kind: "insertion",
@@ -404,7 +395,7 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
       createdAt: 2,
     };
     // Tag p with `s1` only; `s-orphan` tags nothing.
-    let state = buildState({
+    let document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -418,32 +409,27 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
         }),
       ],
     });
-    state = applyOperation(state, (doc) => {
+    document = applyOperation(document, (doc) => {
       writeSuggestionRecordInTx(doc, liveRecord);
       writeSuggestionRecordInTx(doc, orphanRecord);
-      return new Set<BlockId>([state.rootId]);
-    }).state;
+      return new Set<BlockId>([document.rootId]);
+    }).document;
 
-    const resolved = getSuggestions(state);
+    const resolved = getSuggestions(document);
     const byId = new Map(resolved.map((r) => [r.id, r]));
 
     const live = byId.get("s1" as SuggestionId);
     expect(live).toBeDefined();
-    expect(live?.orphaned).toBe(false);
     expect(live?.kind).toBe("insertion");
     expect(live?.range).toEqual({
       start: createPosition(asBlockId("p"), 0),
       end: createPosition(asBlockId("p"), 2),
     });
 
-    const orphan = byId.get("s-orphan" as SuggestionId);
-    expect(orphan).toBeDefined();
-    expect(orphan?.orphaned).toBe(true);
-    expect(orphan?.range).toBeNull();
-    expect(orphan?.kind).toBe("deletion");
+    expect(byId.has("s-orphan" as SuggestionId)).toBe(false);
   });
 
-  it("a record tagging NO item resolves to orphaned:true, range:null", () => {
+  it("a record tagging NO item has no range and is not surfaced", () => {
     const record: SuggestionRecord = {
       id: "s-lonely" as SuggestionId,
       kind: "formatting",
@@ -451,7 +437,7 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
       createdAt: 9,
       proposedAttrs: { bold: true },
     };
-    let state = buildState({
+    let document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -463,26 +449,26 @@ describe("suggestions — range index + read (slice 2 piece A)", () => {
         }),
       ],
     });
-    state = applyOperation(state, (doc) => {
+    document = applyOperation(document, (doc) => {
       writeSuggestionRecordInTx(doc, record);
-      return new Set<BlockId>([state.rootId]);
-    }).state;
+      return new Set<BlockId>([document.rootId]);
+    }).document;
 
-    expect(resolveSuggestionRange(state, record.id)).toBeNull();
-    const [only] = getSuggestions(state);
-    expect(only?.id).toBe("s-lonely");
-    expect(only?.orphaned).toBe(true);
-    expect(only?.range).toBeNull();
-    expect(only?.proposedAttrs).toEqual({ bold: true });
+    expect(resolveSuggestionRange(document, record.id)).toBeNull();
+    expect(getSuggestions(document)).toEqual([]);
   });
 });
 
-describe("suggestions — SUGGESTION_RESOLVE_ORIGIN non-undoable hook (slice 2 piece B)", () => {
+// A non-null transaction origin opts a change out of undo tracking (the generic
+// applyOperation hook; suggestion resolution no longer uses it — it is undoable).
+const UNTRACKED_ORIGIN = Symbol("untracked");
+
+describe("suggestions — applyOperation origin opt-out (non-null origin is not tracked)", () => {
   const ROOT = asBlockId("doc");
   const PARA = asBlockId("p");
 
-  function freshDoc(): State {
-    return buildState({
+  function freshDoc(): Document {
+    return buildDocument({
       rootId: ROOT,
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -510,21 +496,21 @@ describe("suggestions — SUGGESTION_RESOLVE_ORIGIN non-undoable hook (slice 2 p
 
     const withoutOrigin = applyOperation(freshDoc(), writeFn);
     const withOrigin = applyOperation(freshDoc(), writeFn, {
-      origin: SUGGESTION_RESOLVE_ORIGIN,
+      origin: UNTRACKED_ORIGIN,
     });
 
     // Same dirtyIds.
     expect([...withOrigin.dirtyIds]).toEqual([...withoutOrigin.dirtyIds]);
     // Same record landed in each doc.
     expect(
-      readSuggestionRecord(withOrigin.state[STATE_INTERNAL].doc, record.id),
+      readSuggestionRecord(withOrigin.document[DOCUMENT_INTERNAL].doc, record.id),
     ).toEqual(record);
     expect(
-      readSuggestionRecord(withoutOrigin.state[STATE_INTERNAL].doc, record.id),
+      readSuggestionRecord(withoutOrigin.document[DOCUMENT_INTERNAL].doc, record.id),
     ).toEqual(record);
   });
 
-  it("a write under SUGGESTION_RESOLVE_ORIGIN is NOT tracked by History.undo", () => {
+  it("a write under UNTRACKED_ORIGIN is NOT tracked by History.undo", () => {
     const s0 = freshDoc();
     const history = createHistory(s0);
 
@@ -534,7 +520,7 @@ describe("suggestions — SUGGESTION_RESOLVE_ORIGIN non-undoable hook (slice 2 p
     history.commit(typed, { before: null, after: null });
 
     // A write under the resolve origin — must NOT be tracked. Advance the
-    // History's cached currentState (piece C) since this txn skips `commit`.
+    // History's cached currentDocument (piece C) since this txn skips `commit`.
     const record: SuggestionRecord = {
       id: "s-resolve" as SuggestionId,
       kind: "deletion",
@@ -542,22 +528,22 @@ describe("suggestions — SUGGESTION_RESOLVE_ORIGIN non-undoable hook (slice 2 p
       createdAt: 5,
     };
     const resolved = applyOperation(
-      typed.state,
+      typed.document,
       (doc) => {
         writeSuggestionRecordInTx(doc, record);
         return new Set<BlockId>([ROOT]);
       },
-      { origin: SUGGESTION_RESOLVE_ORIGIN },
+      { origin: UNTRACKED_ORIGIN },
     );
-    history.advanceState(resolved.state);
+    history.advanceDocument(resolved.document);
 
-    const docAfterResolve = resolved.state[STATE_INTERNAL].doc;
+    const docAfterResolve = resolved.document[DOCUMENT_INTERNAL].doc;
     expect(getSuggestionsMap(docAfterResolve).size).toBe(1);
 
     // Undo: reverts ONLY the tracked "X" insert, NOT the resolve-origin write.
     const undone = history.undo();
     if (undone === null) throw new Error("expected undo to return a result");
-    const docAfterUndo = undone.state[STATE_INTERNAL].doc;
+    const docAfterUndo = undone.document[DOCUMENT_INTERNAL].doc;
     // The suggestion record survives the undo (the resolve was non-undoable).
     expect(getSuggestionsMap(docAfterUndo).size).toBe(1);
     expect(readSuggestionRecord(docAfterUndo, record.id)).toEqual(record);

@@ -6,7 +6,7 @@ import {
   inlineContentLength,
   selectionContextOf,
 } from "@taleweaver/core";
-import type { State, Position, BlockId } from "@taleweaver/core";
+import type { Document, Position, BlockId } from "@taleweaver/core";
 import type { LayoutBox } from "../layout/layout-node";
 import type { VirtualLayoutTree } from "../layout/virtual-layout-tree";
 import type { TextShaper } from "@taleweaver/core";
@@ -39,9 +39,9 @@ import { isDevMode } from "@taleweaver/core";
  * which line the caret renders on. The hit-test at the target line's own
  * coordinates already computed the correct side (it picked the target line at
  * the target's block-axis band), so the move THREADS it out to seed
- * `EditorState.caretAffinity` — without it, an offset-shared caret renders with
+ * `Editor.caretAffinity` — without it, an offset-shared caret renders with
  * the default ("after"), which pins to the LATER line, so an ArrowUp across a
- * column/soft-wrap boundary would appear to do nothing (#500). For the common
+ * column/soft-wrap boundary would appear to do nothing. For the common
  * NON-boundary offset the affinity is the same value the caret would have anyway
  * (the offset is unambiguously on one line), so threading it is inert there.
  *
@@ -66,8 +66,8 @@ type LineMoveResult = {
  * `targetX` is the value to thread into the next vertical move (pass
  * it back as the `targetX` arg) so the caret remembers its column
  * across multiple up/down keystrokes. `caretAffinity` seeds
- * `EditorState.caretAffinity` so an offset shared across a soft-wrap / column
- * boundary renders on the line the move landed on (#500) — see `LineMoveResult`.
+ * `Editor.caretAffinity` so an offset shared across a soft-wrap / column
+ * boundary renders on the line the move landed on — see `LineMoveResult`.
  *
  * Edge cases:
  *   - At the topmost line moving up: return start-of-document
@@ -82,16 +82,16 @@ type LineMoveResult = {
  * resolved PER-PAGE: only the caret's page (+ at most one adjacent page
  * for a page-boundary crossing) is materialized via `getPage` — never
  * the whole document. This is what keeps the first arrow keypress after
- * an edit O(1 page) on a large doc instead of O(N_pages) (Phase 4).
+ * an edit O(1 page) on a large doc instead of O(N_pages).
  */
 export function moveToLine(
-  state: State,
+  document: Document,
   position: Position,
   layoutTree: LayoutBox | VirtualLayoutTree,
   shaperOrMeasurer: TextShaper | TextMeasurer,
   direction: "up" | "down",
   targetX: number | null,
-  // #323: which page's header/footer SLOT instance the caret is on (view state).
+  // Which page's header/footer SLOT instance the caret is on (view state).
   // Threaded into the virtual-tree per-page resolution so a template-block
   // line-move stays on the page the user is editing (instead of jumping to the
   // body's first carrying page). `undefined` for a body caret / single-page.
@@ -104,9 +104,9 @@ export function moveToLine(
       : shaperOrMeasurer;
 
     if (layoutTree.type === "virtual-root") {
-      return moveToLineVirtual(state, position, layoutTree, measurer, direction, targetX, caretPageHint);
+      return moveToLineVirtual(document, position, layoutTree, measurer, direction, targetX, caretPageHint);
     }
-    return moveToLineInPositioned(state, position, layoutTree, measurer, direction, targetX);
+    return moveToLineInPositioned(document, position, layoutTree, measurer, direction, targetX);
   } finally {
     markEnd("cursor.line-navigation.moveToLine", t);
   }
@@ -115,11 +115,11 @@ export function moveToLine(
 /**
  * Positioned-tree line move (algorithm LineBox-canonical):
  *   1. Resolve current position to a PixelPosition for the initial inline-axis
- *      goal (`PixelPosition.x` is the INLINE-axis coord per the P3.5 contract).
- *   2. Use the WeakMap-cached doc-wide `LineIndex` (L-PERF-D) and find
+ *      goal (`PixelPosition.x` is the INLINE-axis coord per the writing-mode cursor contract).
+ *   2. Use the WeakMap-cached doc-wide `LineIndex` and find
  *      the current line via `findLineForPosition`.
  *   3. Pick the previous / next entry in the flat list (CONTEXT-FILTERED
- *      per #327 — only same-context lines are candidates).
+ *      — only same-context lines are candidates).
  *   4. Resolve the preserved inline-axis goal onto the adjacent line's
  *      block-axis band via `resolveTargetLine` (which projects to a physical
  *      click through the target line's axis map).
@@ -127,19 +127,19 @@ export function moveToLine(
  * for blocks that span pages.
  */
 function moveToLineInPositioned(
-  state: State,
+  document: Document,
   position: Position,
   layoutTree: LayoutBox,
   measurer: TextMeasurer,
   direction: "up" | "down",
   targetX: number | null,
 ): LineMoveResult | null {
-  const currentPixel = resolvePixelPosition(state, position, layoutTree, measurer);
+  const currentPixel = resolvePixelPosition(document, position, layoutTree, measurer);
   if (currentPixel === null) return null;
   const x = targetX ?? currentPixel.x;
 
-  const caretContext = selectionContextOf(state, position.blockId);
-  const filter = makeContextFilter(state, caretContext);
+  const caretContext = selectionContextOf(document, position.blockId);
+  const filter = makeContextFilter(document, caretContext);
   const lines = filter(getLineIndex(layoutTree).all);
   if (lines.length === 0) return null;
 
@@ -151,24 +151,24 @@ function moveToLineInPositioned(
       // No same-context line above. In the main body this is the top of the
       // document; for an isolated slot context (header/footer) there is no
       // document boundary to fall to, so stay put (no-op).
-      return caretContext === state.rootId ? startOfDocument(state, x) : null;
+      return caretContext === document.rootId ? startOfDocument(document, x) : null;
     }
     const above = lines[currentLineIdx - 1];
     if (above === undefined) {
       throw new Error(`line-navigation: lines[${currentLineIdx - 1}] missing (unreachable)`);
     }
-    return resolveTargetLine(state, layoutTree, measurer, x, above);
+    return resolveTargetLine(document, layoutTree, measurer, x, above);
   }
 
   // direction === "down"
   if (currentLineIdx === lines.length - 1) {
-    return caretContext === state.rootId ? endOfDocument(state, x) : null;
+    return caretContext === document.rootId ? endOfDocument(document, x) : null;
   }
   const below = lines[currentLineIdx + 1];
   if (below === undefined) {
     throw new Error(`line-navigation: lines[${currentLineIdx + 1}] missing (unreachable)`);
   }
-  return resolveTargetLine(state, layoutTree, measurer, x, below);
+  return resolveTargetLine(document, layoutTree, measurer, x, below);
 }
 
 /**
@@ -192,7 +192,7 @@ function moveToLineInPositioned(
  * flat-document hot path.
  */
 function moveToLineVirtual(
-  state: State,
+  document: Document,
   position: Position,
   tree: VirtualLayoutTree,
   measurer: TextMeasurer,
@@ -204,35 +204,35 @@ function moveToLineVirtual(
   const endPage = plan.pageIndexOfBlock(position.blockId);
   const span = plan.pageSpanOfBlock(position.blockId);
 
-  // #323: a header/footer SLOT (template) block isn't in `pageIndexOfBlock`
+  // A header/footer SLOT (template) block isn't in `pageIndexOfBlock`
   // (it's never a top-level body child). Resolve it per-page on the HINTED page
-  // (with the I1 empty-slot fallback) so a footer line-move stays O(1) on the
+  // (with the empty-slot fallback) so a footer line-move stays O(1) on the
   // page the user is editing instead of positioning the whole document. The footer
   // is single-line within its isolated slot context, so Up/Down is a no-op (the
-  // #327 context filter), but it must run on the right page.
+  // context filter), but it must run on the right page.
   if (endPage < 0) {
-    const templatePage = resolveTemplateBlockPageWithLines(state, tree, position.blockId, caretPageHint);
+    const templatePage = resolveTemplateBlockPageWithLines(document, tree, position.blockId, caretPageHint);
     if (templatePage >= 0) {
-      return moveToLineOnPage(state, position, tree, measurer, direction, targetX, templatePage);
+      return moveToLineOnPage(document, position, tree, measurer, direction, targetX, templatePage);
     }
     // FOOTNOTE-body caret: resolve its slot page per-page (the body lives in the
     // embedContents tree, so neither `pageIndexOfBlock` nor the template resolver
-    // maps it). Up/Down is a no-op within the isolated footnote context (#327
+    // maps it). Up/Down is a no-op within the isolated footnote context (context
     // filter), but it must run on the right page.
-    const footnotePage = resolveFootnoteBlockPage(state, tree, position);
+    const footnotePage = resolveFootnoteBlockPage(document, tree, position);
     if (footnotePage >= 0) {
-      return moveToLineOnPage(state, position, tree, measurer, direction, targetX, footnotePage);
+      return moveToLineOnPage(document, position, tree, measurer, direction, targetX, footnotePage);
     }
     // TABLE-CELL (or any MAIN-tree block nested inside a top-level container):
     // walk up parentId to the page-mapped containing top-level block (the table)
-    // and move within its page (#495). Unlike the footnote/footer cases above, a
+    // and move within its page. Unlike the footnote/footer cases above, a
     // table cell is NOT an isolated context — `selectionContextOf` walks a cell
-    // paragraph up to `state.rootId`, so the #327 context filter spans the full
+    // paragraph up to `state.rootId`, so the context filter spans the full
     // main body and Up/Down navigates across cells + surrounding paragraphs (the
     // crash fix only ensures it resolves the right page, not table-aware nav).
-    const nestedPage = resolveNestedMainTreeBlockPage(state, tree, position);
+    const nestedPage = resolveNestedMainTreeBlockPage(document, tree, position);
     if (nestedPage >= 0) {
-      return moveToLineOnPage(state, position, tree, measurer, direction, targetX, nestedPage);
+      return moveToLineOnPage(document, position, tree, measurer, direction, targetX, nestedPage);
     }
     // Not a top-level body, header/footer, footnote, or nested main-tree block.
     // In a well-formed doc every caret maps to a page; reaching here is a
@@ -249,12 +249,12 @@ function moveToLineVirtual(
   }
 
   if (span !== null && span.first !== span.last) {
-    return moveToLineInSpanningBlock(state, position, tree, measurer, direction, targetX, span);
+    return moveToLineInSpanningBlock(document, position, tree, measurer, direction, targetX, span);
   }
 
-  const currentPixel = resolvePixelPosition(state, position, tree, measurer);
+  const currentPixel = resolvePixelPosition(document, position, tree, measurer);
   if (currentPixel === null) return null;
-  return moveToLineOnPage(state, position, tree, measurer, direction, targetX, currentPixel.pageIndex);
+  return moveToLineOnPage(document, position, tree, measurer, direction, targetX, currentPixel.pageIndex);
 }
 
 /**
@@ -277,10 +277,10 @@ function moveToLineVirtual(
  * line above/below belongs to a different block, possibly on an adjacent page);
  * that crossing is delegated to `moveToLineOnPage` on the boundary fragment's
  * page, with the already-resolved goal-x passed as `targetX` so it is not
- * re-measured (and the same #327 context-filter / document-boundary rules apply).
+ * re-measured (and the same context-filter / document-boundary rules apply).
  */
 function moveToLineInSpanningBlock(
-  state: State,
+  document: Document,
   position: Position,
   tree: VirtualLayoutTree,
   measurer: TextMeasurer,
@@ -294,9 +294,9 @@ function moveToLineInSpanningBlock(
     // Defensive: the caret isn't on any of this block's lines (shouldn't happen
     // for a spanning-block caret). Resolve the caret's page and fall back to the
     // per-page walk there.
-    const currentPixel = resolvePixelPosition(state, position, tree, measurer);
+    const currentPixel = resolvePixelPosition(document, position, tree, measurer);
     if (currentPixel === null) return null;
-    return moveToLineOnPage(state, position, tree, measurer, direction, targetX, currentPixel.pageIndex);
+    return moveToLineOnPage(document, position, tree, measurer, direction, targetX, currentPixel.pageIndex);
   }
 
   // Resolve goal-x on the caret line's OWN page (page-invariant inline coord).
@@ -305,7 +305,7 @@ function moveToLineInSpanningBlock(
     throw new Error(`line-navigation: blockLines[${idx}] missing (unreachable — idx >= 0)`);
   }
   const caretPage = caretLine.pageIndex;
-  const currentPixel = resolvePixelPosition(state, position, tree, measurer, caretPage);
+  const currentPixel = resolvePixelPosition(document, position, tree, measurer, caretPage);
   if (currentPixel === null) return null;
   const x = targetX ?? currentPixel.x;
 
@@ -316,7 +316,7 @@ function moveToLineInSpanningBlock(
       if (target === undefined) {
         throw new Error(`line-navigation: blockLines[${idx - 1}] missing (unreachable)`);
       }
-      return resolveTargetLine(state, tree.getPage(target.pageIndex), measurer, x, target);
+      return resolveTargetLine(document, tree.getPage(target.pageIndex), measurer, x, target);
     }
     // The block's FIRST line — the line above is cross-block. Delegate to the
     // per-page walk on the block's first page (passing the resolved goal-x so it
@@ -326,7 +326,7 @@ function moveToLineInSpanningBlock(
     if (first === undefined) {
       throw new Error("line-navigation: blockLines[0] missing (unreachable — idx >= 0)");
     }
-    return moveToLineOnPage(state, position, tree, measurer, "up", x, first.pageIndex);
+    return moveToLineOnPage(document, position, tree, measurer, "up", x, first.pageIndex);
   }
 
   // direction === "down"
@@ -335,7 +335,7 @@ function moveToLineInSpanningBlock(
     if (target === undefined) {
       throw new Error(`line-navigation: blockLines[${idx + 1}] missing (unreachable)`);
     }
-    return resolveTargetLine(state, tree.getPage(target.pageIndex), measurer, x, target);
+    return resolveTargetLine(document, tree.getPage(target.pageIndex), measurer, x, target);
   }
   // The block's LAST line — the line below is cross-block. Delegate on the
   // block's last page.
@@ -343,12 +343,12 @@ function moveToLineInSpanningBlock(
   if (last === undefined) {
     throw new Error("line-navigation: last blockLine missing (unreachable — idx >= 0)");
   }
-  return moveToLineOnPage(state, position, tree, measurer, "down", x, last.pageIndex);
+  return moveToLineOnPage(document, position, tree, measurer, "down", x, last.pageIndex);
 }
 
 /**
  * The per-page line-move body, shared by the main-body path (page = the caret's
- * own page) and the #323 template path (page = the resolved header/footer SLOT
+ * own page) and the template path (page = the resolved header/footer SLOT
  * page). `p` is the page the caret is currently on; the same context-filtered
  * adjacent-line walk runs, with the slot-context no-op rule and the body
  * adjacent-page continuation. The caret's X is measured on page `p` (passed as
@@ -356,7 +356,7 @@ function moveToLineInSpanningBlock(
  * first-page default).
  */
 function moveToLineOnPage(
-  state: State,
+  document: Document,
   position: Position,
   tree: VirtualLayoutTree,
   measurer: TextMeasurer,
@@ -365,16 +365,16 @@ function moveToLineOnPage(
   p: number,
 ): LineMoveResult | null {
   const plan = tree.plan;
-  const currentPixel = resolvePixelPosition(state, position, tree, measurer, p);
+  const currentPixel = resolvePixelPosition(document, position, tree, measurer, p);
   if (currentPixel === null) return null;
   const x = targetX ?? currentPixel.x;
 
-  // #327: constrain candidate lines to the caret's selection context — never
+  // Constrain candidate lines to the caret's selection context — never
   // cross the body↔header/footer (slot) boundary. The header/footer slot lines
-  // live in the SAME per-page index as the body lines (C.2c T6), so an
+  // live in the SAME per-page index as the body lines, so an
   // unfiltered ArrowUp from a page's top body line would step into the header.
-  const caretContext = selectionContextOf(state, position.blockId);
-  const filter = makeContextFilter(state, caretContext);
+  const caretContext = selectionContextOf(document, position.blockId);
+  const filter = makeContextFilter(document, caretContext);
 
   const pageLines = filter(getLineIndex(tree.getPage(p)).all);
   const idx = findLineForPosition(pageLines, position);
@@ -398,11 +398,11 @@ function moveToLineOnPage(
       if (above === undefined) {
         throw new Error(`moveToLineOnPage: pageLines[${idx - 1}] missing (unreachable)`);
       }
-      return resolveTargetLine(state, tree.getPage(p), measurer, x, above);
+      return resolveTargetLine(document, tree.getPage(p), measurer, x, above);
     }
     // For an isolated slot context (header/footer) there is no adjacent-page
     // continuation and no document boundary to fall to — stay put (no-op).
-    if (caretContext !== state.rootId) return null;
+    if (caretContext !== document.rootId) return null;
     if (p > 0) {
       const prev = filter(getLineIndex(tree.getPage(p - 1)).all);
       const prevLast = prev[prev.length - 1];
@@ -410,12 +410,12 @@ function moveToLineOnPage(
         // Degenerate previous page with zero context-lines: clamp to the document
         // start (the same fallback the `p === 0` branch below uses) rather than
         // materializing. Crash-free, sensible behavior.
-        return startOfDocument(state, x);
+        return startOfDocument(document, x);
       }
       // Target the adjacent visual line directly (NOT filtered by blockId).
-      return resolveTargetLine(state, tree.getPage(p - 1), measurer, x, prevLast);
+      return resolveTargetLine(document, tree.getPage(p - 1), measurer, x, prevLast);
     }
-    return startOfDocument(state, x);
+    return startOfDocument(document, x);
   }
 
   // direction === "down"
@@ -424,9 +424,9 @@ function moveToLineOnPage(
     if (below === undefined) {
       throw new Error(`moveToLineOnPage: pageLines[${idx + 1}] missing (unreachable)`);
     }
-    return resolveTargetLine(state, tree.getPage(p), measurer, x, below);
+    return resolveTargetLine(document, tree.getPage(p), measurer, x, below);
   }
-  if (caretContext !== state.rootId) return null;
+  if (caretContext !== document.rootId) return null;
   if (p < plan.entries.length - 1) {
     const next = filter(getLineIndex(tree.getPage(p + 1)).all);
     const nextFirst = next[0];
@@ -434,35 +434,35 @@ function moveToLineOnPage(
       // Degenerate next page with zero context-lines: clamp to the document end
       // (the same fallback the last-page branch below uses) rather than
       // materializing. Crash-free, sensible behavior.
-      return endOfDocument(state, x);
+      return endOfDocument(document, x);
     }
-    return resolveTargetLine(state, tree.getPage(p + 1), measurer, x, nextFirst);
+    return resolveTargetLine(document, tree.getPage(p + 1), measurer, x, nextFirst);
   }
-  return endOfDocument(state, x);
+  return endOfDocument(document, x);
 }
 
 /**
- * #323 helper for line-nav: resolve which PAGE a header/footer template-block
+ * Helper for line-nav: resolve which PAGE a header/footer template-block
  * caret is on, then VERIFY the chosen page actually carries the block's lines —
- * applying the I1 empty-slot fallback (a hint at a page whose slot lacks this
+ * applying the empty-slot fallback (a hint at a page whose slot lacks this
  * body recomputes WITHOUT the hint). Returns the page that carries the block's
  * lines, or -1 if none does (the caller then tries the footnote resolver, else
  * degrades safely). Never positions the whole document — only `getPage` of the
  * candidate page(s).
  */
 function resolveTemplateBlockPageWithLines(
-  state: State,
+  document: Document,
   tree: VirtualLayoutTree,
   blockId: BlockId,
   caretPageHint: number | undefined,
 ): number {
-  const page = resolveTemplateBlockPage(state, tree.plan, blockId, caretPageHint);
+  const page = resolveTemplateBlockPage(document, tree.plan, blockId, caretPageHint);
   if (page < 0) return -1;
   if (getLineIndex(tree.getPage(page)).byBlock.get(blockId)?.length) return page;
   if (caretPageHint !== undefined) {
-    // I1 STALE-FALLBACK: the hinted page's slot doesn't carry this body. Retry
+    // STALE-FALLBACK: the hinted page's slot doesn't carry this body. Retry
     // on the template-root default carrying page (no hint).
-    const defaultPage = resolveTemplateBlockPage(state, tree.plan, blockId, undefined);
+    const defaultPage = resolveTemplateBlockPage(document, tree.plan, blockId, undefined);
     if (defaultPage >= 0 && defaultPage !== page &&
         getLineIndex(tree.getPage(defaultPage)).byBlock.get(blockId)?.length) {
       return defaultPage;
@@ -507,16 +507,16 @@ function resolveTemplateBlockPageWithLines(
  * `clickX = target.absoluteX + blockSize`, `clickY = x`.
  */
 function resolveTargetLine(
-  state: State,
+  document: Document,
   pageBoxOrRoot: LayoutBox,
   measurer: TextMeasurer,
   x: number,
   target: AbsoluteLineBox,
 ): LineMoveResult | null {
   const am = axisMapFor(target.line.writingMode, target.line.computedStyle.direction);
-  // Multi-column slice 3b: clamp the preserved inline goal to the TARGET line's
-  // inline extent so the hit-test below lands on THIS line's column (after slice
-  // 3a the hit-test restricts candidates to the column containing the click; a
+  // Clamp the preserved inline goal to the TARGET line's
+  // inline extent so the hit-test below lands on THIS line's column (the hit-test
+  // restricts candidates to the column containing the click; a
   // cross-column move's raw goal X is the SOURCE column's X, which would re-pick
   // a SOURCE-column line at the target's block band). For single-column the goal
   // already lies within the full-width line (or the hit-test clamps identically),
@@ -539,7 +539,7 @@ function resolveTargetLine(
     : lineCoordOf(target, am.block);
   const clickX = am.inline === "x" ? inlineGoal : targetBlockCoord;
   const clickY = am.inline === "y" ? inlineGoal : targetBlockCoord;
-  // #500: THREAD the hit-test's caretAffinity out instead of discarding it. The
+  // THREAD the hit-test's caretAffinity out instead of discarding it. The
   // hit-test picked the TARGET line at the target's block-axis band, so the
   // affinity it returns pins the caret to THAT line — load-bearing when the
   // landed offset is SHARED across a soft-wrap / column boundary (the previous
@@ -550,14 +550,14 @@ function resolveTargetLine(
   // hit-test returns the same affinity the caret would have anyway, so threading
   // it is inert. `targetX` stays the ORIGINAL unclamped goal-x (preserve column).
   const hit = resolvePositionFromPixel(
-    state, pageBoxOrRoot, measurer, clickX, clickY, target.pageIndex,
+    document, pageBoxOrRoot, measurer, clickX, clickY, target.pageIndex,
   );
   if (hit === null) return null;
   return { position: hit.position, targetX: x, caretAffinity: hit.caretAffinity };
 }
 
-function startOfDocument(state: State, x: number): LineMoveResult | null {
-  const firstLeaf = firstLeafBlock(state, state.rootId);
+function startOfDocument(document: Document, x: number): LineMoveResult | null {
+  const firstLeaf = firstLeafBlock(document, document.rootId);
   if (firstLeaf === null) return null;
   // No hit-test here (the up-move fell off the top). The offset-0 caret can only
   // sit on the first line's START, so "after" is correct (and matches the prior
@@ -566,10 +566,10 @@ function startOfDocument(state: State, x: number): LineMoveResult | null {
   return { position: createPosition(firstLeaf, 0), targetX: x, caretAffinity: "after" };
 }
 
-function endOfDocument(state: State, x: number): LineMoveResult | null {
-  const lastLeaf = lastLeafBlock(state, state.rootId);
+function endOfDocument(document: Document, x: number): LineMoveResult | null {
+  const lastLeaf = lastLeafBlock(document, document.rootId);
   if (lastLeaf === null) return null;
-  const lastBlock = getBlock(state, lastLeaf);
+  const lastBlock = getBlock(document, lastLeaf);
   if (lastBlock === null) return null;
   const endOffset =
     lastBlock.inlineContent === null ? 0 : inlineContentLength(lastBlock.inlineContent);
@@ -600,12 +600,12 @@ function endOfDocument(state: State, x: number): LineMoveResult | null {
  * path) — no pixel resolution, no whole-document positioning.
  */
 export function moveToLineBoundary(
-  state: State,
+  document: Document,
   position: Position,
   layoutTree: LayoutBox | VirtualLayoutTree,
   _shaperOrMeasurer: TextShaper | TextMeasurer,
   boundary: "start" | "end",
-  // #323: which page's header/footer SLOT instance the caret is on (view state).
+  // Which page's header/footer SLOT instance the caret is on (view state).
   caretPageHint?: number,
 ): Position | null {
   const t = markStart("cursor.line-navigation.moveToLineBoundary");
@@ -632,19 +632,19 @@ export function moveToLineBoundary(
         return boundaryPositionOfLine(spanLine, boundary);
       }
       if (p < 0) {
-        // #323: a header/footer SLOT (template) block — resolve its page on the
-        // HINTED page (with the I1 empty-slot fallback) instead of falling to
+        // A header/footer SLOT (template) block — resolve its page on the
+        // HINTED page (with the empty-slot fallback) instead of falling to
         // whole-document positioning. Home/End stays inside the slot context (one LineBox).
-        p = resolveTemplateBlockPageWithLines(state, layoutTree, position.blockId, caretPageHint);
+        p = resolveTemplateBlockPageWithLines(document, layoutTree, position.blockId, caretPageHint);
         if (p < 0) {
           // FOOTNOTE-body caret: resolve its slot page per-page (embedContents
           // body — neither pageIndexOfBlock nor the template resolver maps it).
-          p = resolveFootnoteBlockPage(state, layoutTree, position);
+          p = resolveFootnoteBlockPage(document, layoutTree, position);
           if (p < 0) {
             // TABLE-CELL (or any MAIN-tree block nested in a top-level container):
             // walk up parentId to the page-mapped containing top-level block (the
-            // table) and run Home/End on its page (#495).
-            p = resolveNestedMainTreeBlockPage(state, layoutTree, position);
+            // table) and run Home/End on its page.
+            p = resolveNestedMainTreeBlockPage(document, layoutTree, position);
           }
           if (p < 0) {
             // Not a top-level body, header/footer, footnote, or nested main-tree

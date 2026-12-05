@@ -6,244 +6,215 @@
  * one-offset-unit field. The handler structurally validates the target (the S1
  * op trusts targetId): main-tree existence + kind-for-mode, and rejects (no-op)
  * a ref attempted inside a footnote/header/footer body. Tested through
- * `reduceEditor`, asserting via `getBlock` over the host's inline content.
+ * `editor.dispatch`, asserting via `getBlock` over the host's inline content.
  */
 import { describe, it, expect } from "vitest";
 import {
   config,
-  reduceEditor,
-  createInitialEditorState,
+  createEditor,
   stateWithTwoParagraphs,
   firstChildId,
   blockEnd,
   getTextOf,
-  type EditorState,
+  bodyBlockIds,
+  type Editor,
 } from "./test-helpers";
 import {
   getBlock,
   getEmbedContent,
-  getListDefsForState,
+  getListDefsForDocument,
   classifyListDef,
   createPosition,
   createSpan,
   CROSS_REFERENCE_EMBED_TYPE,
+  collectBookmarks,
 } from "../../state";
 import type { BlockId } from "../../state";
+import type { EditorAction } from "../editor-action";
+import { render } from "../../render/render";
+import type { RenderNode } from "../../render/render-node";
+import { BROKEN_CROSS_REFERENCE_TEXT } from "../../render/resolve-cross-reference";
+import { moveByCharacter, caretAfterMarkers } from "../../cursor/cursor-ops";
+import { extractFragment, encodeFragmentClip, findMatches, iterateBlocksInDocumentOrder } from "../../state";
 
-/** The cross-reference embeds in a block's inline content (targetId + refMode). */
+/**
+ * The cross-reference embeds in a block's inline content, each as the paragraph its
+ * bookmark STARTS in (`targetId`) + `refMode` (a field targets a bookmark).
+ */
 function crossRefsOf(
-  editor: EditorState,
+  editor: Editor,
   blockId: BlockId,
 ): ReadonlyArray<{ targetId: unknown; refMode: unknown }> {
-  const items = getBlock(editor.state, blockId)?.inlineContent?.items ?? [];
+  const items = getBlock(editor.document, blockId)?.inlineContent?.items ?? [];
+  const bookmarks = collectBookmarks(editor.document);
   const out: { targetId: unknown; refMode: unknown }[] = [];
   for (const it of items) {
     if (it.kind === "embed" && it.embedType === CROSS_REFERENCE_EMBED_TYPE) {
-      out.push({ targetId: it.properties.targetId, refMode: it.properties.refMode });
+      const id = it.properties.bookmarkId;
+      out.push({ targetId: typeof id === "string" ? bookmarks.get(id)?.start.blockId : undefined, refMode: it.properties.refMode });
     }
   }
   return out;
 }
 
 /** Put a collapsed caret at the end of `blockId`. */
-function caretAtEnd(editor: EditorState, blockId: BlockId): EditorState {
-  const pos = createPosition(blockId, blockEnd(editor.state, blockId));
-  return reduceEditor(editor, { type: "SET_SELECTION", selection: createSpan(pos, pos) }, config);
+function caretAtEnd(editor: Editor, blockId: BlockId): Editor {
+  const pos = createPosition(blockId, blockEnd(editor.document, blockId));
+  editor.dispatch({ type: "SET_SELECTION", selection: createSpan(pos, pos) });
+  return editor;
 }
 
 describe("handleInsertCrossReference — INSERT_CROSS_REFERENCE", () => {
   it("splices a text-mode reference at the caret and places the caret after it", () => {
     // Two paragraphs: target "abc" (first child) and host "def" (caret at end).
     const doc = stateWithTwoParagraphs();
-    const targetId = firstChildId(doc.state);
+    const targetId = firstChildId(doc.document);
     if (targetId === null) throw new Error("no target paragraph");
     const hostId = doc.selection.focus.blockId;
     const offsetBefore = doc.selection.focus.offset; // end of "def" = 3
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId, refMode: "text" },
-      config,
-    );
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId, refMode: "text" });
 
-    expect(crossRefsOf(out, hostId)).toEqual([{ targetId, refMode: "text" }]);
+    expect(crossRefsOf(doc, hostId)).toEqual([{ targetId, refMode: "text" }]);
     // Caret one unit past the insertion point (the field is one offset unit).
-    expect(out.selection.focus.blockId).toBe(hostId);
-    expect(out.selection.focus.offset).toBe(offsetBefore + 1);
-    expect(out.selection.anchor).toEqual(out.selection.focus); // collapsed
+    expect(doc.selection.focus.blockId).toBe(hostId);
+    expect(doc.selection.focus.offset).toBe(offsetBefore + 1);
+    expect(doc.selection.anchor).toEqual(doc.selection.focus); // collapsed
   });
 
   it("is its own undo unit — undo removes the inserted reference", () => {
     const doc = stateWithTwoParagraphs();
-    const targetId = firstChildId(doc.state);
+    const targetId = firstChildId(doc.document);
     if (targetId === null) throw new Error("no target paragraph");
     const hostId = doc.selection.focus.blockId;
 
-    const inserted = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId, refMode: "text" },
-      config,
-    );
-    expect(crossRefsOf(inserted, hostId)).toHaveLength(1);
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId, refMode: "text" });
+    expect(crossRefsOf(doc, hostId)).toHaveLength(1);
 
-    const undone = reduceEditor(inserted, { type: "UNDO" }, config);
-    expect(crossRefsOf(undone, hostId)).toHaveLength(0);
+    doc.dispatch({ type: "UNDO" });
+    expect(crossRefsOf(doc, hostId)).toHaveLength(0);
   });
 
   it("replaces a non-collapsed selection (deletes it) and inserts the field, as one undo step", () => {
     // Host "def"; select "e" (offset 1..2) and insert a text-ref to "abc".
     const doc = stateWithTwoParagraphs();
-    const targetId = firstChildId(doc.state);
+    const targetId = firstChildId(doc.document);
     if (targetId === null) throw new Error("no target paragraph");
     const hostId = doc.selection.focus.blockId;
-    const sel = reduceEditor(
-      doc,
-      { type: "SET_SELECTION", selection: createSpan(createPosition(hostId, 1), createPosition(hostId, 2)) },
-      config,
-    );
+    doc.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(hostId, 1), createPosition(hostId, 2)) });
 
-    const out = reduceEditor(
-      sel,
-      { type: "INSERT_CROSS_REFERENCE", targetId, refMode: "text" },
-      config,
-    );
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId, refMode: "text" });
     // "e" deleted; the ref sits between "d" and "f"; caret just after the ref.
-    expect(getTextOf(out.state, hostId)).toBe("df");
-    expect(crossRefsOf(out, hostId)).toEqual([{ targetId, refMode: "text" }]);
-    expect(out.selection.focus.offset).toBe(2); // after "d" + the 1-unit field
+    expect(getTextOf(doc.document, hostId)).toBe("df");
+    expect(crossRefsOf(doc, hostId)).toEqual([{ targetId, refMode: "text" }]);
+    expect(doc.selection.focus.offset).toBe(2); // after "d" + the 1-unit field
 
     // ONE undo step restores the deleted text AND removes the field.
-    const undone = reduceEditor(out, { type: "UNDO" }, config);
-    expect(getTextOf(undone.state, hostId)).toBe("def");
-    expect(crossRefsOf(undone, hostId)).toHaveLength(0);
+    doc.dispatch({ type: "UNDO" });
+    expect(getTextOf(doc.document, hostId)).toBe("def");
+    expect(crossRefsOf(doc, hostId)).toHaveLength(0);
   });
 
   it("inserts a number-mode reference when the target is a list-item", () => {
     // Make the first paragraph a list-item, then reference it by number from the
     // second paragraph.
     let doc = stateWithTwoParagraphs();
-    const targetId = firstChildId(doc.state);
+    const targetId = firstChildId(doc.document);
     if (targetId === null) throw new Error("no target paragraph");
     // Select into the target and toggle it to an ordered list.
     const targetStart = createPosition(targetId, 0);
-    doc = reduceEditor(doc, { type: "SET_SELECTION", selection: createSpan(targetStart, targetStart) }, config);
-    doc = reduceEditor(doc, { type: "TOGGLE_LIST", listType: "ordered" }, config);
-    const targetBlock = getBlock(doc.state, targetId);
+    doc.dispatch({ type: "SET_SELECTION", selection: createSpan(targetStart, targetStart) });
+    doc.dispatch({ type: "TOGGLE_LIST", listType: "ordered" });
+    const targetBlock = getBlock(doc.document, targetId);
     expect(targetBlock?.type).toBe("list-item");
     // Confirm the target is genuinely ORDERED (not just list-item-typed) — the
     // handler's number-mode gate rejects unordered items, so this proves the
     // positive path passes the real gate.
     const listId = targetBlock?.attrs["listId"];
-    const def = typeof listId === "string" ? getListDefsForState(doc.state).get(listId) : undefined;
+    const def = typeof listId === "string" ? getListDefsForDocument(doc.document).get(listId) : undefined;
     expect(def !== undefined && classifyListDef(def) === "ordered").toBe(true);
 
     // Caret back into the host paragraph (the last child), at its end.
-    const root = getBlock(doc.state, doc.state.rootId);
-    const hostId = root?.lastChildId;
+    const hostId = bodyBlockIds(doc.document).at(-1);
     if (hostId === undefined || hostId === null) throw new Error("no host");
     doc = caretAtEnd(doc, hostId);
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId, refMode: "number" },
-      config,
-    );
-    expect(crossRefsOf(out, hostId)).toEqual([{ targetId, refMode: "number" }]);
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId, refMode: "number" });
+    expect(crossRefsOf(doc, hostId)).toEqual([{ targetId, refMode: "number" }]);
   });
 
   it("rejects a number-mode reference to a non-list-item target (no-op)", () => {
     const doc = stateWithTwoParagraphs();
-    const targetId = firstChildId(doc.state); // a plain paragraph
+    const targetId = firstChildId(doc.document); // a plain paragraph
     if (targetId === null) throw new Error("no target paragraph");
     const hostId = doc.selection.focus.blockId;
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId, refMode: "number" },
-      config,
-    );
-    expect(crossRefsOf(out, hostId)).toHaveLength(0); // nothing inserted
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId, refMode: "number" });
+    expect(crossRefsOf(doc, hostId)).toHaveLength(0); // nothing inserted
   });
 
   it("rejects a number-mode reference to an UNORDERED list-item target (no-op)", () => {
     // An unordered (bulleted) item has no number to reference — it would resolve
     // to a bullet glyph, so the handler rejects it.
     let doc = stateWithTwoParagraphs();
-    const targetId = firstChildId(doc.state);
+    const targetId = firstChildId(doc.document);
     if (targetId === null) throw new Error("no target paragraph");
     const targetStart = createPosition(targetId, 0);
-    doc = reduceEditor(doc, { type: "SET_SELECTION", selection: createSpan(targetStart, targetStart) }, config);
-    doc = reduceEditor(doc, { type: "TOGGLE_LIST", listType: "unordered" }, config);
-    const listId = getBlock(doc.state, targetId)?.attrs["listId"];
-    const def = typeof listId === "string" ? getListDefsForState(doc.state).get(listId) : undefined;
+    doc.dispatch({ type: "SET_SELECTION", selection: createSpan(targetStart, targetStart) });
+    doc.dispatch({ type: "TOGGLE_LIST", listType: "unordered" });
+    const listId = getBlock(doc.document, targetId)?.attrs["listId"];
+    const def = typeof listId === "string" ? getListDefsForDocument(doc.document).get(listId) : undefined;
     expect(def !== undefined && classifyListDef(def) === "unordered").toBe(true);
 
-    const root = getBlock(doc.state, doc.state.rootId);
-    const hostId = root?.lastChildId;
+    const hostId = bodyBlockIds(doc.document).at(-1);
     if (hostId === undefined || hostId === null) throw new Error("no host");
     doc = caretAtEnd(doc, hostId);
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId, refMode: "number" },
-      config,
-    );
-    expect(crossRefsOf(out, hostId)).toHaveLength(0); // nothing inserted
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId, refMode: "number" });
+    expect(crossRefsOf(doc, hostId)).toHaveLength(0); // nothing inserted
   });
 
   it("rejects a reference to a dangling (nonexistent) target (no-op)", () => {
     const doc = stateWithTwoParagraphs();
     const hostId = doc.selection.focus.blockId;
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId: "ghost" as BlockId, refMode: "text" },
-      config,
-    );
-    expect(crossRefsOf(out, hostId)).toHaveLength(0);
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId: "ghost" as BlockId, refMode: "text" });
+    expect(crossRefsOf(doc, hostId)).toHaveLength(0);
   });
 
   it("inserts a page-mode reference (default decimal numberStyle) and places the caret after it", () => {
     const doc = stateWithTwoParagraphs();
-    const targetId = firstChildId(doc.state); // an inline-bearing paragraph
+    const targetId = firstChildId(doc.document); // an inline-bearing paragraph
     if (targetId === null) throw new Error("no target paragraph");
     const hostId = doc.selection.focus.blockId;
     const offsetBefore = doc.selection.focus.offset;
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId, refMode: "page" },
-      config,
-    );
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId, refMode: "page" });
 
     // The embed carries refMode "page" and the default "decimal" numberStyle.
-    const items = getBlock(out.state, hostId)?.inlineContent?.items ?? [];
+    const items = getBlock(doc.document, hostId)?.inlineContent?.items ?? [];
     const embed = items.find(
       (it) => it.kind === "embed" && it.embedType === CROSS_REFERENCE_EMBED_TYPE,
     );
     expect(embed?.kind).toBe("embed");
     if (embed?.kind !== "embed") throw new Error("no cross-ref embed");
     expect(embed.properties.refMode).toBe("page");
-    expect(embed.properties.targetId).toBe(targetId);
+    expect(crossRefsOf(doc, hostId)[0]?.targetId).toBe(targetId);
     expect(embed.properties.numberStyle).toBe("decimal");
     // Caret one unit past the one-offset-unit field.
-    expect(out.selection.focus.offset).toBe(offsetBefore + 1);
-    expect(out.selection.anchor).toEqual(out.selection.focus);
+    expect(doc.selection.focus.offset).toBe(offsetBefore + 1);
+    expect(doc.selection.anchor).toEqual(doc.selection.focus);
   });
 
   it("stores a non-default numberStyle for a page-mode reference", () => {
     const doc = stateWithTwoParagraphs();
-    const targetId = firstChildId(doc.state);
+    const targetId = firstChildId(doc.document);
     if (targetId === null) throw new Error("no target paragraph");
     const hostId = doc.selection.focus.blockId;
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId, refMode: "page", numberStyle: "upper-roman" },
-      config,
-    );
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId, refMode: "page", numberStyle: "upper-roman" });
 
-    const items = getBlock(out.state, hostId)?.inlineContent?.items ?? [];
+    const items = getBlock(doc.document, hostId)?.inlineContent?.items ?? [];
     const embed = items.find(
       (it) => it.kind === "embed" && it.embedType === CROSS_REFERENCE_EMBED_TYPE,
     );
@@ -258,33 +229,419 @@ describe("handleInsertCrossReference — INSERT_CROSS_REFERENCE", () => {
     const doc = stateWithTwoParagraphs();
     const hostId = doc.selection.focus.blockId;
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId: doc.state.rootId, refMode: "page" },
-      config,
-    );
-    expect(crossRefsOf(out, hostId)).toHaveLength(0); // nothing inserted
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId: doc.document.rootId, refMode: "page" });
+    expect(crossRefsOf(doc, hostId)).toHaveLength(0); // nothing inserted
   });
 
   it("rejects a reference attempted inside a footnote body (body-text only)", () => {
     // Insert a footnote — the caret lands in the footnote body paragraph.
-    let doc = createInitialEditorState(config);
-    doc = reduceEditor(doc, { type: "INSERT_TEXT", text: "x" }, config);
-    const bodyTargetId = firstChildId(doc.state); // a valid main-tree target
+    let doc = createEditor(config);
+    doc.dispatch({ type: "INSERT_TEXT", text: "x" });
+    const bodyTargetId = firstChildId(doc.document); // a valid main-tree target
     if (bodyTargetId === null) throw new Error("no target");
-    doc = reduceEditor(doc, { type: "INSERT_FOOTNOTE" }, config);
+    doc.dispatch({ type: "INSERT_FOOTNOTE" });
     const fnBodyParaId = doc.selection.focus.blockId; // caret is in the footnote body
 
     // Sanity: the caret really is in a footnote body (an embedContents block),
     // not the main tree.
-    expect(getEmbedContent(doc.state, fnBodyParaId)).not.toBeNull();
+    expect(getEmbedContent(doc.document, fnBodyParaId)).not.toBeNull();
 
-    const out = reduceEditor(
-      doc,
-      { type: "INSERT_CROSS_REFERENCE", targetId: bodyTargetId, refMode: "text" },
-      config,
-    );
+    doc.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId: bodyTargetId, refMode: "text" });
     // No cross-reference spliced into the footnote body paragraph.
-    expect(crossRefsOf(out, fnBodyParaId)).toHaveLength(0);
+    expect(crossRefsOf(doc, fnBodyParaId)).toHaveLength(0);
+  });
+});
+
+describe("cross-references target bookmarks (Word's model)", () => {
+  /** The displayed value of the (only) cross-reference field, from a full render. */
+  function fieldText(e: Editor): string {
+    let found: string | null = null;
+    const walk = (n: RenderNode): void => {
+      if (n.type !== "element") return;
+      if (n.metadata?.embedType === CROSS_REFERENCE_EMBED_TYPE) {
+        const c = n.children[0];
+        found = c !== undefined && c.type === "text" ? c.text : null;
+      }
+      for (const ch of n.children) walk(ch);
+    };
+    walk(render(e.document, config.componentRegistry, config.attrRegistry).root);
+    if (found === null) throw new Error("no cross-reference field rendered");
+    return found;
+  }
+  const at = (e: Editor, id: BlockId, a: number, b = a): Editor =>
+    { e.setConfig(config); e.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(id, a), createPosition(id, b)) }); return e; };
+  /** "Title" (heading T) | "x" (host, holding a text-mode field to T). */
+  function withRef(refMode: "text" | "number" = "text", refConfig = config, textConfig = config): { e: Editor; t: BlockId } {
+    let e = createEditor(config);
+    if (refMode === "number") e.dispatch({ type: "TOGGLE_LIST", listType: "ordered" });
+    else e.dispatch({ type: "SET_BLOCK_TYPE", blockType: "heading", properties: { level: 1 } });
+    e.setConfig(textConfig);
+    e.dispatch({ type: "INSERT_TEXT", text: "Title" });
+    e.setConfig(config);
+    e.dispatch({ type: "SPLIT_NODE" });
+    const t = bodyBlockIds(e.document)[0];
+    if (t === undefined) throw new Error("no target");
+    const host = bodyBlockIds(e.document)[1];
+    if (host === undefined) throw new Error("no host");
+    e = at(e, host, 0);
+    e.dispatch({ type: "SET_BLOCK_TYPE", blockType: "paragraph" });
+    e.setConfig(refConfig);
+    e.dispatch({ type: "INSERT_CROSS_REFERENCE", targetId: t, refMode });
+    return { e, t };
+  }
+
+  it("Enter at the END of the target heading: the bookmark stays on its text", () => {
+    const { e, t } = withRef();
+    expect(fieldText(e)).toBe("Title");
+    const len = getBlock(e.document, t)?.inlineContent?.items.length ?? 0;
+    expect(len).toBe(3); // start marker, "Title", end marker
+    const after = at(e, t, 7);
+    after.dispatch({ type: "SPLIT_NODE" });
+    expect(fieldText(after)).toBe("Title");
+  });
+
+  it("Enter at (T, 0): the empty head is OUTSIDE the bookmark; text and number are unchanged", () => {
+    for (const offset of [0, 1]) {
+      const { e, t } = withRef();
+      const after = at(e, t, offset);
+      after.dispatch({ type: "SPLIT_NODE" });
+      expect(fieldText(after)).toBe("Title"); // no leading "\n"
+      const head = bodyBlockIds(after.document)[0];
+      expect(head === undefined ? null : getTextOf(after.document, head)).toBe("");
+      expect(getBlock(after.document, head ?? t)?.inlineContent?.items).toEqual([]);
+    }
+    const { e: n, t: li } = withRef("number");
+    expect(fieldText(n)).toBe("1");
+    const after = at(n, li, 1);
+    after.dispatch({ type: "SPLIT_NODE" });
+    // The bookmark start still holds the item's text — the second item now.
+    expect(fieldText(after)).toBe("2");
+  });
+
+  it("a split of the bookmarked text and a merge into it keep the reference", () => {
+    const { e, t } = withRef();
+    const split = at(e, t, 3);
+    split.dispatch({ type: "SPLIT_NODE" });
+    expect(fieldText(split)).toBe("Ti\ntle");
+    split.dispatch({ type: "DELETE_BACKWARD" });
+    expect(fieldText(split)).toBe("Title");
+  });
+
+  it("deleting the whole bookmarked text breaks the reference; a partial delete keeps it on the rest", () => {
+    // A dispatch mutates the shared Y.Doc: each case starts from a fresh document.
+    const { e, t } = withRef();
+    const partial = at(e, t, 1, 3);
+    partial.dispatch({ type: "DELETE_BACKWARD" });
+    expect(fieldText(partial)).toBe("tle");
+    // Selecting the text from inside the start marker to after the end marker.
+    const w = withRef();
+    const whole = at(w.e, w.t, 1, 7);
+    whole.dispatch({ type: "DELETE_BACKWARD" });
+    expect(fieldText(whole)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    expect(getBlock(whole.document, w.t)?.inlineContent?.items).toEqual([]);
+    expect(whole.selection.focus).toEqual(createPosition(w.t, 0)); // the seam, not past the removed start marker
+    // Typing over EXACTLY the bookmarked text: the text replaces it (the bookmark goes) at the seam.
+    const o = withRef();
+    const over = at(o.e, o.t, 1, 6);
+    over.dispatch({ type: "INSERT_TEXT", text: "New" });
+    expect(getTextOf(over.document, o.t)).toBe("New");
+    expect(fieldText(over)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    expect(over.selection.focus).toEqual(createPosition(o.t, 3));
+    // A span covering the start marker but not all the text keeps both markers.
+    const f = withRef();
+    const fromStart = at(f.e, f.t, 0, 3);
+    fromStart.dispatch({ type: "DELETE_BACKWARD" });
+    expect(fieldText(fromStart)).toBe("tle");
+  });
+
+  /** The id of the bookmark around T (its first item is the start marker). */
+  const bookmarkIdIn = (e: Editor, t: BlockId): string => {
+    const first = getBlock(e.document, t)?.inlineContent?.items[0];
+    return first?.kind === "embed" ? String(first.properties.bookmarkId) : "";
+  };
+
+  it("affinity: every caret insertion at the bookmark's start lands inside, at its end outside (Word)", () => {
+    /** T's items as embed types / text runs. */
+    const shape = (e: Editor, t: BlockId): string[] =>
+      (getBlock(e.document, t)?.inlineContent?.items ?? []).map((i) => (i.kind === "embed" ? i.embedType : i.text));
+    // T = [start] "Title" [end]: offsets 0 and 1 are both "the start", 6 and 7 "the end".
+    for (const offset of [0, 1]) {
+      const { e, t } = withRef();
+      const typed = at(e, t, offset);
+      typed.dispatch({ type: "INSERT_TEXT", text: "X" });
+      expect(fieldText(typed)).toBe("XTitle");
+      expect(typed.selection.focus).toEqual(createPosition(t, 2)); // after the start marker and "X"
+      // Paste, a line break and an inline field take the same gap as typing.
+      const p = withRef();
+      const pasted = at(p.e, p.t, offset);
+      pasted.dispatch({ type: "PASTE", text: "X" });
+      expect(fieldText(pasted)).toBe("XTitle");
+      expect(pasted.selection.focus).toEqual(createPosition(p.t, 2));
+      const embeds: ReadonlyArray<[string, (t: BlockId) => EditorAction]> = [
+        ["hard-break", () => ({ type: "INSERT_LINE_BREAK" })],
+        [CROSS_REFERENCE_EMBED_TYPE, (t) => ({ type: "INSERT_CROSS_REFERENCE", targetId: t, refMode: "text" })],
+        ["tab", () => ({ type: "INSERT_TAB" })],
+        ["inline-image", () => ({ type: "INSERT_INLINE_IMAGE", src: "a.png", width: 1, height: 1, alt: "" })],
+        ["footnote-anchor", () => ({ type: "INSERT_FOOTNOTE" })],
+      ];
+      for (const [embedType, action] of embeds) {
+        const b = withRef();
+        const inserted = at(b.e, b.t, offset);
+        inserted.dispatch(action(b.t));
+        expect(shape(inserted, b.t)).toEqual(["bookmark-start", embedType, "Title", "bookmark-end"]);
+      }
+      // Enter at the start leaves the caret before the marker; a paste there still lands inside.
+      const n = withRef();
+      const entered = at(n.e, n.t, offset);
+      entered.dispatch({ type: "SPLIT_NODE" });
+      entered.dispatch({ type: "PASTE", text: "X" });
+      expect(fieldText(entered)).toBe("XTitle");
+    }
+    for (const offset of [6, 7]) {
+      const { e, t } = withRef();
+      const typed = at(e, t, offset);
+      typed.dispatch({ type: "INSERT_TEXT", text: "X" });
+      expect(fieldText(typed)).toBe("Title");
+      expect(getTextOf(typed.document, t)).toBe("TitleX");
+      expect(typed.selection.focus).toEqual(createPosition(t, 8));
+    }
+  });
+
+  it("affinity: one character move crosses a character, never stops between a marker and its neighbour", () => {
+    const { e, t } = withRef();
+    const s = e.document;
+    expect(caretAfterMarkers(s, createPosition(t, 0))).toEqual(createPosition(t, 1));
+    expect(caretAfterMarkers(s, createPosition(t, 6))).toEqual(createPosition(t, 7));
+    expect(caretAfterMarkers(s, createPosition(t, 3))).toEqual(createPosition(t, 3));
+    expect(moveByCharacter(s, createPosition(t, 0), "forward")).toEqual(createPosition(t, 2));
+    expect(moveByCharacter(s, createPosition(t, 5), "forward")).toEqual(createPosition(t, 7));
+    expect(moveByCharacter(s, createPosition(t, 7), "backward")).toEqual(createPosition(t, 5));
+    expect(moveByCharacter(s, createPosition(t, 2), "backward")).toEqual(createPosition(t, 1));
+    // Crossing into a paragraph that starts with a marker lands after it.
+    const host = bodyBlockIds(s)[1] ?? t;
+    expect(moveByCharacter(s, createPosition(host, 0), "backward")).toEqual(createPosition(t, 7));
+  });
+
+  it("affinity: Backspace at the bookmark's start merges in one keypress; Delete before its end marker joins the next ¶", () => {
+    const { e, t } = withRef();
+    const split = at(e, t, 0);
+    split.dispatch({ type: "SPLIT_NODE" }); // "" | [Title] | host
+    expect(bodyBlockIds(split.document)).toHaveLength(3);
+    const merged = at(split, t, 1);
+    merged.dispatch({ type: "DELETE_BACKWARD" });
+    expect(bodyBlockIds(merged.document)).toHaveLength(2);
+    expect(fieldText(merged)).toBe("Title");
+    const w = withRef();
+    const joined = at(w.e, w.t, 6);
+    joined.dispatch({ type: "DELETE_FORWARD" });
+    expect(bodyBlockIds(joined.document)).toHaveLength(1);
+    expect(fieldText(joined)).toBe("Title");
+  });
+
+  it("cut + paste of EXACTLY the bookmarked text moves the bookmark (same id); the reference resolves there", () => {
+    const { e, t } = withRef();
+    const bid = bookmarkIdIn(e, t);
+    const sel = at(e, t, 1, 6);
+    const clip = encodeFragmentClip(extractFragment(sel.document, sel.selection));
+    sel.dispatch({ type: "DELETE_BACKWARD" });
+    expect(fieldText(sel)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    const host = bodyBlockIds(sel.document)[1];
+    if (host === undefined) throw new Error("no host");
+    const pasted = at(sel, host, 0);
+    pasted.dispatch({ type: "PASTE", clip, text: "Title" });
+    expect(fieldText(pasted)).toBe("Title");
+    expect(collectBookmarks(pasted.document).get(bid)?.start.blockId).toBe(host);
+    // Undo the paste, then the cut: the original is live again.
+    pasted.dispatch({ type: "UNDO" });
+    pasted.dispatch({ type: "UNDO" });
+    expect(fieldText(pasted)).toBe("Title");
+    expect(collectBookmarks(pasted.document).get(bid)?.start).toEqual(createPosition(t, 1));
+  });
+
+  it("a copy of part of the bookmarked text carries no bookmark markers", () => {
+    const { e, t } = withRef();
+    const sel = at(e, t, 0, 3);
+    const frag = extractFragment(sel.document, sel.selection);
+    expect(collectBookmarks(frag).size).toBe(0);
+    let markers = 0;
+    for (const b of iterateBlocksInDocumentOrder(frag)) for (const i of b.inlineContent?.items ?? []) if (i.kind === "embed") markers++;
+    expect(markers).toBe(0);
+  });
+
+  it("paste into ANOTHER document (editor paste path) keeps the bookmark", () => {
+    const { e, t } = withRef();
+    const bid = bookmarkIdIn(e, t);
+    const sel = at(e, t, 0, 7);
+    const clip = encodeFragmentClip(extractFragment(sel.document, sel.selection));
+    const other = createEditor(config);
+    other.dispatch({ type: "PASTE", clip, text: "Title" });
+    const range = collectBookmarks(other.document).get(bid);
+    expect(range?.start.blockId).toBe(bodyBlockIds(other.document)[0]);
+    // A copy WITHIN the source document drops it (the original stays the live pair).
+    const host = bodyBlockIds(e.document)[1];
+    if (host === undefined) throw new Error("no host");
+    const inDoc = at(e, host, 0);
+    inDoc.dispatch({ type: "PASTE", clip, text: "Title" });
+    expect(collectBookmarks(inDoc.document).get(bid)?.start.blockId).toBe(t);
+    const hostItems = getBlock(inDoc.document, host)?.inlineContent?.items ?? [];
+    expect(hostItems.some((i) => i.kind === "embed" && i.embedType.startsWith("bookmark-"))).toBe(false);
+  });
+
+  it("bookmark markers are untracked in suggesting mode; rejecting leaves the bookmark, accepting a deletion of all its text removes it", () => {
+    const suggesting = { ...config, suggestingAuthor: "alice" };
+    const { e, t } = withRef("text", suggesting);
+    const bid = bookmarkIdIn(e, t);
+    const markers = (getBlock(e.document, t)?.inlineContent?.items ?? []).filter((i) => i.kind === "embed");
+    expect(markers).toHaveLength(2);
+    for (const m of markers) expect(m.attrs).toEqual({});
+    e.dispatch({ type: "REJECT_ALL_SUGGESTIONS" });
+    expect(collectBookmarks(e.document).get(bid)).toEqual({ start: createPosition(t, 1), end: createPosition(t, 6) });
+    // Accepting a tracked deletion of EXACTLY the bookmarked text removes the bookmark, as the
+    // direct deletion does: the reference is broken.
+    const s = withRef();
+    const struck = at(s.e, s.t, 1, 6);
+    struck.setConfig(suggesting);
+    struck.dispatch({ type: "DELETE_BACKWARD" });
+    expect(collectBookmarks(struck.document).has(bookmarkIdIn(s.e, s.t))).toBe(true);
+    struck.dispatch({ type: "ACCEPT_ALL_SUGGESTIONS" });
+    expect(fieldText(struck)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    expect(getBlock(struck.document, s.t)?.inlineContent?.items).toEqual([]);
+    // The bookmarked text is the deleter's OWN pending insertion: a suggested deletion removes it
+    // for real — the bookmark goes as on a direct deletion.
+    const own = withRef("text", config, suggesting);
+    const ownGone = at(own.e, own.t, 1, 6);
+    ownGone.setConfig(suggesting);
+    ownGone.dispatch({ type: "DELETE_BACKWARD" });
+    expect(fieldText(ownGone)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    expect(getBlock(ownGone.document, own.t)?.inlineContent?.items).toEqual([]);
+    // Typing / pasting over it: the new text lands at the seam (where the removed start marker
+    // was) and the caret right after it.
+    const ty = withRef("text", config, suggesting);
+    const typed = at(ty.e, ty.t, 1, 6);
+    typed.setConfig(suggesting);
+    typed.dispatch({ type: "INSERT_TEXT", text: "New" });
+    expect(getTextOf(typed.document, ty.t)).toBe("New");
+    expect(fieldText(typed)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    expect(typed.selection.focus).toEqual(createPosition(ty.t, 3));
+    const pa = withRef("text", config, suggesting);
+    const pasted = at(pa.e, pa.t, 1, 6);
+    pasted.setConfig(suggesting);
+    pasted.dispatch({ type: "PASTE", text: "New" });
+    expect(getTextOf(pasted.document, pa.t)).toBe("New");
+    expect(pasted.selection.focus).toEqual(createPosition(pa.t, 3));
+    // Enter over it: the split lands where the removed text and markers were.
+    const en = withRef("text", config, suggesting);
+    const withTail = at(en.e, en.t, 7);
+    withTail.dispatch({ type: "INSERT_TEXT", text: "Z" }); // [Title]Z
+    const entered = at(withTail, en.t, 1, 6);
+    entered.setConfig(suggesting);
+    entered.dispatch({ type: "SPLIT_NODE" });
+    expect(fieldText(entered)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    expect(getTextOf(entered.document, en.t)).toBe("Z");
+    // Two tracked deletions with kept text between them do not cover all of it: the bookmark stays.
+    const g = withRef();
+    const first = at(g.e, g.t, 1, 2);
+    first.setConfig(suggesting);
+    first.dispatch({ type: "DELETE_BACKWARD" });
+    const both = at(first, g.t, 4, 6);
+    both.setConfig(suggesting);
+    both.dispatch({ type: "DELETE_BACKWARD" });
+    both.dispatch({ type: "ACCEPT_ALL_SUGGESTIONS" });
+    expect(fieldText(both)).toBe("it");
+  });
+
+  it("find / replace keeps a bookmark unless the replaced text is all of it", () => {
+    // Replacing part of the text keeps the bookmark on the rest.
+    const { e } = withRef();
+    const head = findMatches(e.document, "Ti", { caseSensitive: true });
+    e.dispatch({ type: "REPLACE_ALL", matches: head, replacement: "Q" });
+    expect(fieldText(e)).toBe("Qtle");
+    const tail = withRef();
+    const end = tail.e;
+    end.dispatch({ type: "REPLACE_ALL", matches: findMatches(tail.e.document, "le", { caseSensitive: true }), replacement: "Z" });
+    // The replacement takes the replaced text's place (as typing over a selection does): inside.
+    expect(fieldText(end)).toBe("TitZ");
+    // Replacing ALL the bookmarked text removes the bookmark.
+    const w = withRef();
+    const whole = w.e;
+    whole.dispatch({ type: "REPLACE_ALL", matches: findMatches(w.e.document, "Title", { caseSensitive: true }), replacement: "New" });
+    expect(fieldText(whole)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    expect(getTextOf(whole.document, w.t)).toBe("New");
+    expect(whole.selection.focus).toEqual(createPosition(w.t, 0)); // the seam, where the removed start marker was
+  });
+
+  it("a cross-block delete keeps a bookmark in a FULLY crossed paragraph unless it covers all its content", () => {
+    // "ab" | [Title] | host — deleting from (A, 1) into the host crosses T entirely.
+    const { e, t } = withRef();
+    const pre = at(e, t, 0);
+    pre.dispatch({ type: "SPLIT_NODE" });
+    const a = bodyBlockIds(pre.document)[0];
+    if (a === undefined) throw new Error("no head");
+    const typed = at(pre, a, 0);
+    typed.dispatch({ type: "INSERT_TEXT", text: "ab" });
+    const host = bodyBlockIds(typed.document)[2];
+    if (host === undefined) throw new Error("no host");
+    // T's content is covered entirely: the bookmark goes (broken), and no orphan marker is left.
+    typed.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(a, 1), createPosition(host, 0)) });
+    typed.dispatch({ type: "DELETE_BACKWARD" });
+    expect(fieldText(typed)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    const survivor = bodyBlockIds(typed.document)[0];
+    const items = survivor === undefined ? [] : (getBlock(typed.document, survivor)?.inlineContent?.items ?? []);
+    expect(items.some((i) => i.kind === "embed" && i.embedType.startsWith("bookmark-"))).toBe(false);
+  });
+
+  it("a cross-block delete crossing a paragraph that holds one marker of a bookmark: one removed set for the whole span", () => {
+    // "ab" | [Ti | tle] — the bookmark spans T's head H and T; the delete crosses H entirely.
+    const build = (): { e: Editor; a: BlockId; t: BlockId } => {
+      const { e, t } = withRef();
+      const s1 = at(e, t, 3);
+      s1.dispatch({ type: "SPLIT_NODE" }); // [Ti | tle]
+      const head = bodyBlockIds(s1.document)[0];
+      if (head === undefined) throw new Error("no head");
+      const s2 = at(s1, head, 0);
+      s2.dispatch({ type: "SPLIT_NODE" }); // "" | [Ti | tle]
+      const a = bodyBlockIds(s2.document)[0];
+      if (a === undefined) throw new Error("no a");
+      const typed = at(s2, a, 0);
+      typed.dispatch({ type: "INSERT_TEXT", text: "ab" });
+      expect(fieldText(typed)).toBe("Ti\ntle");
+      return { e: typed, a, t };
+    };
+    const del = (b: { e: Editor; a: BlockId; t: BlockId }, focus: number): Editor => {
+      b.e.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(b.a, 1), createPosition(b.t, focus)) });
+      b.e.dispatch({ type: "DELETE_BACKWARD" });
+      return b.e;
+    };
+    // Not all of its content: the crossed start marker is kept at the collapse point.
+    expect(fieldText(del(build(), 2))).toBe("e");
+    // All of its content ("Ti" in H, "tle" in T): the bookmark goes — no orphan marker of it stays.
+    const gone = del(build(), 3);
+    expect(fieldText(gone)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    const all = bodyBlockIds(gone.document).flatMap((id) => getBlock(gone.document, id)?.inlineContent?.items ?? []);
+    expect(all.some((i) => i.kind === "embed" && i.embedType.startsWith("bookmark-"))).toBe(false);
+    // Accepting a tracked deletion of the same span: one removed set over every block it drops from.
+    const suggesting = { ...config, suggestingAuthor: "alice" };
+    const b = build();
+    const sel = b.e;
+    sel.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(b.a, 1), createPosition(b.t, 3)) });
+    sel.setConfig(suggesting);
+    sel.dispatch({ type: "DELETE_BACKWARD" });
+    sel.dispatch({ type: "ACCEPT_ALL_SUGGESTIONS" });
+    expect(fieldText(sel)).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+    // [Ti | t | le]: tracked deletions of "Ti" and "le" leave the untouched middle paragraph's text — the bookmark stays.
+    const m = build();
+    const split = at(m.e, m.t, 1);
+    split.dispatch({ type: "SPLIT_NODE" }); // T = "t" | "le"
+    const [h, mid, tl] = bodyBlockIds(split.document).slice(1, 4);
+    if (h === undefined || mid === undefined || tl === undefined) throw new Error("no blocks");
+    split.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(h, 1), createPosition(h, 3)) });
+    split.setConfig(suggesting);
+    split.dispatch({ type: "DELETE_BACKWARD" });
+    split.setConfig(config);
+    split.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(tl, 0), createPosition(tl, 2)) });
+    split.setConfig(suggesting);
+    split.dispatch({ type: "DELETE_BACKWARD" });
+    split.dispatch({ type: "ACCEPT_ALL_SUGGESTIONS" });
+    expect(fieldText(split)).toBe("\nt\n");
   });
 });

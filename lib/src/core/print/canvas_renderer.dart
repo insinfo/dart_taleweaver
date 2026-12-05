@@ -5,12 +5,16 @@ import 'dart:js_interop';
 
 import 'package:web/web.dart' as web;
 
+import '../state/block_position.dart';
+import '../styles/computed_style.dart';
+import '../styles/style.dart';
+import '../styles/tab_stops.dart';
+import '../styles/writing_mode.dart';
+import 'canvas_export.dart';
+import 'cursor/hit_test.dart';
+import 'font_config.dart';
 import 'layout/layout_box.dart';
 import 'layout/page_box.dart';
-import 'canvas_export.dart';
-import '../styles/computed_style.dart';
-import '../state/block_position.dart';
-import 'cursor/hit_test.dart';
 
 class MatchHighlightRect extends SelectionRect {
   final bool active;
@@ -30,6 +34,16 @@ class SuggestionHighlightRect extends SelectionRect {
   final bool active;
   const SuggestionHighlightRect(super.x, super.y, super.width, super.height,
       {required this.suggestionId, this.active = false});
+}
+
+/// Generic decoration band + underline overlay for print painting (e.g.
+/// spellcheck wavy underlines, custom highlight bands).
+class DecorationPaintRect extends SelectionRect {
+  final String? fillColor;
+  final String? underlineColor;
+  final String underlineStyle; // 'solid' | 'wavy' | 'dotted'
+  const DecorationPaintRect(super.x, super.y, super.width, super.height,
+      {this.fillColor, this.underlineColor, this.underlineStyle = 'solid'});
 }
 
 const matchHighlightFill = 'rgba(255, 213, 0, 0.40)';
@@ -126,8 +140,10 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
     Iterable<MatchHighlightRect> matchHighlights = const [],
     Iterable<CommentHighlightRect> commentHighlights = const [],
     Iterable<SuggestionHighlightRect> suggestionHighlights = const [],
+    Iterable<DecorationPaintRect> decorations = const [],
     String selectionColor = 'rgba(80, 140, 255, 0.28)',
-    String caretColor = '#1d4ed8'}) {
+    String caretColor = '#1d4ed8',
+    String footnoteSeparatorColor = '#94a3b8'}) {
   context.save();
   try {
     _paintHighlightBand(context, suggestionHighlights, suggestionHighlightFill,
@@ -136,6 +152,7 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
         activeCommentHighlightFill);
     _paintHighlightBand(
         context, matchHighlights, matchHighlightFill, activeMatchHighlightFill);
+    _paintDecorationBands(context, decorations);
     if (selectionAnchor != null && selectionFocus != null) {
       context.save();
       context.fillStyle = selectionColor.toJS;
@@ -145,10 +162,20 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
       }
       context.restore();
     }
+    if (page.footnoteSlot != null) {
+      _paintFootnoteSeparator(
+        context,
+        page.x + page.footnoteSlot!.x,
+        page.y + page.footnoteSlot!.y,
+        page.footnoteSlot!.width,
+        footnoteSeparatorColor,
+      );
+    }
     for (final child in _pageChildren(page)) {
       _paintBox(context, child, page.x, page.y,
           imageCache: imageCache, document: document);
     }
+    _paintDecorationUnderlines(context, decorations);
     if (caretPosition != null) {
       final caret = caretRectForPosition(page, caretPosition);
       if (caret != null) {
@@ -172,8 +199,10 @@ void paintCanvas(web.HTMLCanvasElement canvas, Iterable<PageBox> pages,
     Iterable<MatchHighlightRect> matchHighlights = const [],
     Iterable<CommentHighlightRect> commentHighlights = const [],
     Iterable<SuggestionHighlightRect> suggestionHighlights = const [],
+    Iterable<DecorationPaintRect> decorations = const [],
     String selectionColor = 'rgba(80, 140, 255, 0.28)',
-    String caretColor = '#1d4ed8'}) {
+    String caretColor = '#1d4ed8',
+    String footnoteSeparatorColor = '#94a3b8'}) {
   final context = canvas.getContext('2d');
   if (context is! web.CanvasRenderingContext2D) {
     throw StateError('CanvasRenderingContext2D is unavailable');
@@ -189,8 +218,10 @@ void paintCanvas(web.HTMLCanvasElement canvas, Iterable<PageBox> pages,
         matchHighlights: matchHighlights,
         commentHighlights: commentHighlights,
         suggestionHighlights: suggestionHighlights,
+        decorations: decorations,
         selectionColor: selectionColor,
-        caretColor: caretColor);
+        caretColor: caretColor,
+        footnoteSeparatorColor: footnoteSeparatorColor);
   }
 }
 
@@ -237,13 +268,64 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
     context.fillStyle = style.backgroundColor.toJS;
     context.fillRect(x, y, box.width, box.height);
   }
+  if (style is ComputedStyle && box is! TextRunBox && box is! LineBox) {
+    _paintBorders(context, x, y, box.width, box.height, style);
+  }
   if (box is TextRunBox) {
     if (style is ComputedStyle) {
       context.fillStyle = style.color.toJS;
-      final size = style.fontSize is num ? style.fontSize as num : 16;
-      context.font = '${size}px ${style.fontFamily}';
+      // Same CSS font shorthand the shaper measured with (weight, style).
+      context.font = buildCssFontStringFromComputed(style);
+    }
+    if (box.tabLeader != null && box.tabLeader != LeaderStyle.none) {
+      _paintTabLeader(context, x, y, box.width, box.height, box.tabLeader!,
+          style is ComputedStyle ? style.color : '#000000');
+      return;
     }
     context.fillText(box.text, x, y + box.height);
+    if (style is ComputedStyle) {
+      if (style.underline) {
+        context.fillStyle = style.color.toJS;
+        context.fillRect(x, y + box.height - 1, box.width, 1);
+      }
+      if (style.lineThrough) {
+        context.fillStyle = style.color.toJS;
+        context.fillRect(x, y + box.height * 0.5, box.width, 1);
+      }
+    }
+    return;
+  }
+  if (box is MultiColumnBox) {
+    // Port of the TS multicolumn arm: each column (a BlockBox in this box's
+    // frame) paints with origin (x, y); then the CSS `column-rule` is drawn
+    // as a solid line centred in every gap between adjacent columns,
+    // spanning the BOX's block extent (an empty trailing column has 0 size).
+    for (final column in box.columns) {
+      _paintBox(context, column, x, y,
+          imageCache: imageCache, document: document);
+    }
+    final rule = box.columnRule;
+    if (rule != null &&
+        rule.width > 0 &&
+        rule.style != BorderStyle.none &&
+        box.columns.length > 1) {
+      context.fillStyle = rule.color.toJS;
+      final vertical = box.writingMode == WritingMode.verticalRl ||
+          box.writingMode == WritingMode.verticalLr;
+      for (var k = 0; k < box.columns.length - 1; k++) {
+        final a = box.columns[k];
+        final b = box.columns[k + 1];
+        if (vertical) {
+          final gapCenterY = y + (a.y + a.height + b.y) / 2;
+          context.fillRect(
+              x, gapCenterY - rule.width / 2, box.width, rule.width);
+        } else {
+          final gapCenterX = x + (a.x + a.width + b.x) / 2;
+          context.fillRect(
+              gapCenterX - rule.width / 2, y, rule.width, box.height);
+        }
+      }
+    }
     return;
   }
   if (box is PageBox ||
@@ -268,8 +350,7 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
     if (box is LineBox && box.endsWithHyphen) {
       if (style is ComputedStyle) {
         context.fillStyle = style.color.toJS;
-        final size = style.fontSize is num ? style.fontSize as num : 16;
-        context.font = '${size}px ${style.fontFamily}';
+        context.font = buildCssFontStringFromComputed(style);
       }
       context.fillText(
           '-',
@@ -295,4 +376,110 @@ List<LayoutBox> _pageChildren(PageBox page) {
     if (!flattened) result.add(slot);
   }
   return result;
+}
+
+void _paintBorders(web.CanvasRenderingContext2D context, double x, double y,
+    double width, double height, ComputedStyle style) {
+  if (style.borderBlockStartStyle != BorderStyle.none &&
+      style.borderBlockStartWidth > 0) {
+    context.fillStyle = style.borderBlockStartColor.toJS;
+    context.fillRect(x, y, width, style.borderBlockStartWidth);
+  }
+  if (style.borderBlockEndStyle != BorderStyle.none &&
+      style.borderBlockEndWidth > 0) {
+    context.fillStyle = style.borderBlockEndColor.toJS;
+    context.fillRect(x, y + height - style.borderBlockEndWidth, width,
+        style.borderBlockEndWidth);
+  }
+  if (style.borderInlineStartStyle != BorderStyle.none &&
+      style.borderInlineStartWidth > 0) {
+    context.fillStyle = style.borderInlineStartColor.toJS;
+    context.fillRect(x, y, style.borderInlineStartWidth, height);
+  }
+  if (style.borderInlineEndStyle != BorderStyle.none &&
+      style.borderInlineEndWidth > 0) {
+    context.fillStyle = style.borderInlineEndColor.toJS;
+    context.fillRect(x + width - style.borderInlineEndWidth, y,
+        style.borderInlineEndWidth, height);
+  }
+}
+
+void _paintTabLeader(web.CanvasRenderingContext2D context, double x, double y,
+    double width, double height, LeaderStyle leader, String color) {
+  if (width <= 0) return;
+  context.save();
+  try {
+    context.fillStyle = color.toJS;
+    final baselineY = y + height - 2;
+    switch (leader) {
+      case LeaderStyle.dot:
+        for (var dx = x + 2; dx < x + width - 2; dx += 5) {
+          context.fillRect(dx, baselineY, 1.5, 1.5);
+        }
+      case LeaderStyle.dash:
+        for (var dx = x + 2; dx < x + width - 4; dx += 8) {
+          context.fillRect(dx, baselineY, 4, 1);
+        }
+      case LeaderStyle.line:
+        context.fillRect(x, baselineY, width, 1);
+      case LeaderStyle.none:
+        break;
+    }
+  } finally {
+    context.restore();
+  }
+}
+
+void _paintFootnoteSeparator(web.CanvasRenderingContext2D context, double x,
+    double y, double slotWidth, String color) {
+  if (slotWidth <= 0) return;
+  context.save();
+  try {
+    context.fillStyle = color.toJS;
+    final ruleWidth = slotWidth * 0.35;
+    context.fillRect(x, y - 4, ruleWidth, 1);
+  } finally {
+    context.restore();
+  }
+}
+
+void _paintDecorationBands(web.CanvasRenderingContext2D context,
+    Iterable<DecorationPaintRect> decorations) {
+  for (final rect in decorations) {
+    if (rect.fillColor == null || rect.fillColor!.isEmpty) continue;
+    context.fillStyle = rect.fillColor!.toJS;
+    context.fillRect(rect.x, rect.y, rect.width, rect.height);
+  }
+}
+
+void _paintDecorationUnderlines(web.CanvasRenderingContext2D context,
+    Iterable<DecorationPaintRect> decorations) {
+  for (final rect in decorations) {
+    if (rect.underlineColor == null || rect.underlineColor!.isEmpty) continue;
+    context.save();
+    try {
+      context.strokeStyle = rect.underlineColor!.toJS;
+      context.lineWidth = 1;
+      final baseY = rect.y + rect.height - 1;
+      context.beginPath();
+      if (rect.underlineStyle == 'wavy') {
+        const wave = 4.0;
+        var x = rect.x;
+        var up = true;
+        context.moveTo(x, baseY);
+        while (x < rect.x + rect.width) {
+          final nextX = (x + wave / 2).clamp(rect.x, rect.x + rect.width);
+          context.lineTo(nextX, up ? baseY - 1.5 : baseY + 1.5);
+          x = nextX;
+          up = !up;
+        }
+      } else {
+        context.moveTo(rect.x, baseY);
+        context.lineTo(rect.x + rect.width, baseY);
+      }
+      context.stroke();
+    } finally {
+      context.restore();
+    }
+  }
 }

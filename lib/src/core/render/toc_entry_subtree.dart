@@ -32,15 +32,16 @@ List<ElementBox> buildTocEntrySubtree(
 
     final entryKey = '${tocId.value}/entry/$i';
 
-    final textRun = createTextBox('$entryKey/text', {}, text);
+    final textRun = createTextBox('$entryKey/text', const Style(), text);
 
     final style = Style(
       display: Display.block,
-      marginInlineStart: Length.px((level - 1) * attrs.indentStep.toDouble()),
+      marginInlineStart:
+          LengthOrAuto.length(Length.px((level - 1) * attrs.indentStep)),
       tabStops: attrs.showPageNumbers
           ? [
               TabStop(
-                position: const Length.px(0),
+                position: 0.0,
                 alignment: TabAlignment.contentEdge,
                 leader: attrs.leader,
               )
@@ -58,7 +59,7 @@ List<ElementBox> buildTocEntrySubtree(
       children,
       LayoutBoxMetadata(
         tocEntry: true,
-        navTarget: headingId.value,
+        navTarget: headingId,
       ),
     ));
 
@@ -82,7 +83,7 @@ ElementBox _buildPageAtom(BlockId tocId, int i, BlockId headingId) {
   return createElementBox(
     atomKey,
     const Style(display: Display.inlineBlock),
-    [createTextBox('$atomKey/0', {}, '0' * pageFieldReservedGlyphs)],
+    [createTextBox('$atomKey/0', const Style(), '0' * pageFieldReservedGlyphs)],
     LayoutBoxMetadata(
       embedType: crossReferenceEmbedType,
       refMode: 'page',

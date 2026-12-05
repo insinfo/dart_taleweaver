@@ -253,4 +253,44 @@ void main() {
     expect(
         (box.children.single as TableBox).children.single, isA<TableRowBox>());
   });
+
+  test('leaf template paragraphs keep atomic embeds as one offset unit', () {
+    final rendered = ElementBox(
+      key: 'header',
+      style: const Style(display: Display.block),
+      children: [
+        ElementBox(
+          key: 'p1',
+          style: const Style(display: Display.block),
+          children: [
+            createTextBox('p1/inline/0', const Style(), 'Page '),
+            ElementBox(
+              key: 'p1/inline/1',
+              style: const Style(display: Display.inlineBlock),
+              metadata: const LayoutBoxMetadata(embedType: 'page-number'),
+              children: [createTextBox('p1/inline/1/t', const Style(), '12')],
+            ),
+            createTextBox('p1/inline/2', const Style(), ' end'),
+          ],
+        ),
+      ],
+    );
+    final box = layoutTemplateRenderNode(
+      root: rendered,
+      shaper: createMockShaper(8, 16),
+      inlineSize: 400,
+      fallbackStyle: initialComputedStyle,
+    );
+    final para = box.children.single as BlockBox;
+    final runs = [
+      for (final line in para.children.whereType<LineBox>())
+        ...line.children.whereType<TextRunBox>(),
+    ];
+    final field = runs.singleWhere((r) => r.text == '12');
+    expect(field.offsetLength, 1);
+    expect(field.logicalOffsetStart, 5);
+    expect(runs.last.logicalOffsetStart, 6);
+    expect(runs.fold<int>(0, (sum, r) => sum + r.offsetLength),
+        'Page '.length + 1 + ' end'.length);
+  });
 }

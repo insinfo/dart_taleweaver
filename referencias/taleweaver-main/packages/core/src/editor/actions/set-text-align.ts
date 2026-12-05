@@ -1,8 +1,8 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
 import { getBlock, mergeBlockAttrs, iterateBlocksInSpan, positionsEqual } from "../../state";
-import type { State, BlockId } from "../../state";
-import type { TextAlign } from "../../styles/style";
-import { rebuildTrees } from "./helpers";
+import type { Document, BlockId } from "../../state";
+import type { Edit } from "../edit";
+import type { ActionOf } from "../editor-action";
 
 /**
  * `SET_TEXT_ALIGN` handler — sets the per-block `textAlign` attr on the target
@@ -23,48 +23,30 @@ import { rebuildTrees } from "./helpers";
  * running state and dirty ids only when a write actually occurred.
  *
  * No-op (return the input `editor` unchanged, never calling `history.commit`):
- *  - No target leaf changed (the running state is still `editor.state`) — the
- *    T7 identity guard, mirroring `handleToggleSectionLandscape`. (Notably:
+ *  - No target leaf changed (the running state is still `editor.document`) — the
+ *    identity guard, mirroring `handleToggleSectionLandscape`. (Notably:
  *    every target already has this alignment.)
  *
  * Selection is UNCHANGED: alignment is a block-geometry change, not a caret
  * move.
  */
-export function handleSetTextAlign(
-  editor: EditorState,
-  align: TextAlign,
-  config: EditorConfig,
-): EditorState {
+export function handleSetTextAlign(editor: Editor, { align }: ActionOf<"SET_TEXT_ALIGN">): Edit | null {
   const targetIds = targetLeafBlockIds(editor);
 
-  let state: State = editor.state;
+  let document: Document = editor.document;
   const dirtyIds = new Set<BlockId>();
   for (const blockId of targetIds) {
     // Defensive: skip a block that resolved into the target list but is now
     // missing (never expected — the ids come from the live state).
-    if (getBlock(state, blockId) === null) continue;
-    const result = mergeBlockAttrs(state, blockId, { textAlign: align }, config.attrRegistry);
+    if (getBlock(document, blockId) === null) continue;
+    const result = mergeBlockAttrs(document, blockId, { textAlign: align });
     // No-op merge (block already has this alignment): same state ref → skip.
-    if (result.state === state) continue;
-    state = result.state;
+    if (result.document === document) continue;
+    document = result.document;
     for (const id of result.dirtyIds) dirtyIds.add(id);
   }
 
-  // T7 identity contract: nothing changed → return the input editor unchanged
-  // (the editor module's "no change → same editor reference" invariant).
-  // (`history.commit` is itself no-op-safe.)
-  if (state === editor.state) return editor;
-
-  editor.history.commit(
-    { state, dirtyIds },
-    { before: editor.selection, after: editor.selection },
-  );
-  return rebuildTrees(
-    { ...editor, state },
-    editor,
-    config,
-    dirtyIds,
-  );
+  return document === editor.document ? null : { change: { document, dirtyIds } };
 }
 
 /**
@@ -76,17 +58,17 @@ export function handleSetTextAlign(
  * lists, the document root — have `inlineContent === null` and route content
  * through `firstChildId`). Aligning a container is nonsensical: it owns no text.
  */
-function targetLeafBlockIds(editor: EditorState): BlockId[] {
-  const { state, selection } = editor;
+function targetLeafBlockIds(editor: Editor): BlockId[] {
+  const { document, selection } = editor;
 
   if (positionsEqual(selection.anchor, selection.focus)) {
-    const focus = getBlock(state, selection.focus.blockId);
+    const focus = getBlock(document, selection.focus.blockId);
     if (focus === null || focus.inlineContent === null) return [];
     return [focus.id];
   }
 
   const ids: BlockId[] = [];
-  for (const block of iterateBlocksInSpan(state, selection)) {
+  for (const block of iterateBlocksInSpan(document, selection)) {
     if (block.inlineContent !== null) ids.push(block.id);
   }
   return ids;

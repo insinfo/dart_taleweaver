@@ -24,8 +24,8 @@ import 'state.dart';
 int compareBlocksInDocOrder(State state, BlockId aId, BlockId bId) {
   if (aId == bId) return 0;
 
-  final aBlock = getBlock(state, aId);
-  final bBlock = getBlock(state, bId);
+  final aBlock = resolveBlock(state, aId)?.block;
+  final bBlock = resolveBlock(state, bId)?.block;
   if (aBlock == null || bBlock == null) {
     throw StateError(
       'compareBlocksInDocOrder: one or both blocks not found ($aId, $bId)',
@@ -65,7 +65,7 @@ int compareBlocksInDocOrder(State state, BlockId aId, BlockId bId) {
   while (cursor != null) {
     if (cursor.id == bSibling.id) return -1; // a comes before b
     cursor = cursor.nextSiblingId != null
-        ? getBlock(state, cursor.nextSiblingId!)
+        ? resolveBlock(state, cursor.nextSiblingId!)?.block
         : null;
   }
 
@@ -110,14 +110,14 @@ Span normalizeSpan(State state, Span span) {
 ///
 /// Returns the root block ID of the tree containing the position's block.
 BlockId selectionContextOf(State state, Position pos) {
-  final block = getBlock(state, pos.blockId);
+  final block = resolveBlock(state, pos.blockId)?.block;
   if (block == null) {
     throw StateError('selectionContextOf: block ${pos.blockId} not found');
   }
   // Walk up to root.
   var current = block;
   while (current.parentId != null) {
-    final parent = getBlock(state, current.parentId!);
+    final parent = resolveBlock(state, current.parentId!)?.block;
     if (parent == null) break;
     current = parent;
   }
@@ -213,4 +213,16 @@ bool docHasLists(State state) {
     if (block.type == 'list-item') return true;
   }
   return false;
+}
+
+/// Iterate over all blocks across all three trees (main body, then embed
+/// contents, then template contents), each in document order.
+Iterable<Block> iterateAllBlocksInDocumentOrder(State state) sync* {
+  yield* iterateBlocksInDocumentOrder(state, state.rootId);
+  for (final rootId in getEmbedContentIds(state)) {
+    yield* iterateBlocksInDocumentOrder(state, rootId);
+  }
+  for (final rootId in getTemplateContentIds(state)) {
+    yield* iterateBlocksInDocumentOrder(state, rootId);
+  }
 }

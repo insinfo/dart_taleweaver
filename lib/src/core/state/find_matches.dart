@@ -81,8 +81,13 @@ List<TextMatch> findMatches(State state, String query,
           end - 1 < folded.ends.length) {
         final startOffset = folded.starts[index];
         final endOffset = folded.ends[end - 1];
-        result.add(TextMatch(id, startOffset, endOffset,
-            original.substring(startOffset, endOffset)));
+        final matchText = StringBuffer();
+        for (var k = 0; k < offsets.length; k++) {
+          if (offsets[k] >= startOffset && offsets[k] < endOffset) {
+            matchText.write(original[k]);
+          }
+        }
+        result.add(TextMatch(id, startOffset, endOffset, matchText.toString()));
       }
       from = index + needle.length;
     }

@@ -1,7 +1,9 @@
 library;
 
 import 'doc.dart';
+import 'encoding.dart';
 import 'id.dart';
+import 'structs.dart';
 import 'types.dart';
 
 class YRelativePosition {
@@ -107,15 +109,106 @@ class YAbsolutePosition {
       {required this.type, required this.offset, this.assoc = 0});
 }
 
-YAbsolutePosition? createAbsolutePosition(
-    YRelativePosition relative, YDoc doc) {
+/// Resolves [relative] in [doc]. With [followUndoneDeletions] (the Yjs
+/// default) an anchor whose item was deleted and later restored by an undo
+/// manager follows the restored item; otherwise it resolves against the
+/// original (deleted) item.
+YAbsolutePosition? createAbsolutePosition(YRelativePosition relative, YDoc doc,
+    {bool followUndoneDeletions = true}) {
   if (!identical(relative.type.doc, doc)) return null;
   if (relative.offset < 0 ||
       (relative.item == null && relative.offset > relative.type.length))
     return null;
   return YAbsolutePosition(
       type: relative.type,
-      offset: relative.type
-          .resolveAnchor(relative.item, relative.assoc, relative.offset),
+      offset: relative.type.resolveAnchor(
+          relative.item, relative.assoc, relative.offset,
+          followRedone: followUndoneDeletions),
       assoc: relative.assoc);
+}
+
+/// Encodes [relative] with the Yjs `encodeRelativePosition` binary layout:
+/// `0 + ID` (item anchor), `1 + varString` (root type name) or `2 + ID`
+/// (nested type item), followed by the `varInt` association.
+List<int> encodeRelativePosition(YRelativePosition relative) {
+  final encoder = YEncoder();
+  final item = relative.item;
+  final typeItem = relative.type.parentItemId;
+  if (item != null) {
+    encoder
+      ..writeVarUint(0)
+      ..writeVarUint(item.client)
+      ..writeVarUint(item.clock);
+  } else if (typeItem != null) {
+    encoder
+      ..writeVarUint(2)
+      ..writeVarUint(typeItem.client)
+      ..writeVarUint(typeItem.clock);
+  } else {
+    final name = _rootNameOf(relative.type);
+    if (name == null) {
+      throw StateError('Relative position type is not integrated');
+    }
+    encoder
+      ..writeVarUint(1)
+      ..writeString(name);
+  }
+  encoder.writeVarInt(relative.assoc);
+  return encoder.toBytes();
+}
+
+/// Decodes a Yjs-encoded relative position against [doc]. Returns `null`
+/// when the referenced type or item is not (yet) known by [doc].
+YRelativePosition? decodeRelativePosition(YDoc doc, List<int> bytes) {
+  final decoder = YDecoder(bytes);
+  final kind = decoder.readVarUint();
+  YText? type;
+  YId? item;
+  switch (kind) {
+    case 0:
+      item = YId(decoder.readVarUint(), decoder.readVarUint());
+      final entry = doc.store.getIndex(item);
+      if (entry.index < 0) return null;
+      final struct = entry.structs[entry.index];
+      if (struct is! YItem) return null;
+      final parent = struct.parent;
+      if (parent is String) {
+        type = _rootText(doc, parent);
+      } else if (parent is YId) {
+        type = _findNestedText(doc, parent);
+      }
+    case 1:
+      type = _rootText(doc, decoder.readString());
+    case 2:
+      type = _findNestedText(
+          doc, YId(decoder.readVarUint(), decoder.readVarUint()));
+    default:
+      throw FormatException('Unknown relative position kind $kind');
+  }
+  final assoc = decoder.remaining > 0 ? decoder.readVarInt() : 0;
+  if (type == null) return null;
+  final offset = item != null
+      ? type.resolveAnchor(item, assoc, 0)
+      : (assoc >= 0 ? type.length : 0);
+  return YRelativePosition(
+      type: type, offset: offset, assoc: assoc, item: item);
+}
+
+YText? _rootText(YDoc doc, String name) {
+  for (final entry in doc.sharedTypes) {
+    if (entry.key == name) {
+      final value = entry.value;
+      return value is YText ? value : null;
+    }
+  }
+  return null;
+}
+
+String? _rootNameOf(YText type) {
+  final doc = type.doc;
+  if (doc == null) return null;
+  for (final entry in doc.sharedTypes) {
+    if (identical(entry.value, type)) return entry.key;
+  }
+  return null;
 }

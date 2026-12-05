@@ -2,15 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { EditorView, type EditorViewHandle } from "@taleweaver/react";
 import {
   createEmptyDocument,
-  reduceEditor,
-  createEditorStateFromState,
-  initialSelectionForState,
-  createDefaultComponentRegistry,
-  createDefaultAttrRegistry,
   type EditorConfig,
-  type State,
-  type Position,
-} from "@taleweaver/core";
+  type BlockKindResolver,
+  type Document,
+  type Position, createDefaultComponentRegistry, createDefaultAttrRegistry, createDocument, getYDoc, createEditor } from "@taleweaver/core";
+import * as Y from "yjs";
 import { useCollabEditor } from "../use-collab-editor";
 
 const PAGE_HEIGHT = 1056; // US Letter at 96 DPI
@@ -37,43 +33,41 @@ function peerColor(index: number): string {
  */
 export function CollabSurface({
   seed,
-  registerGetState,
+  registerGetDocument,
 }: {
-  seed: State | null;
-  registerGetState: (getState: () => State) => void;
+  seed: Document | null;
+  registerGetDocument: (getDocument: () => Document) => void;
 }) {
-  // The ONE shared seed State (over the shared Y.Doc) both panes bind to. Built
-  // once: from the handed-off document if a tab switch carried one, else a small
-  // fresh starter doc. A `State` wraps a Y.Doc, so handing the SAME seed to both
-  // `useCollabEditor` calls puts both panes on the same CRDT.
-  const sharedSeedRef = useRef<State | null>(null);
-  if (sharedSeedRef.current === null) {
-    sharedSeedRef.current = seed ?? makeStarterDoc();
-  }
-  const sharedSeed = sharedSeedRef.current;
+  // Two PEERS, each with its own document over its own Y.Doc, synced by exchanging Yjs
+  // updates in both directions — the in-process stand-in for a network provider.
+  // Built once: peer A from the handed-off document (or a small starter doc), peer B
+  // as a replica of it.
+  const peersRef = useRef<{ a: Document; b: Document } | null>(null);
+  if (peersRef.current === null) peersRef.current = connectPeers(seed ?? makeStarterDoc(), createDefaultComponentRegistry());
+  const peers = peersRef.current;
 
-  const paneA = useCollabEditor(sharedSeed, "collab-peer-a");
-  const paneB = useCollabEditor(sharedSeed, "collab-peer-b");
+  const paneA = useCollabEditor(peers.a);
+  const paneB = useCollabEditor(peers.b);
 
-  // Hand off pane A's live document on a tab switch (either pane's state reads
-  // the same shared doc, so A is an arbitrary-but-fine choice).
-  const latestStateA = useRef(paneA.editorState.state);
-  latestStateA.current = paneA.editorState.state;
+  // Hand off pane A's live document on a tab switch (both peers hold the same synced
+  // content, so A is an arbitrary-but-fine choice).
+  const latestDocumentA = useRef(paneA.editor.document);
+  latestDocumentA.current = paneA.editor.document;
   useEffect(() => {
-    registerGetState(() => latestStateA.current);
-  }, [registerGetState]);
+    registerGetDocument(() => latestDocumentA.current);
+  }, [registerGetDocument]);
 
   return (
     <div className="flex flex-col flex-1 overflow-hidden bg-[#f9fbfd]">
       <div className="border-b border-[#e0e0e0] bg-[#fff8e1] px-4 py-1.5 text-xs text-[#7a5c00]">
-        Two editors, one shared CRDT document — type in either pane and watch it sync live, each peer's cursor shown in
-        its colour. (Concurrent edits to the same line may drift the caret; selection-rebasing is a planned follow-up.)
+        Two peers, each with its own CRDT document synced by Yjs updates — type in either pane and watch it sync live,
+        each peer's cursor shown in its colour; a peer's edit rebases your caret and selection.
       </div>
       <div className="flex flex-1 overflow-hidden">
         <CollabPane
           label="Peer A"
           pane={paneA}
-          remoteCaret={paneB.editorState.selection.focus}
+          remoteCaret={paneB.editor.selection.focus}
           remoteColor={peerColor(1)}
           remoteLabel="Peer B"
         />
@@ -81,7 +75,7 @@ export function CollabSurface({
         <CollabPane
           label="Peer B"
           pane={paneB}
-          remoteCaret={paneA.editorState.selection.focus}
+          remoteCaret={paneA.editor.selection.focus}
           remoteColor={peerColor(0)}
           remoteLabel="Peer A"
         />
@@ -194,22 +188,33 @@ function RemoteCursor({
   );
 }
 
+/** Peer B: a replica of `a` over its own Y.Doc, kept in sync with `a` in both directions. */
+function connectPeers(a: Document, resolver: BlockKindResolver): { a: Document; b: Document } {
+  const docA = getYDoc(a);
+  const docB = new Y.Doc();
+  Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
+  const SYNC = "collab-demo-sync";
+  docA.on("update", (u: Uint8Array, origin: unknown) => {
+    if (origin !== SYNC) Y.applyUpdate(docB, u, SYNC);
+  });
+  docB.on("update", (u: Uint8Array, origin: unknown) => {
+    if (origin !== SYNC) Y.applyUpdate(docA, u, SYNC);
+  });
+  return { a, b: createDocument({ rootId: a.rootId, doc: docB, resolver }) };
+}
+
 /** A small fresh document so the collab demo opens with editable content. */
-function makeStarterDoc(): State {
+function makeStarterDoc(): Document {
   const config: EditorConfig = {
     componentRegistry: createDefaultComponentRegistry(),
     attrRegistry: createDefaultAttrRegistry(),
     containerWidth: 600,
   };
-  const empty = createEmptyDocument();
-  let editor = createEditorStateFromState(empty, initialSelectionForState(empty), config);
-  editor = reduceEditor(
-    editor,
-    { type: "INSERT_TEXT", text: "Type here — your edits sync to the other pane live." },
-    config,
-  );
-  // Only the seed `State` survives; release this throwaway editor's History so
+  const empty = createEmptyDocument({ resolver: config.componentRegistry });
+  let editor = createEditor(config, { document: empty });
+  editor.dispatch({ type: "INSERT_TEXT", text: "Type here — your edits sync to the other pane live." });
+  // Only the seed `Document` survives; release this throwaway editor's History so
   // its Y.UndoManager listener doesn't leak on the shared doc the panes will use.
   editor.history.destroy();
-  return editor.state;
+  return editor.document;
 }

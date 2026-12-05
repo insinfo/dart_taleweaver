@@ -28,6 +28,7 @@ import {
   Highlighter,
   Ban,
   RemoveFormatting,
+  AtSign,
 } from "lucide-react";
 import { Toggle } from "@/components/ui/toggle";
 import { Button } from "@/components/ui/button";
@@ -43,13 +44,14 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import type { EditorAction, EditorState, FootnoteNumberingPolicy } from "@taleweaver/print";
+import type { EditorAction, Editor, FootnoteNumberingPolicy } from "@taleweaver/print";
 import { documentFootnotePolicy } from "@taleweaver/print";
 import { getFormatState } from "./toolbar-utils";
+import { mentionAction } from "./mentions";
 
 interface ToolbarProps {
   dispatch: React.Dispatch<EditorAction>;
-  editorState: EditorState;
+  editor: Editor;
 }
 
 const BLOCK_TYPE_LABELS: Record<string, string> = {
@@ -211,14 +213,15 @@ function ToolbarDropdown({
   );
 }
 
-export function Toolbar({ dispatch, editorState }: ToolbarProps) {
-  const fmt = useMemo(() => getFormatState(editorState), [editorState]);
+export function Toolbar({ dispatch, editor }: ToolbarProps) {
+  // The editor changes in place: read it every render (each dispatch re-renders the host).
+  const fmt = getFormatState(editor);
   const blockLabel = getBlockTypeLabel(fmt.blockType, fmt.headingLevel);
   // Current document-wide footnote numbering reset policy (drives the footnote
   // dropdown's displayed label below). Read straight from the root block's attrs.
   const footnoteReset = useMemo(
-    () => documentFootnotePolicy(editorState.state).reset,
-    [editorState],
+    () => documentFootnotePolicy(editor.document).reset,
+    [editor.document],
   );
 
   return (
@@ -384,6 +387,16 @@ export function Toolbar({ dispatch, editorState }: ToolbarProps) {
         label="Clear formatting (Ctrl+\)"
         icon={RemoveFormatting}
         onAction={() => dispatch({ type: "CLEAR_FORMATTING" })}
+      />
+      {/* Inline-mark demo: turn the selected name into an atomic mention chip. */}
+      <ToolbarButton
+        label="Mention (turn the selected name into a mention)"
+        icon={AtSign}
+        disabled={mentionAction(editor) === null}
+        onAction={() => {
+          const action = mentionAction(editor);
+          if (action !== null) dispatch(action);
+        }}
       />
 
       <Separator orientation="vertical" className="mx-1 h-5 bg-[#c4c7c5]" />
@@ -597,7 +610,7 @@ export function Toolbar({ dispatch, editorState }: ToolbarProps) {
 
       {/* Toggle the page orientation of the SECTION at the cursor between the
           doc-wide page size and landscape (doc-wide dimensions swapped).
-          No-op in a section-less doc — make a Section break first. */}
+          Every body block sits in a section (the final one at least). */}
       <ToolbarButton
         label="Toggle section orientation"
         icon={RectangleHorizontal}

@@ -235,20 +235,42 @@ YDoc createDocFromSnapshot(YDoc source, YSnapshot snapshot, {int? clientId}) {
       target.getMap(entry.key);
     }
   }
-  for (final structs in source.store.clients.values) {
-    for (final struct in structs) {
-      if (!snapshot.containsStruct(struct)) continue;
-      final restored = struct is YItem
-          ? YItem(struct.id, struct.length, _cloneCrdtValue(struct.content),
-              origin: struct.origin,
-              rightOrigin: struct.rightOrigin,
-              parent: struct.parent,
-              parentSub: struct.parentSub)
-          : struct.copyWith(id: struct.id, length: struct.length);
-      target.store.add(restored);
-      if (restored is YItem) target.applyRemoteItem(restored);
+  // Like Yjs `createDocFromSnapshot`: replay every struct below the
+  // snapshot's state vector (deleted ones included, so client clocks stay
+  // contiguous) and then apply the snapshot's DeleteSet.
+  final structs = <YStruct>[];
+  for (final entry in source.store.clients.entries) {
+    final frontier = snapshot.stateVector[entry.key];
+    for (final struct in entry.value) {
+      if (struct.id.clock >= frontier) break;
+      final length = struct.id.clock + struct.length > frontier
+          ? frontier - struct.id.clock
+          : struct.length;
+      final sliced = length == struct.length
+          ? struct
+          : YStructStore.sliceForCodec(struct, 0, length);
+      structs.add(sliced is YItem
+          ? YItem(sliced.id, sliced.length, _cloneCrdtValue(sliced.content),
+              origin: sliced.origin,
+              rightOrigin: sliced.rightOrigin,
+              parent: sliced.parent,
+              parentSub: sliced.parentSub)
+          : sliced.copyWith(id: sliced.id, length: sliced.length));
     }
   }
+  final deleteSet = YIdSet();
+  for (final entry in snapshot.deleteSet.clients.entries) {
+    final frontier = snapshot.stateVector[entry.key];
+    for (final range in entry.value) {
+      final end = range.end < frontier ? range.end : frontier;
+      if (end > range.clock)
+        deleteSet.add(entry.key, range.clock, end - range.clock);
+    }
+  }
+  YStructUpdateCodec.applyToDoc(
+      target,
+      YStructUpdateCodec.encode(
+          YStructUpdate(structs: structs, deleteSet: deleteSet)));
   return target;
 }
 
@@ -282,6 +304,13 @@ dynamic _cloneCrdtValue(dynamic value) {
     var offset = 0;
     for (final run in value.toDelta()) {
       final text = run['insert'];
+      if (text != null && text is! String) {
+        final a = run['attributes'];
+        result.insertEmbed(
+            offset, text, a is Map ? Map<String, dynamic>.from(a) : null);
+        offset += 1;
+        continue;
+      }
       if (text is! String || text.isEmpty) continue;
       result.insert(offset, text);
       final attrs = run['attributes'];

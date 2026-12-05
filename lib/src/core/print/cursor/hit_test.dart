@@ -1,12 +1,14 @@
 library;
 
-import '../../state/block_position.dart';
-import '../../state/block_id.dart';
-import '../../state/state.dart';
 import '../../cursor/selection.dart';
+import '../../state/block_id.dart';
+import '../../state/block_position.dart';
+import '../../state/block_traversal.dart';
+import '../../state/span_iteration.dart';
+import '../../state/state.dart';
+import '../../styles/writing_mode.dart';
 import '../layout/layout_box.dart';
 import '../layout/page_box.dart';
-import '../../styles/writing_mode.dart';
 
 /// Physical rectangle for an atomic block (image or horizontal rule).
 /// Coordinates use the same page space as [hitTestPage] and Canvas painting.
@@ -154,17 +156,17 @@ Position? _hitTestText(
         offset += leaf.offsetLength;
         continue;
       }
+      final runLogicalStart = leaf.logicalOffsetStart ?? offset;
       final inlineReversed = vertical
           ? box.direction == Direction.rtl
           : leaf.direction == Direction.rtl;
       final localX = (!inlineReversed ? coordinate - start : right - coordinate)
-          .clamp(0, extent);
-      final units = leaf.text.isEmpty || extent <= 0
-          ? 0
-          : (localX / extent * leaf.offsetLength).round();
+          .clamp(0.0, extent);
+      final units = _offsetWithinRun(leaf, localX, extent);
       return Position(
           blockId: box.ownerBlockId!,
-          offset: (offset + units).clamp(offset, offset + leaf.offsetLength));
+          offset: (runLogicalStart + units)
+              .clamp(runLogicalStart, runLogicalStart + leaf.offsetLength));
     }
     if (runs.isNotEmpty) {
       final lastRun = runs.last;
@@ -244,19 +246,18 @@ CaretRect? _caretInBox(LayoutBox box, double parentX, double parentY,
     var offset = box.offsetStart;
     for (final leaf in box.children) {
       if (leaf is! TextRunBox) continue;
-      final end = offset + leaf.offsetLength;
-      if (position.offset < end ||
-          (position.offset == end && affinity != 'after')) {
-        final fraction = leaf.offsetLength == 0
-            ? 0.0
-            : ((position.offset - offset) / leaf.offsetLength).clamp(0.0, 1.0);
+      final runStart = leaf.logicalOffsetStart ?? offset;
+      final end = runStart + leaf.offsetLength;
+      if (position.offset >= runStart &&
+          (position.offset < end ||
+              (position.offset == end && affinity != 'after'))) {
+        final localOffset = position.offset - runStart;
         final inlineReversed = vertical
             ? box.direction == Direction.rtl
             : leaf.direction == Direction.rtl;
-        final visualFraction = inlineReversed ? 1 - fraction : fraction;
-        final local = vertical
-            ? leaf.height * visualFraction
-            : leaf.width * visualFraction;
+        final extent = vertical ? leaf.height : leaf.width;
+        final local =
+            _pixelWithinRun(leaf, localOffset, extent, inlineReversed);
         return CaretRect(
             vertical ? boxY + leaf.y + local : boxX + leaf.x + local,
             vertical ? boxX : boxY,
@@ -382,9 +383,43 @@ void _collectLines(
 /// Fragments a selection across all supplied pages, preserving document/page
 /// order. Each rectangle remains in the coordinate space of its [PageBox],
 /// matching the Canvas renderer's per-page painting contract.
+///
+/// When [state] is supplied, object blocks (`isObjectBlock`: images, horizontal
+/// lines, tables) spanned by `[anchor, focus]` also emit whole-box selection
+/// rectangles, and text ranges are clipped via [clipSpanToText].
 List<SelectionRect> selectionRectsAcrossPages(
-    Iterable<PageBox> pages, Position anchor, Position focus) {
+    Iterable<PageBox> pages, Position anchor, Position focus,
+    {State? state}) {
   final pageList = List<PageBox>.of(pages);
+  if (state != null) {
+    final anchorBlock = getBlock(state, anchor.blockId);
+    final focusBlock = getBlock(state, focus.blockId);
+    final hasObjectEndpoint =
+        (anchorBlock != null && isObjectBlock(anchorBlock)) ||
+            (focusBlock != null && isObjectBlock(focusBlock));
+    final spannedObjects = _spannedObjectBlockIds(state, anchor, focus);
+    if (hasObjectEndpoint || spannedObjects.isNotEmpty) {
+      final result = <SelectionRect>[];
+      // 1. Add whole-box rects for every spanned object block.
+      if (spannedObjects.isNotEmpty) {
+        for (final page in pageList) {
+          _collectObjectSelectionRects(
+            page,
+            spannedObjects,
+            result,
+          );
+        }
+      }
+      // 2. Add text selection rects for the clipped text span (if non-collapsed).
+      final clipped = clipSpanToText(state, createSpan(anchor, focus));
+      if (!positionsEqual(clipped.anchor, clipped.focus)) {
+        result.addAll(
+          selectionRectsAcrossPages(pageList, clipped.anchor, clipped.focus),
+        );
+      }
+      return result;
+    }
+  }
   if (anchor.blockId == focus.blockId) {
     return [
       for (final page in pageList)
@@ -465,15 +500,17 @@ double _lineXForOffset(
   var offset = lineStart;
   for (final child in line.children) {
     if (child is! TextRunBox) continue;
-    final end = offset + child.offsetLength;
-    if (absoluteOffset <= end) {
-      final within = absoluteOffset - offset;
-      final fraction = child.offsetLength == 0
-          ? 0.0
-          : (within / child.offsetLength).clamp(0.0, 1.0);
-      final visualFraction =
-          child.direction == Direction.rtl ? 1 - fraction : fraction;
-      return lineX + child.x + child.width * visualFraction;
+    final runStart = child.logicalOffsetStart ?? offset;
+    final end = runStart + child.offsetLength;
+    if (absoluteOffset >= runStart && absoluteOffset <= end) {
+      final within = absoluteOffset - runStart;
+      final local = _pixelWithinRun(
+        child,
+        within,
+        child.width,
+        child.direction == Direction.rtl,
+      );
+      return lineX + child.x + local;
     }
     offset = end;
   }
@@ -485,17 +522,122 @@ double _lineInlineForOffset(
   var offset = lineStart;
   for (final child in line.children) {
     if (child is! TextRunBox) continue;
-    final end = offset + child.offsetLength;
-    if (absoluteOffset <= end) {
-      final within = absoluteOffset - offset;
-      final fraction = child.offsetLength == 0
-          ? 0.0
-          : (within / child.offsetLength).clamp(0.0, 1.0);
-      final visualFraction =
-          line.direction == Direction.rtl ? 1 - fraction : fraction;
-      return lineY + child.y + child.height * visualFraction;
+    final runStart = child.logicalOffsetStart ?? offset;
+    final end = runStart + child.offsetLength;
+    if (absoluteOffset >= runStart && absoluteOffset <= end) {
+      final within = absoluteOffset - runStart;
+      final local = _pixelWithinRun(
+        child,
+        within,
+        child.height,
+        line.direction == Direction.rtl,
+      );
+      return lineY + child.y + local;
     }
     offset = end;
   }
   return lineY + line.height;
+}
+
+/// Grapheme-cluster-aware pixel-to-offset mapping within a [TextRunBox],
+/// falling back cleanly to proportional width when clusters are not attached.
+int _offsetWithinRun(TextRunBox leaf, double localPos, double extent) {
+  final clusters = leaf.clusters;
+  if (clusters != null && clusters.isNotEmpty) {
+    var acc = 0.0;
+    for (final c in clusters) {
+      final mid = acc + c.inlineAdvance / 2.0;
+      if (localPos < mid) return c.start;
+      acc += c.inlineAdvance;
+    }
+    return clusters.last.end;
+  }
+  if (leaf.text.isEmpty || extent <= 0) return 0;
+  return (localPos / extent * leaf.offsetLength).round();
+}
+
+/// Grapheme-cluster-aware offset-to-pixel mapping within a [TextRunBox],
+/// falling back cleanly to proportional width when clusters are not attached.
+double _pixelWithinRun(
+  TextRunBox leaf,
+  int localOffset,
+  double extent,
+  bool reversed,
+) {
+  final clusters = leaf.clusters;
+  if (clusters != null && clusters.isNotEmpty) {
+    var acc = 0.0;
+    for (final c in clusters) {
+      if (localOffset <= c.start) break;
+      if (localOffset < c.end) {
+        // Snap inside a cluster proportionally if an interior offset is requested.
+        final frac = (localOffset - c.start) / (c.end - c.start);
+        acc += c.inlineAdvance * frac;
+        break;
+      }
+      acc += c.inlineAdvance;
+    }
+    final clamped = acc.clamp(0.0, extent);
+    return reversed ? extent - clamped : clamped;
+  }
+  final fraction = leaf.offsetLength == 0
+      ? 0.0
+      : (localOffset / leaf.offsetLength).clamp(0.0, 1.0);
+  final visualFraction = reversed ? 1.0 - fraction : fraction;
+  return extent * visualFraction;
+}
+
+Set<BlockId> _spannedObjectBlockIds(
+  State state,
+  Position anchor,
+  Position focus,
+) {
+  final docOrder = <BlockId>[];
+  for (final block in iterateBlocksInDocumentOrder(state)) {
+    docOrder.add(block.id);
+  }
+  final aIdx = docOrder.indexOf(anchor.blockId);
+  final fIdx = docOrder.indexOf(focus.blockId);
+  if (aIdx < 0 || fIdx < 0) return const {};
+  final lo = aIdx < fIdx ? aIdx : fIdx;
+  final hi = aIdx < fIdx ? fIdx : aIdx;
+  final out = <BlockId>{};
+  for (var i = lo; i <= hi; i++) {
+    final block = getBlock(state, docOrder[i]);
+    if (block != null && isObjectBlock(block)) {
+      out.add(block.id);
+    }
+  }
+  return out;
+}
+
+void _collectObjectSelectionRects(
+  PageBox page,
+  Set<BlockId> objectIds,
+  List<SelectionRect> out,
+) {
+  void walk(LayoutBox box, double parentX, double parentY) {
+    final x = parentX + box.x;
+    final y = parentY + box.y;
+    final id = BlockId(box.key);
+    if (objectIds.contains(id) &&
+        (box is ImageBox || box is TableBox || box is BlockBox)) {
+      out.add(SelectionRect(x, y, box.width, box.height));
+      return;
+    }
+    final children = switch (box) {
+      BlockBox(:final children) => children,
+      TableBox(:final children) => children,
+      TableRowBox(:final children) => children,
+      TableCellBox(:final children) => children,
+      _ => const <LayoutBox>[],
+    };
+    for (final child in children) {
+      walk(child, x, y);
+    }
+  }
+
+  for (final child in _pageChildrenForCursor(page)) {
+    walk(child, page.x, page.y);
+  }
 }

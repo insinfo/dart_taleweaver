@@ -1,7 +1,7 @@
+import { finalSectionOf } from "../../test-utils/document-builders";
 import { describe, it, expect } from "vitest";
 import {
-  createInitialEditorState,
-  reduceEditor,
+  createEditor,
   createDefaultComponentRegistry,
   createDefaultAttrRegistry,
   getBlock,
@@ -21,12 +21,12 @@ function makeConfig(): EditorConfig {
 
 /** Sum text content + first text item's attrs from the doc's first
  * (and only) paragraph in the editor's seeded state. */
-function firstTextItem(editor: ReturnType<typeof createInitialEditorState>): TextItem | null {
-  const root = getBlock(editor.state, editor.state.rootId);
+function firstTextItem(editor: ReturnType<typeof createEditor>): TextItem | null {
+  const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
   if (root === null) return null;
   const pId = root.firstChildId;
   if (pId === null) return null;
-  const p = getBlock(editor.state, pId);
+  const p = getBlock(editor.document, pId);
   if (p === null || p.inlineContent === null) return null;
   const first = p.inlineContent.items[0];
   if (first === undefined || first.kind !== "text") return null;
@@ -36,35 +36,32 @@ function firstTextItem(editor: ReturnType<typeof createInitialEditorState>): Tex
 describe("handleSetLink", () => {
   it("no-op on collapsed selection (no link can target a single cursor)", () => {
     const config = makeConfig();
-    const initial = createInitialEditorState(config);
+    const initial = createEditor(config);
     // Seed text so we have something to potentially link.
-    let editor = reduceEditor(initial, { type: "INSERT_TEXT", text: "hello" }, config);
+    initial.dispatch({ type: "INSERT_TEXT", text: "hello" });
+    let editor = initial;
     const before = editor;
     // Collapsed at end.
-    editor = reduceEditor(editor, { type: "SET_LINK", url: "https://example.com" }, config);
+    editor.dispatch({ type: "SET_LINK", url: "https://example.com" });
     // Same state reference (no-op; reducer entry-clears lastDirtyIds).
-    expect(editor.state).toBe(before.state);
+    expect(editor.document).toBe(before.document);
   });
 
   it("sets link attr on selected text", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "click here" }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "click here" });
     const pId = (() => {
-      const root = getBlock(editor.state, editor.state.rootId);
+      const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
       if (root === null || root.firstChildId === null) throw new Error("no para");
       return root.firstChildId;
     })();
     // Select the whole inserted text [0, 10).
-    editor = reduceEditor(
-      editor,
-      {
+    editor.dispatch({
         type: "SET_SELECTION",
         selection: createSpan(createPosition(pId, 0), createPosition(pId, 10)),
-      },
-      config,
-    );
-    editor = reduceEditor(editor, { type: "SET_LINK", url: "https://example.com" }, config);
+      });
+    editor.dispatch({ type: "SET_LINK", url: "https://example.com" });
 
     const item = firstTextItem(editor);
     expect(item).not.toBeNull();
@@ -75,80 +72,68 @@ describe("handleSetLink", () => {
 
   it("clears link attr when given null (link removed)", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "click here" }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "click here" });
     const pId = (() => {
-      const root = getBlock(editor.state, editor.state.rootId);
+      const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
       if (root === null || root.firstChildId === null) throw new Error("no para");
       return root.firstChildId;
     })();
-    editor = reduceEditor(
-      editor,
-      {
+    editor.dispatch({
         type: "SET_SELECTION",
         selection: createSpan(createPosition(pId, 0), createPosition(pId, 10)),
-      },
-      config,
-    );
+      });
     // Set a link, then clear it.
-    editor = reduceEditor(editor, { type: "SET_LINK", url: "https://example.com" }, config);
+    editor.dispatch({ type: "SET_LINK", url: "https://example.com" });
     expect(firstTextItem(editor)?.attrs.link).toBe("https://example.com");
-    editor = reduceEditor(editor, { type: "SET_LINK", url: null }, config);
+    editor.dispatch({ type: "SET_LINK", url: null });
     expect(firstTextItem(editor)?.attrs.link).toBeUndefined();
   });
 
   it("clears link attr when given empty string (UX rule: empty URL isn't a meaningful link)", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "click here" }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "click here" });
     const pId = (() => {
-      const root = getBlock(editor.state, editor.state.rootId);
+      const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
       if (root === null || root.firstChildId === null) throw new Error("no para");
       return root.firstChildId;
     })();
-    editor = reduceEditor(
-      editor,
-      {
+    editor.dispatch({
         type: "SET_SELECTION",
         selection: createSpan(createPosition(pId, 0), createPosition(pId, 10)),
-      },
-      config,
-    );
-    editor = reduceEditor(editor, { type: "SET_LINK", url: "https://example.com" }, config);
+      });
+    editor.dispatch({ type: "SET_LINK", url: "https://example.com" });
     expect(firstTextItem(editor)?.attrs.link).toBe("https://example.com");
-    editor = reduceEditor(editor, { type: "SET_LINK", url: "" }, config);
+    editor.dispatch({ type: "SET_LINK", url: "" });
     expect(firstTextItem(editor)?.attrs.link).toBeUndefined();
   });
 
   it("clearing a link that never existed leaves the content unchanged (defensive)", () => {
-    // The T7 state-equality short-circuit (`result.state === editor.state`)
+    // The state-equality short-circuit (`result.document === editor.document`)
     // is the standard pattern across all attr-mutating handlers but
     // is not actually reachable here via the public SET_LINK API:
     // `applyAttrsToRange` writes to Y.Doc on every call (even
     // setting an absent key to undefined emits a delete op), so
-    // `result.state !== editor.state`. The short-circuit remains
+    // `result.document !== editor.document`. The short-circuit remains
     // as defensive insurance against a future state-module
     // enhancement (true no-op detection in `applyAttrsToRange`).
     // What we CAN verify here: the content is unchanged.
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "click here" }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "click here" });
     const pId = (() => {
-      const root = getBlock(editor.state, editor.state.rootId);
+      const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
       if (root === null || root.firstChildId === null) throw new Error("no para");
       return root.firstChildId;
     })();
-    editor = reduceEditor(
-      editor,
-      {
+    editor.dispatch({
         type: "SET_SELECTION",
         selection: createSpan(createPosition(pId, 0), createPosition(pId, 10)),
-      },
-      config,
-    );
+      });
     const beforeText = firstTextItem(editor)?.text;
     const beforeLink = firstTextItem(editor)?.attrs.link;
-    editor = reduceEditor(editor, { type: "SET_LINK", url: null }, config);
+    editor.dispatch({ type: "SET_LINK", url: null });
     expect(firstTextItem(editor)?.text).toBe(beforeText);
     expect(firstTextItem(editor)?.attrs.link).toBe(beforeLink);
   });
@@ -159,23 +144,19 @@ describe("handleSetLink", () => {
     // focus orientation. A backward (RTL-drag) selection must not flip to
     // forward, else a following Shift+Arrow extends from the wrong end.
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "click here" }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "click here" });
     const pId = (() => {
-      const root = getBlock(editor.state, editor.state.rootId);
+      const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
       if (root === null || root.firstChildId === null) throw new Error("no para");
       return root.firstChildId;
     })();
     // BACKWARD selection: anchor at the later offset (10), focus at the earlier (0).
-    editor = reduceEditor(
-      editor,
-      {
+    editor.dispatch({
         type: "SET_SELECTION",
         selection: createSpan(createPosition(pId, 10), createPosition(pId, 0)),
-      },
-      config,
-    );
-    editor = reduceEditor(editor, { type: "SET_LINK", url: "https://example.com" }, config);
+      });
+    editor.dispatch({ type: "SET_LINK", url: "https://example.com" });
     // Link applied...
     expect(firstTextItem(editor)?.attrs.link).toBe("https://example.com");
     // ...and the backward orientation survives (anchor still after focus).
@@ -185,25 +166,21 @@ describe("handleSetLink", () => {
 
   it("undo restores the pre-link state", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "click here" }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "click here" });
     const pId = (() => {
-      const root = getBlock(editor.state, editor.state.rootId);
+      const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
       if (root === null || root.firstChildId === null) throw new Error("no para");
       return root.firstChildId;
     })();
-    editor = reduceEditor(
-      editor,
-      {
+    editor.dispatch({
         type: "SET_SELECTION",
         selection: createSpan(createPosition(pId, 0), createPosition(pId, 10)),
-      },
-      config,
-    );
-    editor = reduceEditor(editor, { type: "SET_LINK", url: "https://example.com" }, config);
+      });
+    editor.dispatch({ type: "SET_LINK", url: "https://example.com" });
     expect(firstTextItem(editor)?.attrs.link).toBe("https://example.com");
 
-    editor = reduceEditor(editor, { type: "UNDO" }, config);
+    editor.dispatch({ type: "UNDO" });
     expect(firstTextItem(editor)?.attrs.link).toBeUndefined();
   });
 });

@@ -1,7 +1,11 @@
 library;
 
+import '../cascade/attr_registry.dart';
+import '../cascade/builtin_attrs.dart';
 import '../cursor/cursor_ops.dart';
+import '../cursor/object_range.dart';
 import '../cursor/object_selection.dart';
+import '../cursor/selection.dart' show CaretAffinity;
 import '../state/block_position.dart';
 import '../state/block_id.dart';
 import '../state/block.dart';
@@ -9,7 +13,11 @@ import '../state/block_schema.dart';
 import '../state/attrs.dart';
 import '../state/inline_content.dart';
 import '../state/history.dart';
+import '../state/mark_attrs.dart';
+import '../state/mark_ranges.dart';
 import '../state/ops/delete_range.dart';
+import '../state/ops/insert_fragment.dart';
+import '../state/ops/insert_line_break.dart';
 import '../state/ops/insert_text.dart';
 import '../state/ops/insert_blocks_after.dart';
 import '../state/ops/apply_attrs.dart';
@@ -25,6 +33,9 @@ import '../state/ops/suggestion_ops/fragment.dart';
 import '../state/ops/suggestion_ops/insert.dart';
 import '../state/ops/suggestion_ops/mark.dart';
 import '../state/ops/suggestion_ops/split.dart';
+import '../state/serialize/fragment_clip.dart';
+import '../state/serialize/html_decode.dart';
+import '../state/serialize/html_node.dart';
 import '../state/suggestions.dart';
 import '../state/ops/insert_footnote.dart';
 import '../state/ops/insert_cross_reference.dart';
@@ -48,6 +59,9 @@ import '../state/ops/insert_block.dart';
 import '../state/ops/remove_block.dart';
 import '../state/ops/section_break.dart';
 import '../state/ops/merge_section.dart';
+import '../state/ops/merge_blocks.dart';
+import '../state/paragraph_neighbour.dart';
+import '../state/document_order.dart' show iterateAllBlocksInDocumentOrder;
 import '../state/ops/insert_template_body.dart';
 import '../state/ops/set_table_header_rows.dart';
 import '../state/ops/insert_inline_image.dart';
@@ -65,7 +79,15 @@ import '../state/span_iteration.dart';
 import '../state/state.dart';
 import '../state/page_config.dart';
 import '../state/drawing.dart';
+import 'atomic_marks.dart';
+import 'document_change.dart';
+import 'edit.dart';
+import 'editor.dart';
 import 'editor_action.dart';
+import 'extensions.dart';
+import 'foreign_change.dart';
+import 'proposals.dart';
+import 'typing_attrs.dart';
 
 class EditorConfig {
   final double containerWidth;
@@ -73,12 +95,20 @@ class EditorConfig {
   final String? suggestingAuthor;
   final ComponentRegistry? componentRegistry;
   final PageConfig? pageConfig;
-  const EditorConfig(
-      {this.containerWidth = 800,
-      this.now,
-      this.suggestingAuthor,
-      this.componentRegistry,
-      this.pageConfig});
+  final AttrRegistry? attrRegistry;
+  final HtmlParser? htmlParser;
+  final EditorExtensions? extensions;
+
+  const EditorConfig({
+    this.containerWidth = 800,
+    this.now,
+    this.suggestingAuthor,
+    this.componentRegistry,
+    this.pageConfig,
+    this.attrRegistry,
+    this.htmlParser,
+    this.extensions,
+  });
 }
 
 class EditorState {
@@ -87,13 +117,30 @@ class EditorState {
   final History history;
   final Set<BlockId>? lastDirtyIds;
   final double containerWidth;
+  final DocumentChange? lastChange;
+  final ReadonlyAttrs? storedAttrs;
+  final ActiveTrigger? activeTrigger;
+  final ProposalOutcome? lastProposal;
+  final int? caretPageHint;
+  final CaretAffinity? caretAffinity;
+  final CaretAffinity? anchorAffinity;
+  final double? targetX;
 
-  const EditorState(
-      {required this.state,
-      required this.selection,
-      required this.history,
-      required this.containerWidth,
-      this.lastDirtyIds});
+  const EditorState({
+    required this.state,
+    required this.selection,
+    required this.history,
+    required this.containerWidth,
+    this.lastDirtyIds,
+    this.lastChange,
+    this.storedAttrs,
+    this.activeTrigger,
+    this.lastProposal,
+    this.caretPageHint,
+    this.caretAffinity,
+    this.anchorAffinity,
+    this.targetX,
+  });
 }
 
 EditorState createInitialEditorState(
@@ -182,7 +229,8 @@ EditorState _reducePasteText(
       selection,
       fragment,
       ReplaceSuggestionInput(
-        deletionId: id,
+        deletionId: SuggestionId(
+            'paste-del-$now-${editor.state.doc.suggestions.length}'),
         insertionId: id,
         author: config.suggestingAuthor!,
         createdAt: now,
@@ -274,6 +322,352 @@ EditorState _reducePasteText(
     containerWidth: editor.containerWidth,
     lastDirtyIds: dirty,
   );
+}
+
+Selection _rebasedSelection(
+  Selection span,
+  _ResolveRebase rebase,
+  State next,
+) {
+  final a = rebase.map(next, span.anchor);
+  final f = rebase.map(next, span.focus);
+  return a == span.anchor && f == span.focus
+      ? span
+      : Selection(anchor: a, focus: f);
+}
+
+/// Suggesting-mode Backspace / Delete across a paragraph boundary (port of
+/// the ¶ branches of `delete-backward.ts` / `delete-forward.ts`): the ¶ the
+/// key would delete is keyed as a tracked deletion
+/// ([markParagraphMarkDeletion]) — across a section boundary the section-end
+/// ¶. Returns null when the caret is not at a boundary of a text block (the
+/// caller's mid-block path applies).
+EditorState? _reduceSuggestedMarkDeletion(
+  EditorState editor,
+  Selection span,
+  bool backward,
+  Position target,
+  EditorConfig config,
+  int now,
+) {
+  final state = editor.state;
+  final pos = span.focus;
+  final current = getBlock(state, pos.blockId);
+  if (current == null || current.inlineContent == null) return null;
+  if (selectionContextOf(state, current.id) == null) return null;
+  final len = inlineContentLength(current.inlineContent!);
+  final atBoundary = backward
+      ? pos.offset == 0 || target.blockId != pos.blockId
+      : pos.offset >= len || target.blockId != pos.blockId;
+  if (!atBoundary) return null;
+
+  int textLength(Block b) =>
+      b.inlineContent == null ? 0 : inlineContentLength(b.inlineContent!);
+
+  if (backward) {
+    final before = blockBefore(state, current);
+    if (before == null) return editor; // a flow's first caret position
+    final prev = before.block;
+    if (before.sectionBreak == null && prev.inlineContent == null) {
+      // A table / container before: text never merges into it; an EMPTY
+      // paragraph's own ¶ is the tracked deletion.
+      if (len > 0) return editor;
+      return _suggestMarkDeletion(editor, span, current, pos, config, now);
+    }
+    return _suggestMarkDeletion(editor, span, prev,
+        Position(blockId: prev.id, offset: textLength(prev)), config, now);
+  }
+
+  final after = blockAfter(state, current);
+  if (after == null) return editor; // a flow's final ¶
+  final next = after.block;
+  if (after.sectionBreak == null && next.inlineContent == null) {
+    if (len > 0) return editor;
+    return _suggestMarkDeletion(editor, span, current, pos, config, now);
+  }
+  return _suggestMarkDeletion(editor, span, current,
+      Position(blockId: next.id, offset: 0), config, now);
+}
+
+/// Suggesting-mode Backspace / Delete over ¶[owner] (port of
+/// `suggestMarkDeletion`): keyed → the caret stays; the author's own pending ¶
+/// removed for real → the caret goes to the seam; nothing written (already
+/// deletion-keyed, or a ¶ accepting would keep) → the caret moves to [across]
+/// (no history entry).
+EditorState _suggestMarkDeletion(
+  EditorState editor,
+  Selection span,
+  Block owner,
+  Position across,
+  EditorConfig config,
+  int now,
+) {
+  final input = SuggestionMintInput(
+    id: SuggestionId('join-$now-${editor.state.doc.suggestions.length}'),
+    author: config.suggestingAuthor!,
+    createdAt: now,
+    order: nextSuggestionOrder(),
+  );
+  editor.history.beginCoalescedCapture(
+      selectionBefore: span, coalesceKey: 'delete', timestampMs: now);
+  final result = markParagraphMarkDeletion(editor.state, owner.id, input);
+  if (identical(result.state, editor.state)) {
+    final moved = Selection(anchor: across, focus: across);
+    return EditorState(
+      state: editor.state,
+      selection: moved,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastChange: editor.lastChange,
+    );
+  }
+  final removed = result.removedBoundary;
+  final caret = removed == null
+      ? span.focus
+      : Position(blockId: removed.survivorId, offset: removed.offset);
+  final nextSelection = Selection(anchor: caret, focus: caret);
+  editor.history.commit(selectionAfter: nextSelection);
+  return EditorState(
+    state: result.state,
+    selection: nextSelection,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: result.dirtyIds,
+  );
+}
+
+/// Deletable-span guard for an expanded selection about to be deleted /
+/// replaced (port of `isCrossContextSelection` + `expandedSpanCollapsePoint`):
+/// the seam a direct [deleteRange] of [span] leaves, or null when the caller
+/// must refuse (no-op) — an endpoint that does not resolve, a span across two
+/// editing contexts, or a cross-parent span ([deleteRange] throws on it).
+Position? _expandedSpanCollapsePoint(State state, Span span) {
+  final anchor = resolveBlock(state, span.anchor.blockId)?.block;
+  final focus = resolveBlock(state, span.focus.blockId)?.block;
+  if (anchor == null || focus == null) return null;
+  if (selectionContextOf(state, anchor.id) !=
+      selectionContextOf(state, focus.id)) {
+    return null;
+  }
+  if (anchor.id != focus.id && anchor.parentId != focus.parentId) return null;
+  return deleteRangeSeam(state, span);
+}
+
+/// The nesting level of a `list-item` (0–8; a missing / non-positive level is
+/// 0). Port of `listLevelOf`.
+int _listLevelOf(Block block) {
+  final raw = block.attrs['listLevel'];
+  return raw is num && raw.isFinite && raw > 0 ? raw.toInt() : 0;
+}
+
+/// Leave the list at [item] (Google Docs Enter on an empty item / Backspace
+/// at an item's start), in BOTH editing modes (a structural edit, never a
+/// suggestion — as upstream): a nested item outdents one level
+/// (`shiftListLevel(-1)`), a top-level item becomes a plain paragraph with
+/// `listId` / `listLevel` / `listCounterOverride` cleared (`unlistBlock`).
+/// The block keeps its id and content, so the caret stays put.
+EditorState _listExit(
+  EditorState editor,
+  Selection span,
+  Block item,
+  EditorConfig config,
+  int now,
+) {
+  final level = _listLevelOf(item);
+  editor.history.beginCoalescedCapture(
+      selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+  final OperationResult result;
+  final dirty = <BlockId>{};
+  if (level > 0) {
+    final next = (level - 1).clamp(0, 8);
+    result = mergeBlockAttrs(
+        editor.state, item.id, {'listLevel': next > 0 ? next : null});
+  } else {
+    final typed = setBlockType(editor.state, item.id, 'paragraph',
+        config.componentRegistry ?? createDefaultComponentRegistry());
+    dirty.addAll(typed.dirtyIds);
+    result = mergeBlockAttrs(typed.state, item.id, const {
+      'listId': null,
+      'listLevel': null,
+      'listCounterOverride': null,
+    });
+  }
+  dirty.addAll(result.dirtyIds);
+  if (identical(result.state, editor.state)) return editor;
+  editor.history.commit(selectionAfter: span);
+  return EditorState(
+    state: result.state,
+    selection: span,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: dirty,
+  );
+}
+
+/// Direct-mode Backspace / Delete across a paragraph boundary (port of the ¶
+/// branches of `delete-backward.ts` / `delete-forward.ts`). Returns null when
+/// the caret is not at a boundary of a text block, or for a plain
+/// same-parent merge (the caller's range delete performs it).
+///
+/// - a flow's first / final ¶ (a table-cell or body start / end): no-op;
+/// - a doc-root section boundary: the section-end ¶ is deleted in ONE step —
+///   the sections merge and the paragraphs join (as accepting a suggested
+///   section-break deletion); the caret sits at the seam;
+/// - a table / container next to the paragraph: text never merges into it; a
+///   NON-empty paragraph stays (no-op), an EMPTY one is removed and the caret
+///   goes to the end of the object before (Backspace) / the start of the
+///   object after (Delete).
+EditorState? _reduceDirectBoundaryDelete(
+  EditorState editor,
+  Selection span,
+  bool backward,
+  Position target,
+  EditorConfig config,
+  int now,
+) {
+  final state = editor.state;
+  final pos = span.focus;
+  final current = resolveBlock(state, pos.blockId)?.block;
+  if (current == null || current.inlineContent == null) return null;
+  final len = inlineContentLength(current.inlineContent!);
+  final atBoundary = backward
+      ? pos.offset == 0 || target.blockId != pos.blockId
+      : pos.offset >= len || target.blockId != pos.blockId;
+  if (!atBoundary) return null;
+
+  final neighbour =
+      backward ? blockBefore(state, current) : blockAfter(state, current);
+  if (neighbour == null) return editor; // a flow's first / final ¶
+  final other = neighbour.block;
+
+  if (neighbour.sectionBreak != null) {
+    final left = backward ? other : current;
+    final right = backward ? current : other;
+    return _deleteSectionBreak(editor, span, left, right, now);
+  }
+
+  if (other.inlineContent != null) return null; // a plain merge
+
+  // An object next to the paragraph: an atomic leaf the caller's adjacency
+  // path did not take stays (no-op); text never merges into a table.
+  if (len > 0) return editor;
+  final registry = config.componentRegistry ?? createDefaultComponentRegistry();
+  final atomic = registry.getBlockKind(other.type) == Kind.atomicLeaf;
+  final Position caret;
+  if (backward) {
+    final last = lastLeafBlock(state, other);
+    if (last.inlineContent == null) return editor;
+    caret = Position(
+        blockId: last.id, offset: inlineContentLength(last.inlineContent!));
+  } else {
+    final first = atomic ? other : firstLeafBlock(state, other);
+    caret = Position(blockId: first.id, offset: 0);
+  }
+  editor.history.beginCoalescedCapture(
+      selectionBefore: span, coalesceKey: 'delete', timestampMs: now);
+  final removed = removeBlock(state, current.id);
+  if (identical(removed.state, state) ||
+      resolveBlock(removed.state, current.id) != null) {
+    return editor;
+  }
+  final nextSelection = Selection(anchor: caret, focus: caret);
+  editor.history.commit(selectionAfter: nextSelection);
+  return EditorState(
+    state: removed.state,
+    selection: nextSelection,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: removed.dirtyIds,
+  );
+}
+
+/// Delete the section-end ¶ between [left] (the previous section's last
+/// block) and [right] (the next section's first block) for real (Word): the
+/// sections merge and, when both are paragraphs, so do the paragraphs — the
+/// caret goes to the seam; otherwise it stays.
+EditorState _deleteSectionBreak(
+  EditorState editor,
+  Selection span,
+  Block left,
+  Block right,
+  int now,
+) {
+  final state = editor.state;
+  editor.history.beginCoalescedCapture(
+      selectionBefore: span, coalesceKey: 'delete', timestampMs: now);
+  OperationResult result;
+  Position caret = span.focus;
+  if (left.inlineContent != null) {
+    final removal =
+        deleteParagraphMark(state, left.id, joinParagraphsAtSection: true);
+    if (!removal.deleted) return editor;
+    result = removal.result;
+    if (removal.survivorId != null) {
+      caret = Position(blockId: removal.survivorId!, offset: removal.offset);
+    }
+  } else {
+    // An object ends the previous section: only the sections merge.
+    final sectionId = right.parentId;
+    if (sectionId == null) return editor;
+    result = mergeSectionWithPrevious(state, sectionId);
+  }
+  if (identical(result.state, state)) return editor;
+  final nextSelection = Selection(anchor: caret, focus: caret);
+  editor.history.commit(selectionAfter: nextSelection);
+  return EditorState(
+    state: result.state,
+    selection: nextSelection,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: result.dirtyIds,
+  );
+}
+
+/// The text blocks of a document in document order with their lengths, read
+/// BEFORE a suggestion resolve mutates the shared document, to rebase the
+/// selection through the paragraphs the resolve merges away.
+class _ResolveRebase {
+  final List<(BlockId, int)> _order = [];
+  final Map<BlockId, int> _index = {};
+
+  _ResolveRebase(State prev) {
+    for (final b in iterateAllBlocksInDocumentOrder(prev)) {
+      if (b.inlineContent == null) continue;
+      _index[b.id] = _order.length;
+      _order.add((b.id, inlineContentLength(b.inlineContent!)));
+    }
+  }
+
+  /// [p] in [next]: clamped when its block survives; when it was merged away,
+  /// mapped into the nearest preceding surviving text block at the same
+  /// distance from its end (a merge appends the lost block's tail), else to
+  /// the start of the next surviving text block.
+  Position map(State next, Position p) {
+    final live = getBlock(next, p.blockId);
+    if (live != null) {
+      final len = live.inlineContent == null
+          ? 0
+          : inlineContentLength(live.inlineContent!);
+      return p.offset <= len ? p : Position(blockId: p.blockId, offset: len);
+    }
+    final i = _index[p.blockId];
+    if (i == null) return p;
+    var tail = _order[i].$2 - p.offset;
+    for (var j = i - 1; j >= 0; j--) {
+      final (id, len) = _order[j];
+      final survivor = getBlock(next, id);
+      if (survivor != null && survivor.inlineContent != null) {
+        final now = inlineContentLength(survivor.inlineContent!);
+        return Position(blockId: id, offset: (now - tail).clamp(0, now));
+      }
+      tail += len;
+    }
+    for (var j = i + 1; j < _order.length; j++) {
+      final id = _order[j].$1;
+      if (getBlock(next, id) != null) return Position(blockId: id, offset: 0);
+    }
+    return p;
+  }
 }
 
 OperationResult _deleteRangeOrSuggest(
@@ -464,13 +858,56 @@ EditorState reduceEditor(
   EditorConfig config = const EditorConfig(),
 ]) {
   final now = config.now?.call() ?? DateTime.now().millisecondsSinceEpoch;
+  // Selection-only actions (and container resizes) keep the SAME document
+  // version, as in TS (an `Edit` without `change` leaves `editor.document`
+  // untouched): identity of `state` means "no document change" to every
+  // consumer (decoration layers, mapping logs, incremental renderers).
   if (action is SetSelectionAction) {
     editor.history.breakCoalescing();
     return EditorState(
-        state: freshState(editor.state),
-        selection: action.selection,
-        history: editor.history,
-        containerWidth: editor.containerWidth);
+      state: editor.state,
+      selection: action.selection,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastChange: editor.lastChange,
+      storedAttrs:
+          editor.selection == action.selection ? editor.storedAttrs : null,
+      activeTrigger: editor.activeTrigger,
+      lastProposal: editor.lastProposal,
+      caretPageHint: action.caretPageHint,
+      caretAffinity: action.caretAffinity,
+      anchorAffinity: action.anchorAffinity,
+      targetX: action.targetX ?? editor.targetX,
+    );
+  }
+  if (action is ApplyForeignChangeAction) {
+    final nextDoc = freshDocument(editor.state, action.dirtyIds);
+    final nextChange =
+        recordChange(editor.lastChange, editor.state, action.dirtyIds);
+    editor.history.advanceDocument(nextDoc);
+    final rebased = rebaseSelectionForState(
+      editor.state,
+      editor.selection,
+      nextDoc,
+      nextChange,
+    );
+    return EditorState(
+      state: nextDoc,
+      selection: rebased,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastDirtyIds: Set<BlockId>.of(action.dirtyIds),
+      lastChange: nextChange,
+      storedAttrs: editor.storedAttrs,
+      activeTrigger: editor.activeTrigger,
+      lastProposal: editor.lastProposal,
+      caretPageHint: editor.caretPageHint,
+    );
+  }
+  if (action is TransactionAction || action is ProposeAction) {
+    final shell = Editor.fromState(editor, config);
+    reduceEditorInPlace(shell, action);
+    return shell.toEditorState();
   }
   if (action is InsertNodeAction) {
     final registry =
@@ -499,23 +936,25 @@ EditorState reduceEditor(
     if (moved == null) return editor;
     editor.history.breakCoalescing();
     return EditorState(
-      state: freshState(editor.state),
+      state: editor.state,
       selection: moved,
       history: editor.history,
       containerWidth: editor.containerWidth,
+      lastChange: editor.lastChange,
     );
   }
   if (action is MoveWordAction) {
     editor.history.breakCoalescing();
     return EditorState(
-        state: freshState(editor.state),
+        state: editor.state,
         selection: Selection(
             anchor: moveByWord(
                 editor.state, editor.selection.anchor, action.direction),
             focus: moveByWord(
                 editor.state, editor.selection.focus, action.direction)),
         history: editor.history,
-        containerWidth: editor.containerWidth);
+        containerWidth: editor.containerWidth,
+        lastChange: editor.lastChange);
   }
   if (action is ExpandWordAction) {
     editor.history.breakCoalescing();
@@ -526,7 +965,8 @@ EditorState reduceEditor(
             ? Selection(anchor: expanded.focus, focus: expanded.anchor)
             : expanded,
         history: editor.history,
-        containerWidth: editor.containerWidth);
+        containerWidth: editor.containerWidth,
+        lastChange: editor.lastChange);
   }
   if (action is SelectAllAction) {
     editor.history.breakCoalescing();
@@ -542,10 +982,11 @@ EditorState reduceEditor(
       offset: inlineContentLength(last.inlineContent!),
     );
     return EditorState(
-      state: freshState(editor.state),
+      state: editor.state,
       selection: Selection(anchor: start, focus: end),
       history: editor.history,
       containerWidth: editor.containerWidth,
+      lastChange: editor.lastChange,
     );
   }
   if (action is MoveDocumentBoundaryAction) {
@@ -562,10 +1003,11 @@ EditorState reduceEditor(
           : inlineContentLength(block.inlineContent!),
     );
     return EditorState(
-      state: freshState(editor.state),
+      state: editor.state,
       selection: Selection(anchor: position, focus: position),
       history: editor.history,
       containerWidth: editor.containerWidth,
+      lastChange: editor.lastChange,
     );
   }
   if (action is ExpandDocumentBoundaryAction) {
@@ -584,10 +1026,11 @@ EditorState reduceEditor(
           : inlineContentLength(target.inlineContent!),
     );
     return EditorState(
-      state: freshState(editor.state),
+      state: editor.state,
       selection: Selection(anchor: editor.selection.anchor, focus: position),
       history: editor.history,
       containerWidth: editor.containerWidth,
+      lastChange: editor.lastChange,
     );
   }
   if (action is SetContainerWidthAction) {
@@ -595,10 +1038,11 @@ EditorState reduceEditor(
         action.width <= 0 ||
         action.width == editor.containerWidth) return editor;
     return EditorState(
-      state: freshState(editor.state),
+      state: editor.state,
       selection: editor.selection,
       history: editor.history,
       containerWidth: action.width,
+      lastChange: editor.lastChange,
     );
   }
   if (action is UndoAction) {
@@ -740,28 +1184,55 @@ EditorState reduceEditor(
   }
   if (action is AcceptSuggestionAction ||
       action is RejectSuggestionAction ||
+      action is AcceptSuggestionGroupAction ||
+      action is RejectSuggestionGroupAction ||
       action is AcceptAllSuggestionsAction ||
       action is RejectAllSuggestionsAction) {
+    final rebase = _ResolveRebase(editor.state);
+    // Suggestion resolution is undoable, each its own entry (TS
+    // `reduce-editor.ts`: `coalesce: "command"`): undo restores the resolved
+    // suggestions exactly — record, tagged runs / attrs and ¶ keys.
+    editor.history.beginCoalescedCapture(
+        selectionBefore: span, coalesceKey: 'command', timestampMs: now);
     final result = switch (action) {
       AcceptSuggestionAction(:final id) =>
         acceptSuggestion(editor.state, SuggestionId(id)),
       RejectSuggestionAction(:final id) =>
         rejectSuggestion(editor.state, SuggestionId(id)),
+      AcceptSuggestionGroupAction(:final groupId) =>
+        acceptSuggestionGroup(editor.state, groupId),
+      RejectSuggestionGroupAction(:final groupId) =>
+        rejectSuggestionGroup(editor.state, groupId),
       AcceptAllSuggestionsAction() => acceptAll(editor.state),
       RejectAllSuggestionsAction() => rejectAll(editor.state),
       _ => OperationResult(state: editor.state, dirtyIds: const {}),
     };
-    // Accept/reject is final by contract. Do not create an undo entry, but
-    // split any preceding typing capture so a later edit cannot merge into it.
-    if (identical(result.state, editor.state)) return editor;
-    editor.history.breakCoalescing();
+    if (identical(result.state, editor.state)) {
+      // An absent id records no entry; like any no-op committing action it
+      // still advances the undo boundary (TS `reduceInPlace`).
+      editor.history.commit(selectionAfter: span);
+      editor.history.breakCoalescing();
+      return editor;
+    }
+    // A resolved ¶ may merge the caret's paragraph away: rebase the caret.
+    final selectionAfter = _rebasedSelection(span, rebase, result.state);
+    editor.history.commit(selectionAfter: selectionAfter);
     return EditorState(
       state: result.state,
-      selection: span,
+      selection: selectionAfter,
       history: editor.history,
       containerWidth: editor.containerWidth,
       lastDirtyIds: result.dirtyIds,
     );
+  }
+  if (action is InsertLineBreakAction) {
+    return _reduceInsertLineBreak(editor, config, now);
+  }
+  if (action is SetMarkAction) {
+    return _reduceSetMark(editor, action, config, now);
+  }
+  if (action is RemoveMarkAction) {
+    return _reduceRemoveMark(editor, action, config, now);
   }
   if (action is InsertFootnoteAction ||
       action is InsertCrossReferenceAction ||
@@ -1732,8 +2203,24 @@ EditorState reduceEditor(
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
     if (action is SectionBreakAction) {
-      final split =
-          applySectionBreak(editor.state, span.focus, productionAllocator);
+      // Suggesting mode: a tracked section-break insertion (the key on the
+      // new section-end ¶).
+      final suggesting = config.suggestingAuthor != null &&
+          selectionContextOf(editor.state, span.focus.blockId) != null;
+      final split = suggesting
+          ? applySectionBreakAsSuggestion(
+              editor.state,
+              span.focus,
+              productionAllocator,
+              SuggestionMintInput(
+                id: SuggestionId(
+                    'section-$now-${editor.state.doc.suggestions.length}'),
+                author: config.suggestingAuthor!,
+                createdAt: now,
+                order: nextSuggestionOrder(),
+              ),
+            )
+          : applySectionBreak(editor.state, span.focus, productionAllocator);
       if (identical(split.result.state, editor.state)) return editor;
       final next = Position(blockId: split.newCursorBlockId, offset: 0);
       editor.history
@@ -2048,11 +2535,13 @@ EditorState reduceEditor(
       action is SetFontSizeAction ||
       action is SetFontFamilyAction ||
       action is SetTextTransformAction) {
-    editor.history.beginCoalescedCapture(
-        selectionBefore: span, coalesceKey: 'command', timestampMs: now);
     final attrs = switch (action) {
       ToggleStyleAction(:final style) => <String, dynamic>{
-          style: !_selectionHasStyle(editor.state, span, style),
+          style: isCollapsed(span)
+              ? getTypingAttrsFor(
+                      editor.state, span, editor.storedAttrs)[style] !=
+                  true
+              : !_selectionHasStyle(editor.state, span, style),
         },
       ClearFormattingAction() => <String, dynamic>{
           for (final key in _formattingKeys) key: null,
@@ -2069,6 +2558,26 @@ EditorState reduceEditor(
         },
       _ => const <String, dynamic>{},
     };
+    if (isCollapsed(span)) {
+      final nextStored = mergeAttrs(
+        getTypingAttrsFor(editor.state, span, editor.storedAttrs),
+        attrs,
+      );
+      return EditorState(
+        state: editor.state,
+        selection: editor.selection,
+        history: editor.history,
+        containerWidth: editor.containerWidth,
+        lastDirtyIds: null,
+        lastChange: editor.lastChange,
+        storedAttrs: nextStored,
+        activeTrigger: editor.activeTrigger,
+        lastProposal: editor.lastProposal,
+        caretPageHint: editor.caretPageHint,
+      );
+    }
+    editor.history.beginCoalescedCapture(
+        selectionBefore: span, coalesceKey: 'command', timestampMs: now);
     final result = _applyAttrsOrSuggest(editor.state, span, attrs, config, now);
     editor.history.commit(selectionAfter: editor.selection);
     return EditorState(
@@ -2235,19 +2744,16 @@ EditorState reduceEditor(
         containerWidth: editor.containerWidth,
         lastDirtyIds: result.dirtyIds);
   }
-  if (action is InsertTextAction || action is PasteTextAction) {
-    final text = action is InsertTextAction
-        ? action.text
-        : (action as PasteTextAction).text;
-    if (action is PasteTextAction) {
-      final normalized = text.replaceAll('\r', '');
-      if (normalized.isEmpty) return editor;
-      return _reducePasteText(editor, normalized, config, now);
-    }
+  if (action is PasteAction) {
+    return _reducePasteAction(editor, action, config, now);
+  }
+  if (action is InsertTextAction) {
+    final text = action.text;
     final target = isCollapsed(span) ? span.anchor : span.start;
-    final key = action is InsertTextAction ? 'insert' : 'command';
+    final typingAttrs =
+        getTypingAttrsFor(editor.state, span, editor.storedAttrs);
     editor.history.beginCoalescedCapture(
-        selectionBefore: span, coalesceKey: key, timestampMs: now);
+        selectionBefore: span, coalesceKey: 'insert', timestampMs: now);
     var nextState = editor.state;
     var dirty = <BlockId>{};
     final suggestionId = config.suggestingAuthor == null
@@ -2260,14 +2766,15 @@ EditorState reduceEditor(
         createdAt: now,
       );
       final suggested = isCollapsed(span)
-          ? mintInsertion(editor.state, span.focus, text, const {}, input)
+          ? mintInsertion(editor.state, span.focus, text, typingAttrs, input)
           : replaceWithSuggestion(
               editor.state,
               span,
               text,
-              const {},
+              typingAttrs,
               ReplaceSuggestionInput(
-                deletionId: suggestionId,
+                deletionId: SuggestionId(
+                    'text-del-$now-${editor.state.doc.suggestions.length}'),
                 insertionId: suggestionId,
                 author: input.author,
                 createdAt: input.createdAt,
@@ -2280,7 +2787,7 @@ EditorState reduceEditor(
       dirty.addAll(deleted.dirtyIds);
     }
     final inserted = suggestionId == null
-        ? insertText(nextState, target, text, const {})
+        ? insertText(nextState, target, text, typingAttrs)
         : OperationResult(state: nextState, dirtyIds: const {});
     dirty.addAll(inserted.dirtyIds);
     final caret =
@@ -2295,7 +2802,27 @@ EditorState reduceEditor(
         lastDirtyIds: dirty);
   }
   if (action is DeleteBackwardAction || action is DeleteForwardAction) {
+    final backward = action is DeleteBackwardAction;
     final caret = span.focus;
+    // Deletable-span guard (cross-context / cross-parent spans are refused).
+    if (!isCollapsed(span) &&
+        _expandedSpanCollapsePoint(editor.state, span) == null) {
+      return editor;
+    }
+    // Backspace at the START of a list-item (Google Docs), in BOTH modes: a
+    // nested item outdents one level, a top-level item drops its list
+    // formatting — rather than merging into the previous block.
+    if (backward && isCollapsed(span)) {
+      final item = resolveBlock(editor.state, caret.blockId)?.block;
+      if (item != null &&
+          item.type == 'list-item' &&
+          item.inlineContent != null &&
+          (caret.offset == 0 ||
+              moveByCharacter(editor.state, caret, 'backward').blockId !=
+                  caret.blockId)) {
+        return _listExit(editor, span, item, config, now);
+      }
+    }
     final current = getBlock(editor.state, caret.blockId);
     final atomicTypes = {'image', 'horizontal-line', 'table-of-contents'};
     if (current != null && current.inlineContent != null) {
@@ -2326,6 +2853,18 @@ EditorState reduceEditor(
     final target = action is DeleteBackwardAction
         ? moveByCharacter(editor.state, caret, 'backward')
         : moveByCharacter(editor.state, caret, 'forward');
+    // At a paragraph boundary: in suggesting mode a tracked deletion of the ¶
+    // (Word's tracked ¶ deletion) instead of really merging; in direct mode
+    // the section-break / object rules (a plain same-parent merge falls
+    // through to the range delete below).
+    if (isCollapsed(span)) {
+      final boundary = config.suggestingAuthor != null
+          ? _reduceSuggestedMarkDeletion(
+              editor, span, backward, target, config, now)
+          : _reduceDirectBoundaryDelete(
+              editor, span, backward, target, config, now);
+      if (boundary != null) return boundary;
+    }
     final adjacentRange = action is DeleteBackwardAction
         ? Span(anchor: target, focus: caret)
         : Span(anchor: caret, focus: target);
@@ -2351,7 +2890,14 @@ EditorState reduceEditor(
   }
   if (action is DeleteWordAction) {
     final caret = span.focus;
+    if (!isCollapsed(span) &&
+        _expandedSpanCollapsePoint(editor.state, span) == null) {
+      return editor;
+    }
     final target = moveByWord(editor.state, caret, action.direction);
+    // A cross-block word step is a no-op (upstream: the ¶ is deleted by
+    // Backspace / Delete, never by a word delete).
+    if (isCollapsed(span) && target.blockId != caret.blockId) return editor;
     final range = isCollapsed(span)
         ? (action.direction == 'backward'
             ? Span(anchor: target, focus: caret)
@@ -2378,30 +2924,36 @@ EditorState reduceEditor(
     );
   }
   if (action is SplitNodeAction || action is PageBreakAction) {
-    // A structural split is only defined for a text-bearing leaf.  Resolve the
-    // follow-on type before the transaction so Enter at the end of a heading
-    // creates a clean paragraph, in both direct and suggesting modes.
-    final insertsManualPageBreak = action is PageBreakAction;
-    final expanded = !isCollapsed(span);
-    final splitPosition = expanded ? spanStart(editor.state, span) : span.focus;
-    final selectionEnd = expanded ? spanEnd(editor.state, span) : span.focus;
-    if (expanded &&
-        (splitPosition.blockId != selectionEnd.blockId ||
-            selectionContextOf(editor.state, splitPosition.blockId) !=
-                selectionContextOf(editor.state, selectionEnd.blockId))) {
-      return editor;
-    }
-    final block = getBlock(editor.state, splitPosition.blockId);
-    if (block == null ||
-        block.inlineContent == null ||
-        block.parentId == null) {
-      return editor;
-    }
-    final atEnd = !expanded &&
-        splitPosition.offset == inlineContentLength(block.inlineContent!);
-    final definition =
-        (config.componentRegistry ?? createDefaultComponentRegistry())
-            .get(block.type);
+    return _reduceSplitNode(
+        editor, span, action is PageBreakAction, config, now);
+  }
+  return editor;
+}
+
+/// Enter (SPLIT_NODE) / PAGE_BREAK (port of `split-node.ts`).
+///
+/// A structural split is only defined for a text-bearing leaf. An expanded
+/// selection is first deleted — really (direct mode: the split then happens
+/// at the seam) or as a tracked suggestion (suggesting mode: the selection is
+/// struck, its inner ¶s keyed, and a suggested ¶ is inserted at the selection
+/// END, so accepting gives exactly the direct delete-then-split result).
+/// Enter at the end of a block whose component declares a
+/// `splitFollowOnType` (a heading) makes the new block that type; a plain
+/// Enter on an EMPTY list-item exits the list instead of splitting.
+EditorState _reduceSplitNode(
+  EditorState editor,
+  Selection span,
+  bool insertsManualPageBreak,
+  EditorConfig config,
+  int now,
+) {
+  final registry = config.componentRegistry ?? createDefaultComponentRegistry();
+  final suggestionsLength = editor.state.doc.suggestions.length;
+
+  /// The new block's init: the follow-on type at the end of [block] and the
+  /// manual page break.
+  Map<String, dynamic>? splitInit(Block block, bool atEnd) {
+    final definition = registry.get(block.type);
     final followOn = atEnd && definition is LeafComponentDefinition
         ? definition.splitFollowOnType
         : null;
@@ -2413,50 +2965,22 @@ EditorState reduceEditor(
         : followOn == null
             ? null
             : const <String, dynamic>{};
-    final newBlockInit = newBlockAttrs == null
+    return newBlockAttrs == null
         ? null
         : <String, dynamic>{
             'type': followOn ?? block.type,
             'attrs': newBlockAttrs,
           };
-    editor.history.beginCoalescedCapture(
-        selectionBefore: span, coalesceKey: 'command', timestampMs: now);
-    final result = config.suggestingAuthor == null
-        ? splitBlockAtPosition(editor.state, splitPosition, productionAllocator,
-            newType: followOn, newAttrs: newBlockAttrs)
-        : expanded
-            ? splitWithSuggestionOverSelection(
-                editor.state,
-                span,
-                productionAllocator,
-                ReplaceSuggestionInput(
-                  deletionId: SuggestionId(
-                      'split-delete-$now-${editor.state.doc.suggestions.length}'),
-                  insertionId: SuggestionId(
-                      'split-insert-$now-${editor.state.doc.suggestions.length}'),
-                  author: config.suggestingAuthor!,
-                  createdAt: now,
-                ),
-                newBlockInit)
-            : splitWithSuggestion(
-                editor.state,
-                splitPosition,
-                productionAllocator,
-                SuggestionMintInput(
-                  id: SuggestionId(
-                      'split-$now-${editor.state.doc.suggestions.length}'),
-                  author: config.suggestingAuthor!,
-                  createdAt: now,
-                ),
-                newBlockInit);
-    if (identical(result.state, editor.state)) return editor;
+  }
+
+  EditorState done(OperationResult result, BlockId splitBlockId) {
+    // The caret goes to the start of the block AFTER the new ¶ (the tail:
+    // a Dart split keeps the original id on the head).
     final newBlockId =
-        getBlock(result.state, splitPosition.blockId)?.nextSiblingId;
+        resolveBlock(result.state, splitBlockId)?.block.nextSiblingId;
     if (newBlockId == null) return editor;
-    final nextSelection = Selection(
-      anchor: Position(blockId: newBlockId, offset: 0),
-      focus: Position(blockId: newBlockId, offset: 0),
-    );
+    final caret = Position(blockId: newBlockId, offset: 0);
+    final nextSelection = Selection(anchor: caret, focus: caret);
     editor.history.commit(selectionAfter: nextSelection);
     return EditorState(
       state: result.state,
@@ -2466,7 +2990,152 @@ EditorState reduceEditor(
       lastDirtyIds: result.dirtyIds,
     );
   }
-  return editor;
+
+  final expanded = !isCollapsed(span);
+  var state = editor.state;
+  final dirty = <BlockId>{};
+  var at = span.focus;
+
+  if (expanded) {
+    // Cross-context / cross-parent selections are refused in both modes.
+    final seam = _expandedSpanCollapsePoint(state, span);
+    if (seam == null) return editor;
+    final author = config.suggestingAuthor;
+    if (author != null &&
+        selectionContextOf(state, spanStart(state, span).blockId) != null) {
+      // The split lands in the span's TEXT (a covered object stays).
+      final clip = clipSpanToText(state, span);
+      final sStart = clip.anchor;
+      final sEnd = clip.focus;
+      final splitBlock = resolveBlock(state, sStart.blockId)?.block;
+      final endBlock = resolveBlock(state, sEnd.blockId)?.block;
+      if (splitBlock == null ||
+          splitBlock.inlineContent == null ||
+          splitBlock.parentId == null ||
+          endBlock == null ||
+          endBlock.inlineContent == null) {
+        return editor;
+      }
+      // "Style for the following paragraph": the split lands at the selection
+      // END, so the follow-on gate is END-only (E's length).
+      final endLen = inlineContentLength(endBlock.inlineContent!);
+      final init = splitInit(splitBlock, sEnd.offset == endLen);
+      editor.history.beginCoalescedCapture(
+          selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+      final deletionId = SuggestionId('split-delete-$now-$suggestionsLength');
+      final insertionId = SuggestionId('split-insert-$now-$suggestionsLength');
+      if (sStart.blockId == sEnd.blockId) {
+        // SINGLE-BLOCK: the soft-delete-then-split composite.
+        final result = splitWithSuggestionOverSelection(
+          state,
+          span,
+          productionAllocator,
+          ReplaceSuggestionInput(
+            deletionId: deletionId,
+            insertionId: insertionId,
+            author: author,
+            createdAt: now,
+          ),
+          init,
+        );
+        if (identical(result.state, state)) return editor;
+        return done(result, sStart.blockId);
+      }
+      // CROSS-BLOCK: the selection is soft-deleted (struck, its ¶s keyed),
+      // then a suggested ¶ is inserted at the selection END. The strike never
+      // touches E's tail, so the post-strike split offset is the length of the
+      // block holding E's tail minus that tail (E itself, or — its preceding
+      // own pending ¶ removed for real — the paragraph it merged into).
+      final rebase = _ResolveRebase(state);
+      final del = markDeletion(
+        state,
+        span,
+        SuggestionMintInput(id: deletionId, author: author, createdAt: now),
+      );
+      final tailLen = endLen - sEnd.offset;
+      final mapped = rebase.map(del.state, sEnd);
+      final postEnd = resolveBlock(del.state, mapped.blockId)?.block;
+      if (postEnd == null || postEnd.inlineContent == null) return editor;
+      final postLen = inlineContentLength(postEnd.inlineContent!);
+      final splitPos = Position(
+          blockId: postEnd.id, offset: (postLen - tailLen).clamp(0, postLen));
+      final split = splitWithSuggestion(
+        del.state,
+        splitPos,
+        productionAllocator,
+        SuggestionMintInput(id: insertionId, author: author, createdAt: now),
+        init,
+      );
+      return done(
+        OperationResult(
+          state: split.state,
+          dirtyIds: {...del.dirtyIds, ...split.dirtyIds},
+        ),
+        postEnd.id,
+      );
+    }
+    // Direct mode: delete the span, then the shared collapsed split at the
+    // seam (the range delete is committed even when the split cannot happen).
+    editor.history.beginCoalescedCapture(
+        selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+    final deleted = deleteRange(state, span);
+    state = deleted.state;
+    dirty.addAll(deleted.dirtyIds);
+    at = seam;
+  }
+
+  EditorState deleteOnly() {
+    if (identical(state, editor.state)) return editor;
+    final nextSelection = Selection(anchor: at, focus: at);
+    editor.history.commit(selectionAfter: nextSelection);
+    return EditorState(
+      state: state,
+      selection: nextSelection,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastDirtyIds: dirty,
+    );
+  }
+
+  final block = resolveBlock(state, at.blockId)?.block;
+  if (block == null || block.inlineContent == null || block.parentId == null) {
+    return deleteOnly();
+  }
+  final len = inlineContentLength(block.inlineContent!);
+
+  // Enter on an EMPTY list-item exits the list (Google Docs) rather than
+  // creating another empty item — a plain collapsed Enter only.
+  if (!expanded && !insertsManualPageBreak && block.type == 'list-item') {
+    if (len == 0) return _listExit(editor, span, block, config, now);
+  }
+
+  final init = splitInit(block, at.offset == len);
+  if (!expanded) {
+    editor.history.beginCoalescedCapture(
+        selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+  }
+  final author = config.suggestingAuthor;
+  final result = author != null && selectionContextOf(state, block.id) != null
+      ? splitWithSuggestion(
+          state,
+          at,
+          productionAllocator,
+          SuggestionMintInput(
+            id: SuggestionId('split-$now-$suggestionsLength'),
+            author: author,
+            createdAt: now,
+          ),
+          init,
+        )
+      : splitBlockAtPosition(state, at, productionAllocator,
+          newType: init?['type'] as String?,
+          newAttrs: init?['attrs'] as Map<String, dynamic>?);
+  if (identical(result.state, editor.state)) return editor;
+  return done(
+    OperationResult(
+        state: result.state, dirtyIds: {...dirty, ...result.dirtyIds}),
+    block.id,
+  );
 }
 
 const _formattingKeys = <String>[
@@ -2612,4 +3281,571 @@ bool _selectionHasStyle(State state, Span span, String key) {
 
 extension on Span {
   Position get start => anchor.offset <= focus.offset ? anchor : focus;
+}
+
+AttrRegistry? _fallbackEditorAttrRegistry;
+AttrRegistry _effectiveEditorAttrRegistry(State state, EditorConfig config) {
+  final bound = config.attrRegistry ?? attrRegistryOf(state.doc);
+  if (bound != null) return bound;
+  if (_fallbackEditorAttrRegistry != null) return _fallbackEditorAttrRegistry!;
+  final reg = AttrRegistry();
+  registerBuiltinAttrs(reg);
+  _fallbackEditorAttrRegistry = reg;
+  return reg;
+}
+
+Span? _usableMarkSpan(State state, Selection selection, Span? explicit) {
+  final target = explicit ?? selection;
+  if (isCollapsed(target)) return null;
+  final ctxA = selectionContextOf(state, target.anchor.blockId);
+  final ctxB = selectionContextOf(state, target.focus.blockId);
+  if (ctxA == null || ctxA != ctxB) return null;
+  return target;
+}
+
+EditorState _reduceSetMark(
+  EditorState editor,
+  SetMarkAction action,
+  EditorConfig config,
+  int now,
+) {
+  final target = _usableMarkSpan(editor.state, editor.selection, action.span);
+  if (target == null || action.value == null) return editor;
+  final registry = _effectiveEditorAttrRegistry(editor.state, config);
+  final nonExclusive = registry.get(action.key)?.mark?.exclusive == false;
+  final delta = <String, dynamic>{};
+  if (!nonExclusive) {
+    delta[action.key] = action.value;
+  } else {
+    if (action.replace != null) {
+      delta[markInstanceKey(action.key, action.replace)] = null;
+    }
+    delta[markInstanceKey(action.key, action.value)] = action.value;
+  }
+  editor.history.beginCoalescedCapture(
+    selectionBefore: editor.selection,
+    coalesceKey: 'command',
+    timestampMs: now,
+  );
+  final result = _applyAttrsOrSuggest(editor.state, target, delta, config, now);
+  if (identical(result.state, editor.state)) {
+    editor.history.commit(selectionAfter: editor.selection);
+    return editor;
+  }
+  editor.history.commit(selectionAfter: editor.selection);
+  return EditorState(
+    state: result.state,
+    selection: editor.selection,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: result.dirtyIds,
+  );
+}
+
+EditorState _reduceRemoveMark(
+  EditorState editor,
+  RemoveMarkAction action,
+  EditorConfig config,
+  int now,
+) {
+  final target = _usableMarkSpan(editor.state, editor.selection, action.span);
+  if (target == null) return editor;
+  final registry = _effectiveEditorAttrRegistry(editor.state, config);
+  final nonExclusive = registry.get(action.key)?.mark?.exclusive == false;
+  final match = nonExclusive
+      ? (String k) => k.startsWith('${action.key}#')
+      : (String k) => k == action.key;
+  final equality = markEqualityOf(registry);
+  final equals = registry.get(action.key)?.equals ?? deepValueEqual;
+  final deltas = <(Span, ReadonlyAttrs)>[];
+  for (final seg in iterateSpan(editor.state, target)) {
+    final content = seg.block.inlineContent;
+    if (content == null) continue;
+    for (final r in blockMarkRanges(content, match, equality)) {
+      final start = r.start > seg.rangeStart ? r.start : seg.rangeStart;
+      final end = r.end < seg.rangeEnd ? r.end : seg.rangeEnd;
+      if (start >= end) continue;
+      if (action.value != null && !equals(r.value, action.value)) continue;
+      deltas.add((
+        Span(
+          anchor: Position(blockId: seg.block.id, offset: start),
+          focus: Position(blockId: seg.block.id, offset: end),
+        ),
+        <String, dynamic>{r.attrKey: null},
+      ));
+    }
+  }
+  if (deltas.isEmpty) return editor;
+  editor.history.beginCoalescedCapture(
+    selectionBefore: editor.selection,
+    coalesceKey: 'command',
+    timestampMs: now,
+  );
+  var current = editor.state;
+  final dirty = <BlockId>{};
+  for (final (subSpan, delta) in deltas) {
+    final res = _applyAttrsOrSuggest(current, subSpan, delta, config, now);
+    current = res.state;
+    dirty.addAll(res.dirtyIds);
+  }
+  editor.history.commit(selectionAfter: editor.selection);
+  if (identical(current, editor.state)) return editor;
+  return EditorState(
+    state: current,
+    selection: editor.selection,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: dirty,
+  );
+}
+
+EditorState _reduceInsertLineBreak(
+  EditorState editor,
+  EditorConfig config,
+  int now,
+) {
+  final span = editor.selection;
+  final ctxA = selectionContextOf(editor.state, span.anchor.blockId);
+  final ctxB = selectionContextOf(editor.state, span.focus.blockId);
+  if (ctxA == null || ctxA != ctxB) return editor;
+
+  editor.history.beginCoalescedCapture(
+    selectionBefore: span,
+    coalesceKey: 'command',
+    timestampMs: now,
+  );
+
+  if (config.suggestingAuthor != null) {
+    final start =
+        isCollapsed(span) ? span.anchor : spanStart(editor.state, span);
+    final end = spanEnd(editor.state, span);
+    final insId =
+        SuggestionId('lb-ins-$now-${editor.state.doc.suggestions.length}');
+    final ins = mintLineBreak(
+      editor.state,
+      start,
+      SuggestionMintInput(
+        id: insId,
+        author: config.suggestingAuthor!,
+        createdAt: now,
+      ),
+    );
+    var current = ins.state;
+    final dirty = <BlockId>{...ins.dirtyIds};
+    if (!isCollapsed(span)) {
+      final delId =
+          SuggestionId('lb-del-$now-${current.doc.suggestions.length}');
+      Position shift(Position p) => p.blockId == start.blockId
+          ? Position(blockId: p.blockId, offset: p.offset + 1)
+          : p;
+      final struck = markDeletion(
+        current,
+        Span(anchor: shift(start), focus: shift(end)),
+        SuggestionMintInput(
+          id: delId,
+          author: config.suggestingAuthor!,
+          createdAt: now,
+        ),
+      );
+      current = struck.state;
+      dirty.addAll(struck.dirtyIds);
+    }
+    final caret = Position(blockId: start.blockId, offset: start.offset + 1);
+    final nextSelection = Selection(anchor: caret, focus: caret);
+    editor.history.commit(selectionAfter: nextSelection);
+    return EditorState(
+      state: current,
+      selection: nextSelection,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastDirtyIds: dirty,
+    );
+  }
+
+  var current = editor.state;
+  var at = span.focus;
+  final dirty = <BlockId>{};
+  if (!isCollapsed(span)) {
+    final seam = deleteRangeSeam(current, span);
+    if (seam == null) {
+      editor.history.commit(selectionAfter: span);
+      return editor;
+    }
+    final deleted = deleteRange(current, span);
+    current = deleted.state;
+    dirty.addAll(deleted.dirtyIds);
+    at = seam;
+  }
+  final inserted = insertLineBreak(current, at);
+  dirty.addAll(inserted.dirtyIds);
+  final caret = Position(blockId: at.blockId, offset: at.offset + 1);
+  final nextSelection = Selection(anchor: caret, focus: caret);
+  editor.history.commit(selectionAfter: nextSelection);
+  return EditorState(
+    state: inserted.state,
+    selection: nextSelection,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: dirty,
+  );
+}
+
+Document? _resolvePasteFragment(PasteAction action, EditorConfig config) {
+  final clip = action.clip;
+  if (clip != null && clip.isNotEmpty) {
+    final decoded = decodeFragmentClip(clip, attrRegistry: config.attrRegistry);
+    if (decoded != null) return decoded;
+  }
+  final html = action.html;
+  if (html != null && html.isNotEmpty && config.htmlParser != null) {
+    return decodeHtml(html, productionAllocator, config.htmlParser!);
+  }
+  return null;
+}
+
+List<SiblingBlockInit> _linearizeFragmentForSuggesting(
+  Document fragment,
+  String sourceType,
+  ReadonlyAttrs sourceAttrs,
+) {
+  final result = <SiblingBlockInit>[];
+  for (final block in iterateLeafBlocksInDocumentOrder(fragment)) {
+    final content = block.inlineContent;
+    if (content == null) continue;
+    final cleaned = <InlineItem>[];
+    for (final item in content.items) {
+      if (item is TextItem) {
+        final attrs = <String, dynamic>{};
+        for (final entry in item.attrs.entries) {
+          if (entry.key == insertionSuggestionAttr ||
+              entry.key == deletionSuggestionAttr ||
+              isFormattingSuggestionKey(entry.key)) {
+            continue;
+          }
+          attrs[entry.key] = entry.value;
+        }
+        cleaned.add(TextItem(text: item.text, attrs: attrs));
+      } else {
+        cleaned.add(item);
+      }
+    }
+    result.add(
+      SiblingBlockInit(
+        type: block.type,
+        attrs: block.attrs,
+        inlineContent: InlineContent(cleaned),
+      ),
+    );
+  }
+  if (result.isEmpty) {
+    result.add(
+      SiblingBlockInit(
+        type: sourceType,
+        attrs: sourceAttrs,
+        inlineContent: InlineContent.empty,
+      ),
+    );
+  }
+  return result;
+}
+
+EditorState _reducePasteAction(
+  EditorState editor,
+  PasteAction action,
+  EditorConfig config,
+  int now,
+) {
+  final span = editor.selection;
+  final ctxA = selectionContextOf(editor.state, span.anchor.blockId);
+  final ctxB = selectionContextOf(editor.state, span.focus.blockId);
+  if (ctxA == null || ctxA != ctxB) return editor;
+
+  final fragment = _resolvePasteFragment(action, config);
+  if (fragment != null) {
+    editor.history.beginCoalescedCapture(
+      selectionBefore: span,
+      coalesceKey: 'command',
+      timestampMs: now,
+    );
+    if (config.suggestingAuthor != null) {
+      final startId = spanStart(editor.state, span).blockId;
+      final source = resolveBlock(editor.state, startId)?.block;
+      final lines = _linearizeFragmentForSuggesting(
+        fragment,
+        source?.type ?? 'paragraph',
+        source?.attrs ?? const {},
+      );
+      final id =
+          SuggestionId('paste-$now-${editor.state.doc.suggestions.length}');
+      final res = replaceWithSuggestedFragment(
+        editor.state,
+        span,
+        lines,
+        ReplaceSuggestionInput(
+          deletionId: SuggestionId(
+              'paste-del-$now-${editor.state.doc.suggestions.length}'),
+          insertionId: id,
+          author: config.suggestingAuthor!,
+          createdAt: now,
+        ),
+        productionAllocator,
+      );
+      if (identical(res.result.state, editor.state)) {
+        editor.history.commit(selectionAfter: span);
+        return editor;
+      }
+      final nextSelection =
+          Selection(anchor: res.endPosition, focus: res.endPosition);
+      editor.history.commit(selectionAfter: nextSelection);
+      return EditorState(
+        state: res.result.state,
+        selection: nextSelection,
+        history: editor.history,
+        containerWidth: editor.containerWidth,
+        lastDirtyIds: res.result.dirtyIds,
+      );
+    }
+
+    final inserted = insertFragment(
+      editor.state,
+      span,
+      fragment,
+      allocator: productionAllocator,
+    );
+    if (identical(inserted.state, editor.state)) {
+      editor.history.commit(selectionAfter: span);
+      return editor;
+    }
+    final nextSelection =
+        Selection(anchor: inserted.endPosition, focus: inserted.endPosition);
+    editor.history.commit(selectionAfter: nextSelection);
+    return EditorState(
+      state: inserted.state,
+      selection: nextSelection,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastDirtyIds: inserted.dirtyIds,
+    );
+  }
+
+  final rawText = action.text ?? '';
+  final normalized = rawText.replaceAll('\r', '');
+  if (normalized.isEmpty) return editor;
+  return _reducePasteText(editor, normalized, config, now);
+}
+
+bool _isInertAction(EditorAction action) =>
+    action is SetContainerWidthAction ||
+    action is ApplyForeignChangeAction ||
+    action is ProposeAction;
+
+bool _carriesTypingAttrs(EditorAction action) =>
+    action is DeleteBackwardAction ||
+    action is DeleteForwardAction ||
+    action is DeleteWordAction ||
+    action is DeleteRangeAction ||
+    action is SplitNodeAction;
+
+Edit _handleProposeInPlace(Editor editor, ProposeAction action) {
+  final input = action.proposal;
+  ProposalOutcome outcomeOf({
+    required String groupId,
+    required String outcome,
+    ProposalProblem? problem,
+  }) =>
+      ProposalOutcome(
+        groupId: groupId,
+        outcome: outcome,
+        problem: problem,
+        proposal: input,
+      );
+
+  var proposal = input;
+  final basedOn = action.basedOn;
+  if (basedOn != null && !identical(basedOn, editor.document)) {
+    final mapping = mappingSince(editor, basedOn);
+    final mapped = mapping == null ? null : mapProposal(input, mapping);
+    if (mapped == null) {
+      return Edit(
+        proposal: outcomeOf(groupId: input.groupId, outcome: 'stale'),
+      );
+    }
+    proposal = mapped;
+  }
+  final problem = validateProposal(editor.document, proposal);
+  if (problem != null) {
+    return Edit(
+      proposal: outcomeOf(
+        groupId: proposal.groupId,
+        outcome: 'rejected',
+        problem: problem,
+      ),
+    );
+  }
+  return applyProposal(editor, proposal, outcomeOf);
+}
+
+/// Apply [action] to a mutable [Editor] in place, rolling back all fields if
+/// anything throws.
+void reduceEditorInPlace(Editor editor, EditorAction action) {
+  final saved = editor.internalFields.copy();
+  try {
+    _reduceInPlace(editor, action);
+  } catch (_) {
+    editor.internalFields.restoreFrom(saved);
+    rethrow;
+  }
+}
+
+void _reduceInPlace(Editor editor, EditorAction action) {
+  final fields = editor.internalFields;
+  fields.lastDirtyIds = null;
+
+  final before = editor.snapshot();
+  final storedBefore = editor.storedAttrs;
+  final anchorBeforeLift = fields.anchorBeforeLift;
+
+  ReadonlyAttrs? typingBefore;
+  if (_carriesTypingAttrs(action)) {
+    final ctxA =
+        selectionContextOf(editor.document, editor.selection.anchor.blockId);
+    final ctxB =
+        selectionContextOf(editor.document, editor.selection.focus.blockId);
+    if (ctxA != null && ctxA == ctxB) {
+      typingBefore = getTypingAttrs(editor);
+    }
+  }
+
+  if (action is TransactionAction) {
+    runTransaction(editor, action.run, reduceEditorInPlace);
+  } else if (action is ProposeAction) {
+    applyEdit(editor, _handleProposeInPlace(editor, action));
+  } else if (action is ApplyForeignChangeAction) {
+    applyEdit(
+      editor,
+      Edit(
+        change: [
+          OperationResult(
+            state: freshDocument(editor.document, action.dirtyIds),
+            dirtyIds: action.dirtyIds,
+          ),
+        ],
+        rebaseSelection: true,
+        undoable: false,
+      ),
+    );
+  } else if (action is SetSelectionAction) {
+    editor.history.breakCoalescing();
+    fields.selection = action.selection;
+    fields.caretPageHint = action.caretPageHint;
+    fields.caretAffinity = action.caretAffinity;
+    fields.anchorAffinity = action.anchorAffinity;
+    if (action.targetX != null) fields.targetX = action.targetX;
+  } else {
+    final prevState = editor.toEditorState();
+    final nextState = reduceEditor(prevState, action, editor.config);
+    if (!identical(nextState.state, prevState.state)) {
+      final dirty = nextState.lastDirtyIds ?? const <BlockId>{};
+      fields.lastChange =
+          recordChange(fields.lastChange, fields.document, dirty);
+      fields.document = nextState.state;
+      fields.lastDirtyIds = nextState.lastDirtyIds;
+    }
+    fields.selection = nextState.selection;
+    fields.containerWidth = nextState.containerWidth;
+    if (nextState.storedAttrs != null &&
+        !identical(nextState.storedAttrs, storedBefore)) {
+      fields.storedAttrs = nextState.storedAttrs;
+    }
+    if (action is UndoAction || action is RedoAction) {
+      fields.caretPageHint = null;
+    }
+  }
+
+  // User-typed text may complete a host input rule (its own undo entry).
+  if (action is InsertTextAction &&
+      action.userInput &&
+      !identical(editor.document, before.document)) {
+    applyInputRules(editor, reduceEditorInPlace);
+  }
+
+  if (action is! SetSelectionAction) {
+    clearTransientViewState(editor);
+  }
+
+  if (!identical(editor.document, before.document) ||
+      editor.selection != before.selection) {
+    var marked = normalizeSelectionForAtomicMarks(
+      editor.document,
+      editor.selection,
+      before.selection,
+    );
+    final raw =
+        identical(editor.document, before.document) ? anchorBeforeLift : null;
+    if (raw != null && marked.anchor == before.selection.anchor) {
+      marked = Span(anchor: raw, focus: marked.focus);
+    }
+    final normalized = normalizeSelectionForObjects(editor.document, marked);
+    final lifted = normalized.anchor != marked.anchor &&
+        normalized.anchor != normalized.focus;
+    fields.selection = normalized;
+    fields.anchorBeforeLift = lifted ? marked.anchor : null;
+  }
+
+  _updateStoredAttrs(
+    before,
+    storedBefore,
+    typingBefore,
+    editor,
+    isInert: _isInertAction(action),
+    placesSelection: action is SetSelectionAction,
+  );
+  updateActiveTrigger(before, editor, action);
+
+  if (!identical(editor.document, before.document) ||
+      editor.selection != before.selection) {
+    resolveBlock(editor.document, editor.selection.focus.blockId);
+    resolveBlock(editor.document, editor.selection.anchor.blockId);
+  }
+}
+
+void _updateStoredAttrs(
+  EditorSnapshot before,
+  ReadonlyAttrs? storedBefore,
+  ReadonlyAttrs? typingBefore,
+  Editor editor, {
+  required bool isInert,
+  required bool placesSelection,
+}) {
+  final fields = editor.internalFields;
+  if (editor.storedAttrs != null &&
+      identical(editor.storedAttrs, storedBefore)) {
+    final keep = isInert ||
+        (placesSelection &&
+            editor.selection.anchor == before.selection.anchor &&
+            editor.selection.focus == before.selection.focus);
+    if (!keep) fields.storedAttrs = null;
+  }
+  if (editor.storedAttrs == null &&
+      !identical(editor.document, before.document) &&
+      typingBefore != null &&
+      editor.selection.anchor == editor.selection.focus) {
+    final content =
+        resolveBlock(editor.document, editor.selection.focus.blockId)
+            ?.block
+            .inlineContent;
+    if (content != null && content.items.isEmpty) {
+      final registry =
+          _effectiveEditorAttrRegistry(editor.document, editor.config);
+      final carried = <String, dynamic>{};
+      for (final entry in typingBefore.entries) {
+        if (registry.isInclusive(entry.key)) {
+          carried[entry.key] = entry.value;
+        }
+      }
+      if (carried.isNotEmpty) {
+        fields.storedAttrs = Map<String, dynamic>.unmodifiable(carried);
+      }
+    }
+  }
 }

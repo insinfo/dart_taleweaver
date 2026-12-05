@@ -145,16 +145,14 @@ dynamic _flattenLineHeight(dynamic v, double fontSize) {
 
 double _resolveFontSize(ComputedStyle cs) {
   final v = cs.fontSize;
-  // in Dart we kept cs.fontSize as double.
-  // if for some reason it comes as a Length (e.g. before flattening, it might be dynamic in a loose type), we handle it.
-  // Actually, ComputedStyle's fontSize is strongly typed to double.
-  // So it's already resolved! Oh wait, in TS ComputedStyle.fontSize is a number, but BEFORE flattenLengths, it might be a Length from `composeComputed`!
-  // In our dart composeComputed, we kept it dynamic. Wait, `ComputedStyle.fontSize` is typed as `double`. So if `composeComputed` assigned a Length to `ComputedStyle`, it would throw at runtime!
-  // Let me check my `ComputedStyle` class!
   if (v is num) return v.toDouble();
   if (v is PxLength) return v.value;
-  if (v is EmLength) return v.value;
-  return initialComputedStyle.fontSize is num
-      ? (initialComputedStyle.fontSize as num).toDouble()
-      : 16;
+  // Document root case: no parent fontSize, use the initial.
+  if (v is EmLength) return v.value * _initialFontSize();
+  return _initialFontSize();
+}
+
+double _initialFontSize() {
+  final f = initialComputedStyle.fontSize;
+  return f is num ? f.toDouble() : 16;
 }

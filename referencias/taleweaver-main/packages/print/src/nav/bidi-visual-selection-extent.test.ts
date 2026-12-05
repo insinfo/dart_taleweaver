@@ -7,7 +7,7 @@
  * press 4 (focus logical offset returns to 3, the anchor's offset → `[3,3)`),
  * so the whole-word highlight vanished and reappeared.
  *
- * The fix (slice 5) reads `EditorState.anchorAffinity` / `caretAffinity` to render
+ * The fix (slice 5) reads `Editor.anchorAffinity` / `caretAffinity` to render
  * the VISUAL extent between the anchor's and the focus's resolved visual coords —
  * a single contiguous interval that only grows. This test drives the REAL nav
  * intents end-to-end and derives the covered x-extent via `computeSelectionRects`,
@@ -25,7 +25,7 @@
  * layout exactly as the controller does.
  */
 import { describe, it, expect } from "vitest";
-import { createMockShaper, getBlock, INITIAL_COMPUTED_STYLE, adaptShaperToMeasurer, type TextMeasurer, type BlockId, type PageConfig } from "@taleweaver/core";
+import { createMockShaper, INITIAL_COMPUTED_STYLE, adaptShaperToMeasurer, type TextMeasurer, type BlockId, type PageConfig } from "@taleweaver/core";
 import { computeSelectionRects, computeUsedStyle, createBlockBox, getLineIndex, buildLineBidiView, inlineCoordForOffset, type LayoutBox, type VirtualLayoutTree, type SelectionRect } from "../index";
 import {
   makeNavEditor,
@@ -33,8 +33,10 @@ import {
   caretAt,
   nav,
   layoutOf,
+  setAffinity,
   type NavCtx,
 } from "./nav-test-helpers";
+import { finalSection } from "../test-utils/final-section"; // body blocks live in the final section
 
 function nth<T>(arr: readonly T[], i: number, what = "element"): T {
   const v = arr[i];
@@ -75,14 +77,14 @@ function assembleAllPages(tree: VirtualLayoutTree): LayoutBox {
 }
 
 function paragraphId(ctx: NavCtx): BlockId {
-  const root = getBlock(ctx.editor.state, ctx.editor.state.rootId);
+  const root = finalSection(ctx.editor.document);
   if (root === null || root.firstChildId === null) throw new Error("test setup");
   return root.firstChildId;
 }
 
 /** Force `caretAffinity` onto the context's editor (the prior-action caret side). */
 function withCaretAffinity(ctx: NavCtx, affinity: "before" | "after"): NavCtx {
-  return { ...ctx, editor: { ...ctx.editor, caretAffinity: affinity } };
+  return setAffinity(ctx, { caretAffinity: affinity });
 }
 
 function expandBack(ctx: NavCtx): NavCtx {
@@ -103,7 +105,7 @@ const sharedMeasurer: TextMeasurer = adaptShaperToMeasurer(createMockShaper(8, 1
 function coveredExtent(ctx: NavCtx): { lo: number; hi: number; rects: SelectionRect[] } {
   const positioned = positionedTree(ctx);
   const rects = computeSelectionRects(
-    ctx.editor.state,
+    ctx.editor.document,
     ctx.editor.selection,
     positioned,
     sharedMeasurer,
@@ -202,14 +204,14 @@ describe("EXPAND_SELECTION — visual-extent through an RTL run in LTR text (#50
     const positioned = positionedTree(ctx);
     // Four-arg (no affinity) logical output.
     const logical = computeSelectionRects(
-      ctx.editor.state,
+      ctx.editor.document,
       ctx.editor.selection,
       positioned,
       sharedMeasurer,
     );
     // Six-arg with the editor's (undefined) affinities → must be identical.
     const withAffinity = computeSelectionRects(
-      ctx.editor.state,
+      ctx.editor.document,
       ctx.editor.selection,
       positioned,
       sharedMeasurer,
@@ -289,7 +291,7 @@ describe("computeSelectionRects — multi-line bidi visual-extent first-of-multi
     expect(anchorVisualX).toBeGreaterThan(40);
 
     const rects = computeSelectionRects(
-      ctx.editor.state,
+      ctx.editor.document,
       ctx.editor.selection,
       positioned,
       sharedMeasurer,

@@ -12,6 +12,7 @@ library;
 import 'dart:async';
 
 import 'block_id.dart';
+import 'break_tags.dart';
 import 'inline_content.dart';
 
 final Object _transactionOriginZoneKey = Object();
@@ -395,9 +396,9 @@ class TwDoc {
   Map<String, dynamic> toJson() {
     return {
       'meta': meta,
-      'blocks': blocks,
-      'embedContents': embedContents,
-      'templateContents': templateContents,
+      'blocks': _encodeTable(blocks),
+      'embedContents': _encodeTable(embedContents),
+      'templateContents': _encodeTable(templateContents),
       'listDefs': listDefs,
       'comments': comments,
       'suggestions': suggestions,
@@ -408,9 +409,9 @@ class TwDoc {
     final doc =
         TwDoc.create(rootId: BlockId(json['meta']?['rootId'] ?? 'unknown'));
     doc.meta.addAll(Map<String, dynamic>.from(json['meta'] ?? {}));
-    doc.blocks.addAll(_decodeTable(json['blocks']));
-    doc.embedContents.addAll(_decodeTable(json['embedContents']));
-    doc.templateContents.addAll(_decodeTable(json['templateContents']));
+    doc.blocks.addAll(_decodeBlockTable(json['blocks']));
+    doc.embedContents.addAll(_decodeBlockTable(json['embedContents']));
+    doc.templateContents.addAll(_decodeBlockTable(json['templateContents']));
     doc.listDefs.addAll(_decodeTable(json['listDefs']));
     doc.comments.addAll(_decodeTable(json['comments']));
     doc.suggestions.addAll(_decodeTable(json['suggestions']));
@@ -426,13 +427,92 @@ class TwDoc {
   }
 }
 
+Map<String, Map<String, dynamic>> _encodeTable(
+  Map<String, Map<String, dynamic>> source,
+) {
+  return source.map((key, fields) {
+    final out = <String, dynamic>{};
+    for (final entry in fields.entries) {
+      final v = entry.value;
+      if (v is InlineContent) {
+        out[entry.key] = v.items.map((item) {
+          if (item is TextItem) {
+            return <String, dynamic>{
+              'kind': 'text',
+              'text': item.text,
+              if (item.attrs.isNotEmpty)
+                'attrs': Map<String, dynamic>.of(item.attrs),
+            };
+          } else if (item is EmbedItem) {
+            return <String, dynamic>{
+              'kind': 'embed',
+              'embedType': item.embedType,
+              if (item.attrs.isNotEmpty)
+                'attrs': Map<String, dynamic>.of(item.attrs),
+              if (item.properties.isNotEmpty)
+                'properties': Map<String, dynamic>.of(item.properties),
+            };
+          }
+          return <String, dynamic>{};
+        }).toList();
+      } else if (v is BreakSuggestion) {
+        out[entry.key] = <String, dynamic>{
+          if (v.insertionId != null) 'insertionId': v.insertionId!.value,
+          if (v.deletionId != null) 'deletionId': v.deletionId!.value,
+        };
+      } else {
+        out[entry.key] = v;
+      }
+    }
+    return MapEntry(key, out);
+  });
+}
+
+Map<String, Map<String, dynamic>> _decodeBlockTable(dynamic raw) {
+  final table = _decodeTable(raw);
+  for (final fields in table.values) {
+    final ic = fields['inlineContent'];
+    if (ic is List) {
+      final items = <InlineItem>[];
+      for (final itemRaw in ic) {
+        if (itemRaw is Map) {
+          final kind = itemRaw['kind'] as String?;
+          final attrs = itemRaw['attrs'] is Map
+              ? Map<String, dynamic>.from(itemRaw['attrs'] as Map)
+              : const <String, dynamic>{};
+          if (kind == 'text') {
+            items.add(TextItem(
+              text: itemRaw['text'] as String? ?? '',
+              attrs: attrs,
+            ));
+          } else if (kind == 'embed') {
+            items.add(EmbedItem(
+              embedType: itemRaw['embedType'] as String? ?? '',
+              attrs: attrs,
+              properties: itemRaw['properties'] is Map
+                  ? Map<String, dynamic>.from(itemRaw['properties'] as Map)
+                  : const {},
+            ));
+          }
+        }
+      }
+      fields['inlineContent'] = InlineContent(items);
+    }
+    final bs = breakSuggestionFromMap(fields);
+    if (bs != null) {
+      fields['breakSuggestion'] = bs;
+    }
+  }
+  return table;
+}
+
 Map<String, Map<String, dynamic>> _decodeTable(dynamic raw) {
   if (raw is! Map) return {};
   return raw.map((key, value) {
     final fields = value is Map ? value : const <String, dynamic>{};
     return MapEntry(
       key.toString(),
-      _deepClone(Map<String, dynamic>.from(fields)) as Map<String, dynamic>,
+      Map<String, dynamic>.from(_deepClone(fields) as Map),
     );
   });
 }

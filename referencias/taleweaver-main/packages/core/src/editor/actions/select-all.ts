@@ -1,4 +1,5 @@
-import type { EditorState } from "../editor-state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
 import {
   createPosition,
   createSpan,
@@ -9,11 +10,12 @@ import {
   resolveBlock,
 } from "../../state";
 import type { BlockId } from "../../state";
-import { findFirstContentBlock, findLastContentBlock } from "./helpers";
+import { findFirstContentBlock } from "./helpers/find-first-content-block";
+import { findLastContentBlock } from "./helpers/find-last-content-block";
 
 /**
  * SELECT_ALL — context-aware. A header/footer body is an ISOLATED editing
- * context (same principle as #327 line-navigation isolation and T7e
+ * context (same principle as line-navigation isolation and
  * cross-context refusal): select-all highlights ONLY the context the caret is
  * in — the MAIN body OR the one header/footer body the caret sits in. A body
  * select-all must NOT spill into the header/footer; a header/footer select-all
@@ -21,27 +23,27 @@ import { findFirstContentBlock, findLastContentBlock } from "./helpers";
  *
  * The caret's context is `selectionContextOf(state, focus.blockId)`, which is
  * `state.rootId` for a main-body block, or the header/footer body's CONTAINER
- * ROOT for a template block (T7a made `selectionContextOf` tree-aware).
+ * ROOT for a template block (`selectionContextOf` is tree-aware).
  *
  * - Main body (`ctxRoot === state.rootId`): span the first→last CONTENT-bearing
  *   leaf via `findFirstContentBlock`/`findLastContentBlock` (skips
  *   container-only leaves; unchanged behavior).
  * - Header/footer body: span the first→last LEAF within that body via
- *   `firstLeafBlock`/`lastLeafBlock(state, ctxRoot)` (tree-agnostic post-T7a).
+ *   `firstLeafBlock`/`lastLeafBlock(state, ctxRoot)` (tree-agnostic).
  */
-export function handleSelectAll(editor: EditorState): EditorState {
-  const ctxRoot = selectionContextOf(editor.state, editor.selection.focus.blockId);
-  if (ctxRoot === null) return editor;
+export function handleSelectAll(editor: Editor): Edit | null {
+  const ctxRoot = selectionContextOf(editor.document, editor.selection.focus.blockId);
+  if (ctxRoot === null) return null;
 
   const firstId =
-    ctxRoot === editor.state.rootId
-      ? findFirstContentBlock(editor.state)
-      : firstLeafBlock(editor.state, ctxRoot);
+    ctxRoot === editor.document.rootId
+      ? findFirstContentBlock(editor.document)
+      : firstLeafBlock(editor.document, ctxRoot);
   const lastId =
-    ctxRoot === editor.state.rootId
-      ? findLastContentBlock(editor.state)
-      : lastLeafBlock(editor.state, ctxRoot);
-  if (firstId === null || lastId === null) return editor;
+    ctxRoot === editor.document.rootId
+      ? findLastContentBlock(editor.document)
+      : lastLeafBlock(editor.document, ctxRoot);
+  if (firstId === null || lastId === null) return null;
 
   return spanForRange(editor, firstId, lastId);
 }
@@ -53,17 +55,17 @@ export function handleSelectAll(editor: EditorState): EditorState {
  * header/footer body, so it is resolved tree-aware via `resolveBlock`.
  */
 function spanForRange(
-  editor: EditorState,
+  editor: Editor,
   firstId: BlockId,
   lastId: BlockId,
-): EditorState {
-  const last = resolveBlock(editor.state, lastId);
-  if (last === null) return editor;
+): Edit | null {
+  const last = resolveBlock(editor.document, lastId);
+  if (last === null) return null;
   const endOffset =
     last.block.inlineContent === null
       ? 0
       : inlineContentLength(last.block.inlineContent);
   const anchor = createPosition(firstId, 0);
   const focus = createPosition(lastId, endOffset);
-  return { ...editor, selection: createSpan(anchor, focus) };
+  return { selection: createSpan(anchor, focus) };
 }

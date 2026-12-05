@@ -8,12 +8,14 @@ import {
   documentFootnotePolicy,
   footnoteNumbers,
   footnoteRenumberedBlocks,
-  type State,
+  type Document,
   type BlockId,
   type RenderOutput,
   type RenderNode,
   type ElementBox,
   type FootnoteNumber,
+  type Editor,
+  type EditorConfig,
 } from "@taleweaver/core";
 import { layoutTreeIncremental } from "../layout/layout-incremental";
 import type { LayoutBox } from "../layout/layout-node";
@@ -21,38 +23,37 @@ import type { VirtualLayoutTree } from "../layout/virtual-layout-tree";
 import type { LayoutConfig } from "./layout-config";
 
 /**
- * The print backend's layout-driver (Phase 0b). Core's editor reducer is
+ * The print backend's layout-driver. Core's editor reducer is
  * geometry-free: every mutation handler records WHAT changed (`lastDirtyIds`),
  * and this driver owns the render → cascade → layout rebuild after each
  * dispatch. It retains the full prior-cycle pipeline trees as closure state so
  * each rebuild reuses unchanged render / cascade / layout subtrees by reference
  * (the incremental path keys reuse off `lastDirtyIds`).
  *
- * This is a relocation of what `rebuildTrees` / `createEditorStateFromState`
+ * This is a relocation of what `rebuildTrees` / `createEditor`
  * used to do inside core — the SAME render→cascade→layout pipeline, now living
  * behind the print-mode seam so `@taleweaver/core` carries no geometry.
  */
 export interface LayoutDriver {
   /**
-   * Rebuild the layout tree for `state` at `containerWidth`.
+   * Rebuild the layout tree for `editor.document` at `editor.containerWidth`, with the
+   * component / attr registries and page setup of `editor.config`. A registry or page
+   * setup different from the previous rebuild's drops every retained tree (a fresh
+   * full build).
    *
-   * `lastDirtyIds`:
+   * `editor.lastDirtyIds`:
    *  - a (possibly empty) set → incremental rebuild from the retained prior
    *    trees, reusing unchanged subtrees by reference (gated on the set);
    *  - `null` → a FULL rebuild (the initial build, or a container-width resize)
    *    against the prior cascaded tree when one exists (so a tall-header doc
    *    re-paginates with the grown insets), else a fresh full build.
    */
-  rebuild(
-    state: State,
-    containerWidth: number,
-    lastDirtyIds: ReadonlySet<BlockId> | null,
-  ): LayoutBox | VirtualLayoutTree;
+  rebuild(editor: Pick<Editor, "document" | "containerWidth" | "lastDirtyIds" | "config">): LayoutBox | VirtualLayoutTree;
 }
 
 /**
  * The product of one render → cascade → layout cycle: every tree the driver
- * retains across `rebuild` calls. The FN-6.4 second pass reuses this shape as
+ * retains across `rebuild` calls. The footnote numbering second pass reuses this shape as
  * BOTH its prev-inputs and its output so the feedback loop is a plain re-run.
  */
 interface PipelineResult {
@@ -66,14 +67,14 @@ interface PipelineResult {
 /** Prior-cycle inputs that opt one `renderCascadeLayout` call into incremental. */
 interface PipelinePrev {
   readonly prevRenderOutput: RenderOutput;
-  readonly prevState: State;
+  readonly prevDocument: Document;
   readonly prevCascaded: RenderNode;
   readonly prevCascadedTemplate: ReadonlyMap<BlockId, ElementBox>;
   readonly prevCascadedEmbed: ReadonlyMap<BlockId, ElementBox>;
   readonly prevLayout: LayoutBox | VirtualLayoutTree;
   readonly dirtyIds?: ReadonlySet<BlockId>;
   /**
-   * FN-6.4: a layout-derived numbering map that OVERRIDES the policy-derived
+   * A layout-derived numbering map that OVERRIDES the policy-derived
    * computation for THIS render (the per-page numbers). Threaded into
    * `render`'s `footnoteNumbersOverride`. Absent on the first pass.
    */
@@ -81,7 +82,7 @@ interface PipelinePrev {
 }
 
 /**
- * Hard cap on the FN-6.4 per-page re-render convergence loop. A marker
+ * Hard cap on the per-page re-render convergence loop. A marker
  * glyph-width change ("9"→"10") could in principle shift a line / repaginate,
  * moving an anchor to a different page → another renumber. In practice ONE extra
  * pass suffices (the diff is then empty); the loop is correctness insurance.
@@ -89,35 +90,39 @@ interface PipelinePrev {
 const MAX_PER_PAGE_CONVERGENCE_PASSES = 4;
 
 export function createLayoutDriver(layoutConfig: LayoutConfig): LayoutDriver {
-  const { measurer, hyphenator, pageConfig, componentRegistry, attrRegistry } = layoutConfig;
+  const { measurer, hyphenator } = layoutConfig;
 
   // Retained prior-cycle trees (the closure state feeding incremental reuse).
   // Null until the first rebuild populates them.
   let prev: PipelineResult | null = null;
-  let prevState: State | null = null;
+  let prevDocument: Document | null = null;
+  let prevWidth: number | null = null;
+  let prevConfig: EditorConfig | null = null;
 
   /**
    * Run one render → cascade → layout cycle. Incremental when `cycle.dirtyIds`
    * is supplied (each stage reuses unchanged subtrees by reference, gated on the
-   * set); full rebuild otherwise. Extracted so the FN-6.4 second pass can re-run
+   * set); full rebuild otherwise. Extracted so the second pass can re-run
    * the SAME pipeline with a numbering override.
    */
   function renderCascadeLayout(
-    state: State,
+    document: Document,
     containerWidth: number,
+    config: EditorConfig,
     cycle: PipelinePrev | null,
   ): PipelineResult {
+    const { componentRegistry, attrRegistry, pageConfig } = config;
     const incremental = cycle !== null && cycle.dirtyIds !== undefined;
 
     const rendered =
       incremental && cycle !== null
-        ? render(state, componentRegistry, attrRegistry, {
+        ? render(document, componentRegistry, attrRegistry, {
             prev: cycle.prevRenderOutput,
-            prevState: cycle.prevState,
+            prevDocument: cycle.prevDocument,
             dirtyIds: cycle.dirtyIds,
             footnoteNumbersOverride: cycle.footnoteNumbersOverride,
           })
-        : render(state, componentRegistry, attrRegistry);
+        : render(document, componentRegistry, attrRegistry);
 
     const cascadedRoot =
       incremental && cycle !== null
@@ -147,7 +152,7 @@ export function createLayoutDriver(layoutConfig: LayoutConfig): LayoutDriver {
 
     // Layout parent-lookup so a `cross-ref-page` field to a NESTED target resolves
     // via its top-level ancestor's page on every rebuild cycle.
-    const parentOf = makeBlockParentLookup(state);
+    const parentOf = makeBlockParentLookup(document);
 
     const layout = layoutTreeIncremental(
       cascadedRoot,
@@ -173,18 +178,19 @@ export function createLayoutDriver(layoutConfig: LayoutConfig): LayoutDriver {
   }
 
   /**
-   * FN-6.4 restart-per-page numbering second pass. When the document policy is
+   * Restart-per-page numbering second pass. When the document policy is
    * restart-per-page AND the doc has footnotes AND the layout is the virtualized
    * tree (the only path that surfaces `footnoteAnchorPages`), recompute the
    * per-page-correct numbers from the layout's anchor→page map and re-render the
    * changed markers. Every OTHER case is a no-op returning `first` unchanged.
    */
   function applyRestartPerPageNumbering(
-    state: State,
+    document: Document,
     containerWidth: number,
+    config: EditorConfig,
     first: PipelineResult,
   ): PipelineResult {
-    const policy = documentFootnotePolicy(state);
+    const policy = documentFootnotePolicy(document);
     if (policy.reset !== "restart-per-page") return first;
 
     const anchors = first.rendered.footnoteAnchors;
@@ -221,9 +227,9 @@ export function createLayoutDriver(layoutConfig: LayoutConfig): LayoutDriver {
         }
       }
 
-      const next = renderCascadeLayout(state, containerWidth, {
+      const next = renderCascadeLayout(document, containerWidth, config, {
         prevRenderOutput: current.rendered,
-        prevState: state,
+        prevDocument: document,
         prevCascaded: current.cascadedRoot,
         prevCascadedTemplate: current.cascadedTemplateContents,
         prevCascadedEmbed: current.cascadedEmbedContents,
@@ -249,20 +255,32 @@ export function createLayoutDriver(layoutConfig: LayoutConfig): LayoutDriver {
     return current;
   }
 
-  function rebuild(
-    state: State,
-    containerWidth: number,
-    lastDirtyIds: ReadonlySet<BlockId> | null,
-  ): LayoutBox | VirtualLayoutTree {
+  function rebuild(editor: Pick<Editor, "document" | "containerWidth" | "lastDirtyIds" | "config">): LayoutBox | VirtualLayoutTree {
+    const { document, containerWidth, lastDirtyIds, config } = editor;
+    // The retained trees were built with the previous registries / page setup: a change
+    // to any of them invalidates all of it.
+    if (
+      prevConfig !== null &&
+      (config.componentRegistry !== prevConfig.componentRegistry ||
+        config.attrRegistry !== prevConfig.attrRegistry ||
+        config.pageConfig !== prevConfig.pageConfig)
+    ) {
+      prev = null;
+      prevDocument = null;
+    }
+    // Nothing the pipeline reads changed (a selection-only / inert dispatch: same
+    // Document, same width, no dirty set): the prior tree stands. Without this a caret
+    // move re-rendered and re-laid-out the whole document (O(doc) per caret move).
+    if (prev !== null && document === prevDocument && containerWidth === prevWidth && lastDirtyIds === null) return prev.layout;
     // The incremental cycle inputs: present only when we have BOTH prior trees
     // AND a dirty set. `lastDirtyIds === null` ≡ a full rebuild (initial build /
     // resize) — but still reuse the prior CASCADED tree as the layout `prev` when
     // one exists, matching the legacy SET_CONTAINER_WIDTH full-build-from-cascade.
     const cycle: PipelinePrev | null =
-      prev !== null && prevState !== null && lastDirtyIds !== null
+      prev !== null && prevDocument !== null && lastDirtyIds !== null
         ? {
             prevRenderOutput: prev.rendered,
-            prevState,
+            prevDocument,
             prevCascaded: prev.cascadedRoot,
             prevCascadedTemplate: prev.cascadedTemplateContents,
             prevCascadedEmbed: prev.cascadedEmbedContents,
@@ -271,11 +289,13 @@ export function createLayoutDriver(layoutConfig: LayoutConfig): LayoutDriver {
           }
         : null;
 
-    const first = renderCascadeLayout(state, containerWidth, cycle);
-    const converged = applyRestartPerPageNumbering(state, containerWidth, first);
+    const first = renderCascadeLayout(document, containerWidth, config, cycle);
+    const converged = applyRestartPerPageNumbering(document, containerWidth, config, first);
 
     prev = converged;
-    prevState = state;
+    prevDocument = document;
+    prevWidth = containerWidth;
+    prevConfig = config;
     return converged.layout;
   }
 
@@ -284,7 +304,7 @@ export function createLayoutDriver(layoutConfig: LayoutConfig): LayoutDriver {
 
 /**
  * The anchor→page map from a layout, or `null` for a non-virtual `LayoutBox`
- * (which carries no `footnoteAnchorPages`). FN-6.4's second pass needs the
+ * (which carries no `footnoteAnchorPages`). The numbering second pass needs the
  * virtualized tree's map; the legacy positioned path falls back to continuous.
  */
 function anchorPagesOf(

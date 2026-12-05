@@ -147,6 +147,18 @@ class TwUndoManager {
   int? _captureTimestampMs;
   bool _captureBreak = false;
 
+  /// Re-entrant batch transaction state.
+  int _batchDepth = 0;
+  bool _batchCommitted = false;
+  Selection? _batchSelectionBefore;
+  Map<String, Map<String, dynamic>>? _batchBlocksBefore;
+  Map<String, Map<String, dynamic>>? _batchEmbedContentsBefore;
+  Map<String, Map<String, dynamic>>? _batchTemplateContentsBefore;
+  Map<String, Map<String, dynamic>>? _batchListDefsBefore;
+  Map<String, Map<String, dynamic>>? _batchCommentsBefore;
+  Map<String, Map<String, dynamic>>? _batchSuggestionsBefore;
+  Map<String, dynamic>? _batchDocumentMetaBefore;
+
   TwUndoManager(
     this._doc, {
     this.maxStackDepth = 500,
@@ -158,6 +170,74 @@ class TwUndoManager {
 
   /// Whether there are redoable items.
   bool get canRedo => _redoStack.isNotEmpty;
+
+  /// Whether a batch transaction is currently open.
+  bool get batching => _batchDepth > 0;
+
+  /// Begin a batch transaction. All commits before the matching [endBatch]
+  /// collapse into a single undo entry. Re-entrant.
+  void beginBatch({Selection? selectionBefore}) {
+    if (_batchDepth == 0) {
+      _batchCommitted = false;
+      _batchSelectionBefore = selectionBefore;
+      _batchBlocksBefore = _doc.snapshotBlocks();
+      _batchEmbedContentsBefore = _doc.snapshotEmbedContents();
+      _batchTemplateContentsBefore = _doc.snapshotTemplateContents();
+      _batchListDefsBefore = _doc.snapshotListDefs();
+      _batchCommentsBefore = _doc.snapshotComments();
+      _batchSuggestionsBefore = _doc.snapshotSuggestions();
+      _batchDocumentMetaBefore = _doc.snapshotMeta();
+    }
+    _batchDepth++;
+  }
+
+  /// Close a batch transaction. On the outermost close, forces the next edit
+  /// to start a new undo group.
+  void endBatch() {
+    if (_batchDepth <= 0) return;
+    _batchDepth--;
+    if (_batchDepth == 0) {
+      _clearBatch();
+      _captureBreak = true;
+    }
+  }
+
+  /// Abort the current batch transaction, rolling back any mutations made
+  /// inside it if this closes the outermost batch.
+  void abortBatch() {
+    if (_batchDepth <= 0) return;
+    _batchDepth--;
+    if (_batchDepth == 0) {
+      if (_batchCommitted && _undoStack.isNotEmpty) {
+        _undoStack.removeLast();
+      }
+      if (_batchBlocksBefore != null) {
+        _doc.transact(() {
+          _doc.restoreBlocks(_batchBlocksBefore!);
+          _doc.restoreEmbedContents(_batchEmbedContentsBefore!);
+          _doc.restoreTemplateContents(_batchTemplateContentsBefore!);
+          _doc.restoreListDefs(_batchListDefsBefore!);
+          _doc.restoreComments(_batchCommentsBefore!);
+          _doc.restoreSuggestions(_batchSuggestionsBefore!);
+          _doc.restoreMeta(_batchDocumentMetaBefore!);
+        });
+      }
+      _clearBatch();
+      _captureBreak = true;
+    }
+  }
+
+  void _clearBatch() {
+    _batchCommitted = false;
+    _batchSelectionBefore = null;
+    _batchBlocksBefore = null;
+    _batchEmbedContentsBefore = null;
+    _batchTemplateContentsBefore = null;
+    _batchListDefsBefore = null;
+    _batchCommentsBefore = null;
+    _batchSuggestionsBefore = null;
+    _batchDocumentMetaBefore = null;
+  }
 
   /// Begin capturing a mutation. Call before the doc transaction.
   void beginCapture({String? coalesceKey, int? timestampMs}) {
@@ -231,14 +311,17 @@ class TwUndoManager {
     );
 
     final previous = _undoStack.isNotEmpty ? _undoStack.last : null;
-    final canMerge = previous != null &&
-        !_captureBreak &&
-        item.coalesceKey != null &&
-        item.coalesceKey != 'command' &&
-        previous.coalesceKey == item.coalesceKey &&
-        item.timestampMs != null &&
-        previous.timestampMs != null &&
-        item.timestampMs! - previous.timestampMs! < defaultCoalesceTimeoutMs;
+    final inOpenBatch = _batchDepth > 0;
+    final canMerge = (inOpenBatch && _batchCommitted && previous != null) ||
+        (previous != null &&
+            !_captureBreak &&
+            item.coalesceKey != null &&
+            item.coalesceKey != 'command' &&
+            previous.coalesceKey == item.coalesceKey &&
+            item.timestampMs != null &&
+            previous.timestampMs != null &&
+            item.timestampMs! - previous.timestampMs! <
+                defaultCoalesceTimeoutMs);
     if (canMerge) {
       previous
         ..blocksAfter = item.blocksAfter
@@ -252,7 +335,35 @@ class TwUndoManager {
       final after = (item.meta[_selKey] as SelectionEntry?)?.after;
       previous.meta[_selKey] = SelectionEntry(before: before, after: after);
     } else {
-      _undoStack.add(item);
+      if (inOpenBatch && _batchBlocksBefore != null) {
+        final batchedItem = StackItem(
+          blocksBefore: _batchBlocksBefore!,
+          blocksAfter: item.blocksAfter,
+          embedContentsBefore: _batchEmbedContentsBefore!,
+          embedContentsAfter: item.embedContentsAfter,
+          templateContentsBefore: _batchTemplateContentsBefore!,
+          templateContentsAfter: item.templateContentsAfter,
+          listDefsBefore: _batchListDefsBefore!,
+          listDefsAfter: item.listDefsAfter,
+          commentsBefore: _batchCommentsBefore!,
+          commentsAfter: item.commentsAfter,
+          suggestionsBefore: _batchSuggestionsBefore!,
+          suggestionsAfter: item.suggestionsAfter,
+          documentMetaBefore: _batchDocumentMetaBefore!,
+          documentMetaAfter: item.documentMetaAfter,
+          origin: item.origin,
+          coalesceKey: item.coalesceKey,
+          timestampMs: item.timestampMs,
+        );
+        batchedItem.meta[_selKey] = SelectionEntry(
+          before: _batchSelectionBefore ?? selectionBefore,
+          after: selectionAfter,
+        );
+        _undoStack.add(batchedItem);
+        _batchCommitted = true;
+      } else {
+        _undoStack.add(item);
+      }
     }
     _redoStack.clear(); // New edit clears redo.
 

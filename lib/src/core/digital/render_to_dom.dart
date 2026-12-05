@@ -6,36 +6,75 @@ import 'package:web/web.dart' as web;
 
 import '../cascade/attr_registry.dart';
 import '../cascade/cascade_pass.dart';
+import '../components/component_definition.dart';
 import '../components/component_registry.dart';
 import '../render/render.dart';
 import '../render/layout_metadata.dart';
 import '../render/render_node.dart';
 import '../state/block_id.dart';
+import '../state/break_suggestions.dart';
 import '../state/state.dart';
 import '../state/suggestions.dart';
+import '../styles/author_color.dart';
 import '../styles/column_config.dart';
 import '../styles/style.dart';
 import '../url_safety.dart';
 import 'computed_style_to_css.dart';
+import '../decorations/decorations.dart';
+import 'decorate_dom.dart' show generatedAttr;
+import 'decorate_dom_web.dart' show decorateBlockElement;
 
 /// Render one styled-tree node to browser DOM.
 ///
 /// Inline text is deliberately wrapped instead of being emitted as a bare
 /// [web.Text] whenever it has visual semantics.  This keeps browser formatting,
 /// copy/paste, and selection traversal in agreement with the cascaded run.
+///
+/// [endMarks] supplies the tracked `¶` (change tracking) of a keyed text block
+/// when its box carries no `metadata.endMark` (see [endMarkLookupFor]); the
+/// mark is drawn as a generated END anchor after the block's content.
+///
+/// [decorations] (view-only, see `decorate_dom_web.dart`) are drawn into each
+/// stamped block once its content is built (requires [stampBlockIds]).
 web.Node? renderNodeToDom(RenderNode node, web.Document document,
-    {bool stampBlockIds = false}) {
+    {bool stampBlockIds = false,
+    EndMarkLookup? endMarks,
+    DecorationSet? decorations}) {
   if (node is TextBox) return _textBoxToDom(node, document);
   if (node is ElementBox) {
-    return _elementBoxToDom(node, document, stampBlockIds);
+    return _elementBoxToDom(
+        node, document, stampBlockIds, endMarks, decorations);
   }
   return null;
+}
+
+/// Draws a stamped block's decorations once its content is built (a no-op
+/// unless [element] is stamped with [box]'s key).
+///
+/// Port of `decorate` from `render-to-dom.ts`.
+void _decorate(
+  web.Element element,
+  ElementBox box,
+  DecorationSet? decorations,
+  web.Document document,
+) {
+  if (decorations == null || decorations.isEmpty) return;
+  if (element.getAttribute('data-block-id') != box.key) return;
+  final blockId = BlockId(box.key);
+  final decos = decorations.forBlock(blockId);
+  // The empty end pieces of a paragraph-boundary suggestion's range are
+  // indexed here too: they style the ¶ glyphs naming it.
+  if (!decos.isEmpty) {
+    decorateBlockElement(element as web.HTMLElement, decos, document);
+  }
 }
 
 web.Node? _elementBoxToDom(
   ElementBox box,
   web.Document document,
   bool stampBlockIds,
+  EndMarkLookup? endMarks,
+  DecorationSet? decorations,
 ) {
   final metadata = box.metadata;
   final display = _displayOf(box);
@@ -56,6 +95,8 @@ web.Node? _elementBoxToDom(
       box.children,
       document,
       _childStamp(stampBlockIds, display, metadata?.embedType != null),
+      endMarks,
+      decorations,
     );
     return fragment;
   }
@@ -136,20 +177,31 @@ web.Node? _elementBoxToDom(
       element.setAttribute('height', '${image.height}');
     }
     element.setAttribute('alt', image.alt ?? '');
+    // Block decorations only (an image has no inline content).
+    _decorate(element, box, decorations, document);
     return element;
   }
-  if (metadata?.horizontalLine == true) return element;
+  if (metadata?.horizontalLine == true) {
+    _decorate(element, box, decorations, document);
+    return element;
+  }
 
   _appendChildren(
     element,
     box.children,
     document,
     _childStamp(stampBlockIds, display, metadata?.embedType != null),
+    endMarks,
+    decorations,
   );
   if (!rendersSectionLayout && columnLayout != null) {
     _spanDirectSectionsAcrossParentColumns(element);
   }
+  _appendEndMark(element, box, document, endMarks);
   _fillEmptyLineHost(element, box, display, document);
+  // After the ¶ anchor and the filler (widgets at (E, len) go before them),
+  // before the generated list marker.
+  _decorate(element, box, decorations, document);
   if (display == 'list-item') {
     _renderListMarker(element, box.computedStyle?.markerText, document);
   }
@@ -1143,18 +1195,197 @@ void _fillEmptyLineHost(
 ) {
   if (!_lineHostDisplays.contains(display)) return;
   if (_hasNestedBlockChild(box) ||
-      element.querySelector('[data-block-id]') != null ||
-      (element.textContent ?? '').isNotEmpty ||
-      element.querySelector('img, [data-inline-embed]') != null) {
+      element.querySelector('[data-block-id]') != null) {
     return;
   }
+  // Generated nodes (a boundary ¶ anchor) are not content: they neither make
+  // the line non-empty nor get dropped.
+  final content = <web.Node>[];
+  for (var i = 0; i < element.childNodes.length; i++) {
+    final child = element.childNodes.item(i);
+    if (child != null && !_isGenerated(child)) content.add(child);
+  }
+  for (final node in content) {
+    // Has text → already has a line box.
+    if ((node.textContent ?? '').isNotEmpty) return;
+    // Replaced / embed content → has a box.
+    if (node.nodeType == web.Node.ELEMENT_NODE) {
+      final el = node as web.Element;
+      if (el.matches('img, [data-inline-embed]') ||
+          el.querySelector('img, [data-inline-embed]') != null) {
+        return;
+      }
+    }
+  }
 
-  while (element.firstChild != null) {
-    element.removeChild(element.firstChild!);
+  // Drop empty styled spans; the filler IS the line box.
+  for (final node in content) {
+    element.removeChild(node);
   }
   final filler = document.createElement('br');
   filler.setAttribute('data-tw-empty-line', '');
+  // AFTER the generated ¶ anchor: the ¶ precedes the filler.
   element.appendChild(filler);
+}
+
+/// Engine-generated, offset-less DOM (the boundary ¶ anchor).
+bool _isGenerated(web.Node node) =>
+    node.nodeType == web.Node.ELEMENT_NODE &&
+    (node as web.Element).hasAttribute(generatedAttr);
+
+/// Attribute listing the suggestion ids a generated ¶ names (space-separated).
+const String suggestionIdAttr = 'data-tw-suggestion-id';
+
+/// Attribute on every generated END anchor (a tracked ¶, a selected-¶
+/// indicator).
+///
+/// Port of `END_ANCHOR_ATTR` from `render-to-dom.ts`.
+const String endAnchorAttr = 'data-tw-end-anchor';
+
+/// The label of a section-end item (Word: "Section Break"; print draws the
+/// same words).
+const String sectionBreakLabel = 'Section Break';
+
+/// Supplies the tracked ¶ of the block keyed [blockKey] (its `data-block-id`),
+/// or null when it has none.
+typedef EndMarkLookup = BoundaryMarkMetadata? Function(String blockKey);
+
+/// The render-side kind name of a tracked ¶ (`BoundaryMarkKind` in
+/// `break-suggestions.ts`), stamped as `data-tw-break-kind`.
+String boundaryMarkKindName(BoundaryMarkKind kind) => switch (kind) {
+      BoundaryMarkKind.split => 'split',
+      BoundaryMarkKind.join => 'join',
+      BoundaryMarkKind.splitAndJoin => 'split+join',
+      BoundaryMarkKind.sectionJoin => 'section-join',
+      BoundaryMarkKind.sectionInsert => 'section-insert',
+      BoundaryMarkKind.sectionInsertAndSectionJoin =>
+        'section-insert+section-join',
+    };
+
+/// The tracked ¶ metadata of text block [blockId] — kind, the author colour of
+/// its first suggestion (null when that record is gone) and its suggestion ids
+/// — or null when the block has no live tracked ¶.
+///
+/// Port of `markMetadata(document, endMarkOf(document, blockId))` from
+/// `render-core.ts`.
+BoundaryMarkMetadata? boundaryMarkMetadataOf(State state, BlockId blockId) {
+  final mark = endMarkOf(state, blockId);
+  if (mark == null) return null;
+  final first = mark.suggestionIds.isEmpty ? null : mark.suggestionIds.first;
+  final record = first == null ? null : readSuggestionRecord(state.doc, first);
+  return BoundaryMarkMetadata(
+    kind: boundaryMarkKindName(mark.kind),
+    color: record == null ? null : authorColorOf(record.author),
+    suggestionIds:
+        List<String>.unmodifiable(mark.suggestionIds.map((id) => id.value)),
+  );
+}
+
+/// The digital backend's [EndMarkLookup] over [state]: the render tree does
+/// not stamp `endMark` on block boxes, so the DOM renderer derives each keyed
+/// text block's tracked ¶ from the document itself. Only the literal
+/// "suggesting" view shows tracked ¶s (as `render-core.ts`); an atomic leaf
+/// never carries one.
+EndMarkLookup? endMarkLookupFor(
+  State state,
+  ComponentRegistry components, {
+  SuggestionView suggestionView = SuggestionView.suggesting,
+}) {
+  if (suggestionView != SuggestionView.suggesting) return null;
+  return (String blockKey) {
+    if (blockKey.isEmpty) return null;
+    final blockId = BlockId(blockKey);
+    final block = resolveBlock(state, blockId)?.block;
+    if (block == null || block.inlineContent == null) return null;
+    final def = components.get(block.type);
+    if (def is LeafComponentDefinition && def.leafShape == 'atomic') {
+      return null;
+    }
+    return boundaryMarkMetadataOf(state, blockId);
+  };
+}
+
+/// Draws a text block's tracked ¶ (`metadata.endMark`, change tracking — the
+/// block's OWN paragraph mark at (block, len); a `section-*` kind is a
+/// section-end item, drawn as Word's "Section Break" label) the way list
+/// markers are drawn: a zero-size, non-editable, `aria-hidden` END anchor
+/// appended after the content (see [createEndAnchor]). In an empty block it
+/// precedes the filler `<br>` (see [_fillEmptyLineHost]). The selection bridge
+/// skips generated nodes.
+void _appendEndMark(
+  web.Element element,
+  ElementBox box,
+  web.Document document,
+  EndMarkLookup? endMarks,
+) {
+  var mark = box.metadata?.endMark;
+  if (mark == null && endMarks != null) {
+    final key = element.getAttribute('data-block-id');
+    if (key != null) mark = endMarks(key);
+  }
+  if (mark != null) element.appendChild(_endMarkAnchor(mark, document));
+}
+
+web.HTMLElement _endMarkAnchor(
+  BoundaryMarkMetadata mark,
+  web.Document document,
+) {
+  final label = mark.kind.startsWith('section') ? sectionBreakLabel : '\u00b6';
+  final color = mark.color;
+  final anchor = createEndAnchor(
+    document,
+    'tw-break-mark',
+    'tw-break-mark-glyph',
+    label,
+    'text-decoration-line: ${_breakDecorationLine(mark.kind)}'
+        '${color != null ? '; color: $color' : ''}',
+  );
+  anchor.setAttribute('data-tw-break-kind', mark.kind);
+  anchor.setAttribute(suggestionIdAttr, mark.suggestionIds.join(' '));
+  return anchor;
+}
+
+/// `text-decoration-line` for a tracked ¶ kind: insert / split → underline,
+/// join → strike.
+String _breakDecorationLine(String kind) {
+  final lines = [
+    if (RegExp('split|insert').hasMatch(kind)) 'underline',
+    if (kind.contains('join')) 'line-through',
+  ];
+  return lines.isEmpty ? 'none' : lines.join(' ');
+}
+
+/// A generated END anchor (a hanging ¶): a zero-size, non-editable,
+/// `aria-hidden` inline span (`position: relative`) holding an absolutely
+/// positioned glyph that starts at the caret position after the content, so it
+/// never takes line space, wraps, or carries the caret. Its glyph is clipped at
+/// a table cell's border box by `cell_clip.dart`.
+///
+/// Port of `endAnchor` from `render-to-dom.ts`.
+web.HTMLElement createEndAnchor(
+  web.Document doc,
+  String anchorClass,
+  String glyphClass,
+  String text,
+  String glyphStyle,
+) {
+  final anchor = doc.createElement('span') as web.HTMLElement;
+  anchor.setAttribute(generatedAttr, '');
+  anchor.setAttribute(endAnchorAttr, '');
+  anchor.setAttribute('class', anchorClass);
+  anchor.setAttribute('aria-hidden', 'true');
+  anchor.setAttribute('contenteditable', 'false');
+  anchor.setAttribute('style', 'position: relative; display: inline; width: 0');
+  final glyph = doc.createElement('span');
+  glyph.setAttribute('class', glyphClass);
+  glyph.setAttribute(
+    'style',
+    'position: absolute; inset-inline-start: 0; inset-block-start: 0; '
+        'white-space: nowrap; user-select: none; $glyphStyle',
+  );
+  glyph.appendChild(doc.createTextNode(text));
+  anchor.appendChild(glyph);
+  return anchor;
 }
 
 bool _hasNestedBlockChild(ElementBox box) {
@@ -1213,6 +1444,8 @@ void _appendChildren(
   List<RenderNode> children,
   web.Document document,
   bool stampBlockIds,
+  EndMarkLookup? endMarks,
+  DecorationSet? decorations,
 ) {
   final stack = <_OpenList>[];
 
@@ -1224,6 +1457,8 @@ void _appendChildren(
         child,
         document,
         stampBlockIds: stampBlockIds,
+        endMarks: endMarks,
+        decorations: decorations,
       );
       if (childNode != null) parent.appendChild(childNode);
       continue;
@@ -1256,6 +1491,8 @@ void _appendChildren(
       child,
       document,
       stampBlockIds: stampBlockIds,
+      endMarks: endMarks,
+      decorations: decorations,
     );
     if (childNode == null) continue;
     final openList = stack[level];
@@ -1333,6 +1570,7 @@ web.Element renderDocumentToDom(
   web.Document document, {
   SuggestionView suggestionView = SuggestionView.suggesting,
   Map<BlockId, int>? pageNumbers,
+  DecorationSet? decorations,
 }) {
   // Use the caller-provided registry for inline runs as well as preserving the
   // public rendering API's default registry for callers that do not inject one.
@@ -1343,7 +1581,14 @@ web.Element renderDocumentToDom(
     suggestionView: suggestionView,
     pageNumbers: pageNumbers,
   ).root);
-  final node = renderNodeToDom(root, document, stampBlockIds: true);
+  final node = renderNodeToDom(
+    root,
+    document,
+    stampBlockIds: true,
+    endMarks:
+        endMarkLookupFor(state, components, suggestionView: suggestionView),
+    decorations: decorations,
+  );
   if (node != null && node.nodeType == web.Node.ELEMENT_NODE) {
     return node as web.Element;
   }
@@ -1366,6 +1611,7 @@ web.Element renderTemplateBodyToDom(
   Map<BlockId, int>? pageNumbers,
   int pageNumber = 1,
   int pageCount = 1,
+  DecorationSet? decorations,
 }) {
   final root = cascadePass(renderTemplateBody(
     state,
@@ -1377,7 +1623,14 @@ web.Element renderTemplateBodyToDom(
     pageNumber: pageNumber,
     pageCount: pageCount,
   ).root);
-  final node = renderNodeToDom(root, document, stampBlockIds: true);
+  final node = renderNodeToDom(
+    root,
+    document,
+    stampBlockIds: true,
+    endMarks:
+        endMarkLookupFor(state, components, suggestionView: suggestionView),
+    decorations: decorations,
+  );
   if (node != null && node.nodeType == web.Node.ELEMENT_NODE) {
     return node as web.Element;
   }

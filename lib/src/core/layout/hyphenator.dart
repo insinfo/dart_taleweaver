@@ -20,3 +20,8 @@ class MockHyphenator implements Hyphenator {
     return [for (var i = every; i < word.length; i += every) i];
   }
 }
+
+/// Factory alias matching the reference `createMockHyphenator(opts)`.
+Hyphenator createMockHyphenator(
+        {int every = 3, String? language, int floor = 1}) =>
+    MockHyphenator(every: every, language: language, floor: floor);

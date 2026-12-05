@@ -17,6 +17,7 @@ import 'package:taleweaver/src/core/state/ops/insert_page_field.dart';
 import 'package:taleweaver/src/core/state/block_id.dart';
 import 'package:taleweaver/src/core/state/state.dart';
 import 'package:taleweaver/src/core/styles/length.dart';
+import 'package:taleweaver/src/core/styles/style.dart';
 
 void main() {
   test('renderState builds document and paragraph render nodes', () {
@@ -219,12 +220,50 @@ void main() {
       pageNumber: 4,
       pageCount: 12,
     ).root as ElementBox;
-    final text =
-        ((output.children.single as ElementBox).children.single as TextBox);
-    expect(text.text, 'IV');
+    // The field is ONE inline-block atom (one cursor stop) holding the
+    // resolved value — never a bare multi-character TextBox.
+    final atom =
+        (output.children.single as ElementBox).children.single as ElementBox;
+    expect(atom.key, endsWith('/inline/0'));
+    expect(atom.style.display, Display.inlineBlock);
+    expect(atom.metadata?.embedType, 'page-field');
+    expect(atom.metadata?.fieldKind, 'page-number');
+    expect(atom.metadata?.numberStyle, 'upper-roman');
+    expect((atom.children.single as TextBox).text, 'IV');
   });
 
-  test('renderState resolves cross-reference embeds into text boxes', () {
+  test(
+      'renderTemplateBody renders a page-field placeholder atom without a page',
+      () {
+    var state = createEmptyDocument();
+    final root = getBlock(state, state.rootId)!;
+    final inserted = insertTemplateBody(
+      state,
+      InsertTemplateBodyArgs(region: 'footer', sectionBlockId: root.id),
+      createTestAllocator('template-page-field-placeholder'),
+    );
+    state = inserted.state;
+    state = insertPageField(
+      state,
+      Position(blockId: inserted.firstParagraphId, offset: 0),
+      'page-count',
+    ).state;
+    final output = renderTemplateBody(
+      state,
+      inserted.bodyRootId,
+      createDefaultComponentRegistry(),
+    ).root as ElementBox;
+    final atom =
+        (output.children.single as ElementBox).children.single as ElementBox;
+    expect(atom.style.display, Display.inlineBlock);
+    expect(atom.metadata?.embedType, 'page-field');
+    expect(atom.metadata?.fieldKind, 'page-count');
+    expect(atom.metadata?.numberStyle, 'decimal');
+    expect((atom.children.single as TextBox).text, '00');
+  });
+
+  test('renderState resolves cross-reference embeds into one inline-block atom',
+      () {
     var state = createEmptyDocument();
     final paragraph = getBlock(state, state.rootId)!.firstChildId!;
     state = insertText(
@@ -246,7 +285,10 @@ void main() {
       pageNumbers: {paragraph: 2},
     ).root as ElementBox;
     final children = (root.children.single as ElementBox).children;
-    expect(children.first, isA<TextBox>());
-    expect((children.first as TextBox).text, '3');
+    final atom = children.first as ElementBox;
+    expect(atom.style.display, Display.inlineBlock);
+    expect(atom.metadata?.embedType, 'cross-reference');
+    expect(atom.metadata?.refMode, 'page');
+    expect((atom.children.single as TextBox).text, '3');
   });
 }

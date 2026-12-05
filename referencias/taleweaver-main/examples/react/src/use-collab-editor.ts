@@ -1,49 +1,30 @@
 /**
  * A collaboration-aware editor hook for the example app's "Collaboration" tab.
  *
- * Two `useCollabEditor` instances bind to ONE shared `Y.Doc` (each receives the
- * SAME seed `State` — a `State` wraps a doc, so both panes edit the same CRDT)
- * and stay in sync WITHOUT any network transport — purely through the engine's
- * in-process collab seams:
- *
- *  - **Origin-tagged dispatch.** Every edit this pane makes runs inside
- *    `runWithTransactionOrigin(selfOrigin, …)`, so the underlying Y.Doc
- *    transaction is stamped with this pane's origin. That lets the OTHER pane's
- *    observer recognize the edit as foreign, and lets THIS pane's observer
- *    filter its own edits out.
- *  - **Foreign-change observe → reconcile.** `subscribeForeignChanges` fires
- *    with the peer's dirty block ids; `reconcileForeignChange` mints the next
- *    local `EditorState` (cache-invalidated for those blocks, unchanged blocks
- *    reference-equal) which flows into the pane's controller via the normal
- *    `update(editorState)` path.
- *  - **Undo isolation.** Each pane's `History` tracks only its own origin, so
- *    Ctrl+Z in pane A never rolls back pane B's edits.
+ * Each pane is a separate peer: its own `Document` over its own `Y.Doc`, kept in sync
+ * with the other pane by exchanging Yjs updates (`Y.applyUpdate`) — exactly what a
+ * network provider does. The engine handles the rest: the print controller sees a
+ * peer's update land in its Y.Doc (a non-local transaction) and dispatches
+ * `APPLY_FOREIGN_CHANGE` to this pane's editor, whose reducer arm reconciles it and
+ * REBASES this pane's selection; decorations / anchors / the mapping log advance in the
+ * controller's render that follows. Undo stays per peer (each History only sees its own
+ * doc's local edits).
  *
  * Example-app only — must not be promoted to packages/react (it duplicates
- * config/geometry creation deliberately, like use-perf-editor). The deferred
- * rough edge (documented, not a bug): a peer editing the SAME block your caret
- * sits in can drift the caret — selection rebasing (Yjs RelativePosition) is a
- * separate future feature.
+ * config/geometry creation deliberately, like use-perf-editor).
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
   createDefaultComponentRegistry,
   createDefaultAttrRegistry,
-  reduceEditor,
-  createEditorStateFromState,
-  initialSelectionForState,
-  runWithTransactionOrigin,
-  subscribeForeignChanges,
-  reconcileForeignChange,
   type EditorAction,
-  type EditorState,
+  type Editor,
   type EditorConfig,
   type PageConfig,
-  type State,
+  type Document,
   type TextShaper,
-  type Hyphenator,
-} from "@taleweaver/core";
-import { createCanvasShaper, createLiangHyphenator } from "@taleweaver/print";
+  type Hyphenator, createEditor } from "@taleweaver/core";
+import { createCanvasShaper, createLiangHyphenator, browserHtmlParser } from "@taleweaver/print";
 import { EN_US_PATTERN_SET } from "@taleweaver/hyphenation-en-us";
 
 const DEFAULT_WIDTH = 600;
@@ -60,6 +41,10 @@ function createConfig(): EditorConfig {
     componentRegistry: createDefaultComponentRegistry(),
     attrRegistry: createDefaultAttrRegistry(),
     containerWidth: DEFAULT_WIDTH,
+    pageConfig: PAGE_CONFIG,
+    // Inject the DOM HTML parser so handlePaste can decode text/html (rich paste).
+    // Without it, core silently falls back to the plain-text path.
+    htmlParser: browserHtmlParser,
   };
 }
 
@@ -72,20 +57,19 @@ function createGeometry(): { measurer: TextShaper; hyphenator: Hyphenator } {
 }
 
 export interface UseCollabEditorResult {
-  editorState: EditorState;
+  editor: Editor;
   dispatch: React.Dispatch<EditorAction>;
   containerRef: React.RefObject<HTMLDivElement | null>;
   measurer: TextShaper;
   hyphenator: Hyphenator;
-  pageConfig: PageConfig;
   focus: () => void;
 }
 
 /**
- * Bind one editing pane to the `sharedDoc` (a seed `State` over the shared
+ * Bind one editing pane to the `sharedDoc` (a seed `Document` over the shared
  * Y.Doc). `selfOrigin` is this pane's stable peer identity (e.g. "peer-a").
  */
-export function useCollabEditor(sharedDoc: State, selfOrigin: string): UseCollabEditorResult {
+export function useCollabEditor(peerDoc: Document): UseCollabEditorResult {
   const configRef = useRef<EditorConfig | null>(null);
   if (configRef.current === null) {
     configRef.current = createConfig();
@@ -98,41 +82,15 @@ export function useCollabEditor(sharedDoc: State, selfOrigin: string): UseCollab
   }
   const geometry = geometryRef.current;
 
-  const [editorState, setEditorState] = useState<EditorState>(() =>
-    // Build with this peer's origin so its History's UndoManager tracks ONLY its
-    // own edits (undo isolation, E4b) — no default-History-then-replace dance.
-    createEditorStateFromState(sharedDoc, initialSelectionForState(sharedDoc), config, selfOrigin),
+  // This pane's ONE editor over its peer document. It changes in place — local edits
+  // and the peer changes the print controller dispatches the moment they land alike.
+  const [editor] = useState<Editor>(() =>
+    createEditor(config, { document: peerDoc }),
   );
-
-  // Always-current state ref so the dispatch closure reads the latest without
-  // re-creating itself, and so the foreign-change observer (installed once)
-  // reconciles against the live state.
-  const latestState = useRef(editorState);
-  latestState.current = editorState;
-
-  // Origin-tagged dispatch: stamp every edit's Y.Doc transaction with this
-  // pane's origin. Computed OUTSIDE a setState updater (in the event handler)
-  // so the synchronous foreign-change observer it triggers on the other pane
-  // runs as a normal event-time setState, not nested inside a React updater.
-  const dispatch = useCallback<React.Dispatch<EditorAction>>(
-    (action) => {
-      const next = runWithTransactionOrigin(selfOrigin, () =>
-        reduceEditor(latestState.current, action, config),
-      );
-      setEditorState(next);
-    },
-    [config, selfOrigin],
-  );
-
-  // Observe the shared doc for the OTHER pane's edits and reconcile them in.
-  // The observer attaches to the doc (stable across freshState swaps), so a
-  // single subscription for the pane's lifetime is correct.
-  useEffect(() => {
-    const unsub = subscribeForeignChanges(sharedDoc, selfOrigin, (dirtyIds) => {
-      setEditorState((prev) => reconcileForeignChange(prev, dirtyIds));
-    });
-    return unsub;
-  }, [sharedDoc, selfOrigin]);
+  // Re-render after every dispatch (the controller subscribes on its own).
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => editor.subscribe(rerender), [editor]);
+  const dispatch = useCallback<React.Dispatch<EditorAction>>((action) => editor.dispatch(action), [editor]);
 
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -157,12 +115,11 @@ export function useCollabEditor(sharedDoc: State, selfOrigin: string): UseCollab
   }, []);
 
   return {
-    editorState,
+    editor,
     dispatch,
     containerRef,
     measurer: geometry.measurer,
     hyphenator: geometry.hyphenator,
-    pageConfig: PAGE_CONFIG,
     focus,
   };
 }

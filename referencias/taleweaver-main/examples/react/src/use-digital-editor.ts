@@ -1,24 +1,30 @@
 /**
  * Example-local hook that mounts the `@taleweaver/digital` interactive editing
  * controller (contenteditable, browser-flowed DOM — NO print geometry) into a
- * ref'd container and mirrors its `editorState` into React so the toolbar/menu
- * can bind to it. Counterpart to `usePerfEditor` (the print/canvas backend); the
- * tab-bar swaps between the two, handing the live `State` off on switch.
+ * ref'd container over an editor the hook owns, and re-renders React after every
+ * dispatch so the toolbar/menu can bind to it. Counterpart to `usePerfEditor` (the print/canvas backend); the
+ * tab-bar swaps between the two, handing the live `Document` off on switch.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
   createDefaultComponentRegistry,
-  createDefaultAttrRegistry,
-  createEditorStateFromState,
-  createInitialEditorState,
-  initialSelectionForState,
+  createEditor,
   type EditorAction,
   type EditorConfig,
-  type EditorState,
+  type EditorExtensions,
+  type Editor,
   type PageConfig,
-  type State,
+  type Document,
 } from "@taleweaver/core";
-import { createDigitalController, type DigitalController } from "@taleweaver/digital";
+import {
+  browserHtmlParser,
+  createDigitalController,
+  type DigitalController,
+  type DecorationPointerEvent,
+} from "@taleweaver/digital";
+import type { Anchor, Decoration, FindStatus, Position, Proposal, ProposeResult, SuggestionGroupStyle } from "@taleweaver/core";
+import type { FindHandle } from "./components/find-bar";
+import { createDemoAttrRegistry } from "./components/mentions";
 
 const PAGE_CONFIG: PageConfig = {
   pageInlineSize: 816,
@@ -28,23 +34,39 @@ const PAGE_CONFIG: PageConfig = {
 };
 
 export interface UseDigitalEditorResult {
-  editorState: EditorState;
+  editor: Editor;
   dispatch: React.Dispatch<EditorAction>;
   containerRef: React.RefObject<HTMLDivElement | null>;
   focus: () => void;
-  /** The live core `State` — read at a tab-bar switch to hand off the document. */
-  getState: () => State;
+  /** The live core `Document` — read at a tab-bar switch to hand off the document. */
+  getDocument: () => Document;
+  /** Replace the host decoration layer (view-only; mapped through edits). */
+  setDecorations: (decorations: readonly Decoration[], basedOn?: Document) => void;
+  /** Find / replace, same surface as the print `EditorViewHandle` (drives the shared find bar). */
+  findHandle: FindHandle;
+  /** Anchor a range that follows every later edit (the async-check demo). */
+  createAnchor: (from: Position, to: Position) => Anchor | null;
+  /** Offer a proposal as one suggestion group (the suggest-edit demo). */
+  propose: (proposal: Proposal, options?: { readonly basedOn?: Document }) => Promise<ProposeResult>;
+  /** Live per-group suggestion styling (the suggest-edit demo). */
+  setSuggestionStyles: (styleOf: SuggestionGroupStyle | null) => void;
 }
 
-export function useDigitalEditor(initialState?: State): UseDigitalEditorResult {
+export function useDigitalEditor(
+  initialDocument?: Document,
+  onDecorationPointer?: (event: DecorationPointerEvent) => void,
+  extensions?: EditorExtensions,
+): UseDigitalEditorResult {
   // Registries + config built once (stable across renders).
   const configRef = useRef<EditorConfig | null>(null);
   if (configRef.current === null) {
     configRef.current = {
       componentRegistry: createDefaultComponentRegistry(),
-      attrRegistry: createDefaultAttrRegistry(),
+      attrRegistry: createDemoAttrRegistry(), // built-ins + the demo `mention` mark
+      ...(extensions !== undefined ? { extensions } : {}),
       containerWidth: 816,
       pageConfig: PAGE_CONFIG,
+      htmlParser: browserHtmlParser, // rich paste decodes text/html
     };
   }
   const config = configRef.current;
@@ -52,40 +74,35 @@ export function useDigitalEditor(initialState?: State): UseDigitalEditorResult {
   const containerRef = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<DigitalController | null>(null);
 
-  // Seed React state synchronously (so the toolbar has a non-null state before the
-  // mount effect runs); the controller pushes subsequent transitions via onChange.
-  const [editorState, setEditorState] = useState<EditorState>(() =>
-    initialState !== undefined
-      ? createEditorStateFromState(initialState, initialSelectionForState(initialState), config)
-      : createInitialEditorState(config),
+  // The ONE editor, built at once (so the toolbar has it before the mount effect runs).
+  // `initialDocument` is a mount-time seed only (the tab-bar remounts on switch via a
+  // `key`, so a fresh hook instance picks up the new seed).
+  const [editor] = useState<Editor>(() =>
+    initialDocument !== undefined
+      ? createEditor(config, { document: initialDocument })
+      : createEditor(config),
   );
-
-  // `initialState` is a mount-time seed only (the tab-bar remounts on switch via a
-  // `key`, so a fresh hook instance picks up the new seed). Holding it in a ref keeps
-  // the mount effect's dependency array empty without lying to the linter.
-  const seedRef = useRef(initialState);
+  // It changes in place: re-render after every dispatch (the controller subscribes too).
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => editor.subscribe(rerender), [editor]);
+  // Latest pointer callback, read through a ref so the mount effect stays one-shot.
+  const pointerRef = useRef(onDecorationPointer);
+  pointerRef.current = onDecorationPointer;
 
   useEffect(() => {
     const el = containerRef.current;
     if (el === null) return;
     const controller = createDigitalController({
       container: el,
-      componentRegistry: config.componentRegistry,
-      attrRegistry: config.attrRegistry,
-      pageConfig: PAGE_CONFIG,
-      initialState: seedRef.current,
-      onChange: setEditorState,
+      editor,
+      onDecorationPointer: (event) => pointerRef.current?.(event),
     });
     controllerRef.current = controller;
-    // No initial setEditorState here: the `useState` initializer already seeded the
-    // same content (both call createEditorStateFromState/createInitialEditorState the
-    // same way), so a second set would only force a redundant render. Future
-    // transitions arrive via the controller's `onChange` → setEditorState.
     return () => {
       controller.destroy();
       controllerRef.current = null;
     };
-  }, [config]);
+  }, [editor]);
 
   const dispatch = useCallback<React.Dispatch<EditorAction>>((action) => {
     controllerRef.current?.dispatch(action);
@@ -93,15 +110,42 @@ export function useDigitalEditor(initialState?: State): UseDigitalEditorResult {
   const focus = useCallback(() => {
     controllerRef.current?.focus();
   }, []);
-  // Stable getter: the live arm reads the always-current controller `editorState`,
-  // so this never needs to depend on React `editorState` — keeping it stable avoids
-  // re-registering the tab-bar hand-off getter on every keystroke. The `editorState`
-  // fallback (first-render seed) is only reached before the controller mounts.
-  const initialStateRef = useRef(editorState);
-  const getState = useCallback(
-    () => controllerRef.current?.editorState.state ?? initialStateRef.current.state,
+  // Stable getter (the editor never changes identity): the tab-bar hand-off reads the
+  // live document.
+  const getDocument = useCallback(() => editor.document, [editor]);
+
+  const setDecorations = useCallback((decorations: readonly Decoration[], basedOn?: Document) => {
+    controllerRef.current?.setDecorations(decorations, basedOn);
+  }, []);
+
+  const findHandle = useMemo<FindHandle>(() => {
+    const none: FindStatus = { total: 0, activeIndex: -1 };
+    return {
+      findStart: (query, options) => controllerRef.current?.findStart(query, options) ?? none,
+      findNext: () => controllerRef.current?.findNext() ?? none,
+      findPrev: () => controllerRef.current?.findPrev() ?? none,
+      findClose: () => controllerRef.current?.findClose(),
+      findStatus: () => controllerRef.current?.findStatus() ?? none,
+      replaceActive: (r) => controllerRef.current?.replaceActive(r) ?? none,
+      replaceAll: (r) => controllerRef.current?.replaceAll(r) ?? none,
+    };
+  }, []);
+
+  const createAnchor = useCallback(
+    (from: Position, to: Position) => controllerRef.current?.createAnchor(from, to) ?? null,
     [],
   );
 
-  return { editorState, dispatch, containerRef, focus, getState };
+  const propose = useCallback(
+    (proposal: Proposal, options?: { readonly basedOn?: Document }): Promise<ProposeResult> =>
+      controllerRef.current?.propose(proposal, options) ??
+      Promise.resolve({ ok: false, reason: "rejected", problem: { kind: "invalid", message: "not mounted" } }),
+    [],
+  );
+
+  const setSuggestionStyles = useCallback((styleOf: SuggestionGroupStyle | null) => {
+    controllerRef.current?.setSuggestionStyles(styleOf);
+  }, []);
+
+  return { editor, dispatch, containerRef, focus, getDocument, setDecorations, findHandle, createAnchor, propose, setSuggestionStyles };
 }

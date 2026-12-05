@@ -1,207 +1,144 @@
-import type { EditorState, EditorConfig } from "../editor-state";
-import { resolveBlock, createPosition, createSpan, mergeAdjacentBlocks, markBlockJoinSuggestion, mergeSectionWithPrevious, inlineContentLength } from "../../state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
+import { expandSpanOverAtomicMarks } from "../atomic-marks";
+import { resolveBlock, getBlock, spanStart, clipSpanToText, removeBlock, lastLeafBlock, createPosition, createSpan, mergeAdjacentBlocks, deleteSectionBreak, inlineContentLength } from "../../state";
+import type { Block } from "../../state";
+import { caretEdit } from "./helpers/caret-edit";
+import { suggestMarkDeletion } from "./helpers/suggest-mark-deletion";
+import { blockBefore } from "../../cursor/paragraph-mark";
 import { moveByCharacter } from "../../cursor/cursor-ops";
 import { isCollapsed } from "../../cursor/selection";
-import { rebuildTrees } from "./helpers";
-import { isCrossContextSelection, expandedSpanCollapsePoint } from "./selection-guards";
-import { handleListIndent } from "./list-indent";
-import { listLevelOf, unlistBlock } from "./list-edits";
-import { deleteAdjacentAtomicLeaf } from "./atomic-edits";
-import { deleteObjectSelection } from "./object-edits";
+import { isCrossContextSelection } from "./helpers/is-cross-context-selection";
+import { expandedSpanCollapsePoint } from "./helpers/expanded-span-collapse-point";
+import { shiftListLevel } from "./helpers/shift-list-level";
+import { listLevelOf } from "./helpers/list-level-of";
+import { unlistBlock } from "./helpers/unlist-block";
+import { deleteAdjacentAtomicLeaf } from "./helpers/delete-adjacent-atomic-leaf";
+import { deleteObjectSelection } from "./helpers/delete-object-selection";
 import { isObjectSelection } from "../../cursor/object-selection";
-import { deleteRangeOrSuggest, suggestionInputForBlock } from "./suggestion-mode";
+import { deleteRangeOrSuggest } from "./helpers/delete-range-or-suggest";
+import { suggestionInputForBlock } from "./helpers/suggestion-input-for-block";
+import { isSuggestingInBlock } from "./helpers/is-suggesting-in-block";
 
-export function handleDeleteBackward(
-  editor: EditorState,
-  config: EditorConfig,
-): EditorState {
+export function handleDeleteBackward(editor: Editor): Edit | null {
+  const { config } = editor;
   const { selection } = editor;
 
   // Object selection: remove the selected image as a unit — a hard `removeBlock`
   // in BOTH direct and suggesting mode (matching deleteAdjacentAtomicLeaf, which
   // has no suggesting branch — whole-block deletion-as-suggestion does not exist
-  // for any atomic block; a pre-existing change-tracking gap, NOT this slice's
-  // concern).
-  const objId = isObjectSelection(editor.state, selection, config.componentRegistry);
-  if (objId !== null) return deleteObjectSelection(editor, config, objId);
+  // for any atomic block; a pre-existing change-tracking gap, not specific to object deletion).
+  const objId = isObjectSelection(editor.document, selection, config.componentRegistry);
+  if (objId !== null) return deleteObjectSelection(editor, objId);
 
   // Non-collapsed: delete range. Cursor goes to spanStart.
   if (!isCollapsed(selection)) {
-    // C.2c §6: cross-CONTEXT selection refusal (see isCrossContextSelection).
-    if (isCrossContextSelection(editor.state, selection)) return editor;
+    // Cross-CONTEXT selection refusal (see isCrossContextSelection).
+    if (isCrossContextSelection(editor.document, selection)) return null;
     // Deletable-span guard + collapse point (see expandedSpanCollapsePoint):
     // refuses an unresolvable or cross-parent span.
-    const start = expandedSpanCollapsePoint(editor.state, selection);
-    if (start === null) return editor;
-    const result = deleteRangeOrSuggest(editor.state, selection, config);
-    if (result.state === editor.state) return editor;
-    const newCursor = createPosition(start.blockId, start.offset);
+    const start = expandedSpanCollapsePoint(editor.document, selection);
+    if (start === null) return null;
+    const result = deleteRangeOrSuggest(editor, selection);
+    // A suggesting soft-delete keeps the text (struck): the caret goes to the start of
+    // the span's text (a covered object stays — `clipSpanToText`).
+    const at = isSuggestingInBlock(editor, spanStart(editor.document, selection).blockId)
+      ? clipSpanToText(editor.document, selection).anchor
+      : start;
+    const newCursor = createPosition(at.blockId, at.offset);
     const newSelection = createSpan(newCursor, newCursor);
-    editor.history.commit(result, {
-      before: selection,
-      after: newSelection,
-    });
-    return rebuildTrees(
-      { ...editor, state: result.state, selection: newSelection },
-      editor,
-      config,
-      result.dirtyIds,
-    );
+    // Suggesting mode over an already-struck selection: a caret-only outcome.
+    if (result.document === editor.document) return { selection: newSelection };
+    return { change: result, selection: newSelection };
   }
 
   const pos = selection.focus;
 
-  // Mid-block: delete one grapheme cluster going backward.
-  if (pos.offset > 0) {
-    const prev = moveByCharacter(editor.state, pos, "backward");
-    if (prev.blockId !== pos.blockId) return editor;
-    if (prev.offset === pos.offset) return editor;
-    const span = createSpan(prev, pos);
-    const result = deleteRangeOrSuggest(editor.state, span, config);
-    if (result.state === editor.state) return editor;
-    const newCursor = createPosition(prev.blockId, prev.offset);
+  // Mid-block: delete one grapheme cluster going backward. Only markers before the
+  // caret (not caret stops) → `prev` is in the previous block: the ¶ path below.
+  const prev = pos.offset > 0 ? moveByCharacter(editor.document, pos, "backward") : null;
+  if (prev !== null && prev.blockId === pos.blockId) {
+    if (prev.offset === pos.offset) return null;
+    // A character of an atomic mark deletes the whole mark.
+    const span = expandSpanOverAtomicMarks(editor.document, createSpan(prev, pos));
+    const result = deleteRangeOrSuggest(editor, span);
+    const newCursor = createPosition(span.anchor.blockId, span.anchor.offset);
     const newSelection = createSpan(newCursor, newCursor);
-    editor.history.commit(result, {
-      before: selection,
-      after: newSelection,
-    });
-    return rebuildTrees(
-      { ...editor, state: result.state, selection: newSelection },
-      editor,
-      config,
-      result.dirtyIds,
-    );
+    // Suggesting mode over an already-struck character (any author): nothing is
+    // written; the caret moves across it (no history entry).
+    if (result.document === editor.document) return { selection: newSelection };
+    return { change: result, selection: newSelection };
   }
 
-  // pos.offset === 0: cross-block backspace.
-  const currentBlock = resolveBlock(editor.state, pos.blockId)?.block ?? null;
-  if (currentBlock === null) return editor;
+  // The caret is at the block's first caret position: cross-block backspace.
+  const currentBlock = resolveBlock(editor.document, pos.blockId)?.block ?? null;
+  if (currentBlock === null) return null;
 
   // Backspace at the START of a list-item (Google Docs): a nested item (level>0)
   // outdents one level; a top-level item (level 0) drops its list formatting and
   // becomes a plain paragraph — rather than merging into the previous block.
   if (currentBlock.type === "list-item") {
     return listLevelOf(currentBlock) > 0
-      ? handleListIndent(editor, -1, config)
-      : unlistBlock(editor, currentBlock, config);
+      ? shiftListLevel(editor, -1)
+      : unlistBlock(editor, currentBlock);
   }
 
-  // Backspace at the start of a block whose immediately-preceding sibling is an
-  // atomic-leaf (image / horizontal-line): delete that atomic object as a unit
-  // (Google Docs). moveByCharacter skips atomic blocks (no inlineContent), so
-  // without this the merge path no-ops and the object can't be removed.
-  const atomicDeleted = deleteAdjacentAtomicLeaf(
-    editor,
-    config,
-    currentBlock,
-    "backward",
-    pos,
-  );
-  if (atomicDeleted !== null) return atomicDeleted;
+  // Backspace at (N, 0) removes the ¶ before N — the unit
+  // before N's first caret position (its previous sibling's ¶, or across a doc-root
+  // section boundary the previous section's section-end item).
+  const before = blockBefore(editor.document, currentBlock);
+  if (before === null) return null; // a flow's first caret position: no-op
+  const prevBlock = before.block;
+  const prevLen = prevBlock.inlineContent === null ? 0 : inlineContentLength(prevBlock.inlineContent);
 
-  const prevPos = moveByCharacter(editor.state, pos, "backward");
-  if (prevPos.blockId === pos.blockId) {
-    // moveByCharacter returned same position (at start of doc, or no
-    // prev content block) — no-op.
-    return editor;
-  }
-  const prevBlock = resolveBlock(editor.state, prevPos.blockId)?.block ?? null;
-  if (prevBlock === null) return editor;
-
-  // Section-boundary backspace: the cursor is at the START of a flat doc-root
-  // `section`'s FIRST child, and that section has a previous section sibling.
-  // Remove the break by merging this section into its predecessor (the block
-  // keeps its id — it just reparents onto the end of the previous section —
-  // so the cursor stays put). The boundary paragraphs are NOT merged (Word /
-  // Google Docs behavior: a second Backspace then merges them via the
-  // same-parent path below).
-  if (currentBlock.parentId !== null) {
-    // resolveBlock so a header/footer caret's parent (the body root, in
-    // templateContents) resolves — but the section-merge below is gated to
-    // doc-root `section`s (`section.parentId === editor.state.rootId`), so a
-    // header body root (whose parent is null / not the doc root) cannot
-    // satisfy the guard and the branch SKIPS: a header backspace falls through
-    // to the normal same-parent merge path. Main-tree behavior byte-identical
-    // (resolveBlock's first arm is getBlock).
-    const section = resolveBlock(editor.state, currentBlock.parentId)?.block ?? null;
-    if (
-      section !== null &&
-      section.type === "section" &&
-      section.parentId === editor.state.rootId &&
-      section.firstChildId === currentBlock.id &&
-      section.prevSiblingId !== null
-    ) {
-      const result = mergeSectionWithPrevious(editor.state, section.id);
-      if (result.state === editor.state) return editor;
-      const newCursor = createPosition(pos.blockId, 0);
-      const newSelection = createSpan(newCursor, newCursor);
-      editor.history.commit(result, {
-        before: selection,
-        after: newSelection,
-      });
-      return rebuildTrees(
-        { ...editor, state: result.state, selection: newSelection },
-        editor,
-        config,
-        result.dirtyIds,
-      );
-    }
+  // Section break (Word): one step — the paragraphs merge (survivor N) and the
+  // sections merge. A header / footnote body has no doc-root sections, so this never
+  // fires there.
+  if (before.sectionBreak !== null) {
+    // Suggesting mode FIRST: a tracked deletion of the section-end ¶ (Word tracks a
+    // deleted section break) instead of the real merge.
+    const sectionInput = suggestionInputForBlock(editor, currentBlock.id);
+    if (sectionInput !== null) return suggestMarkDeletion(editor, prevBlock, sectionInput, createPosition(prevBlock.id, prevLen));
+    const result = deleteSectionBreak(editor.document, before.sectionBreak);
+    if (result.document === editor.document) return null;
+    return caretEdit(result, createPosition(currentBlock.id, prevLen));
   }
 
-  // Only merge if same parent + adjacent siblings.
-  if (
-    prevBlock.parentId !== currentBlock.parentId ||
-    prevBlock.nextSiblingId !== currentBlock.id ||
-    currentBlock.prevSiblingId !== prevBlock.id
-  ) {
-    return editor;
+  // An atomic object before N (image / horizontal-line): delete it as a unit.
+  if (config.componentRegistry.getBlockKind(prevBlock.type) === "atomic-leaf") {
+    return deleteAdjacentAtomicLeaf(editor, currentBlock, "backward", pos);
   }
 
-  // Suggesting mode: mark the paragraph break BEFORE currentBlock for deletion
-  // (a suggested JOIN) instead of really merging. `markBlockJoinSuggestion`'s
-  // `secondBlockId` = currentBlock.id (N+1); it appends the zero-width
-  // `block-join-suggestion` embed to currentBlock's prev sibling = prevBlock (N).
-  // Blocks stay separate; the caret stays at currentBlock:0 (= pos; no merge
-  // happened, so the selection is unchanged). One undoable op.
-  // Gate on the join-target block's context: a paragraph-boundary backspace in
-  // ANY editing context (main body OR a footnote/header/footer body) marks a
-  // tracked JOIN; `suggestionInputForBlock` returns null only when not suggesting
-  // or the block resolves to no context, → the DIRECT real-merge path below. A
-  // body IS a container of paragraphs, so para↔para joins are reachable there.
-  const joinInput = suggestionInputForBlock(editor.state, currentBlock.id, config);
-  if (joinInput !== null) {
-    const result = markBlockJoinSuggestion(editor.state, currentBlock.id, joinInput);
-    if (result.state === editor.state) return editor;
-    editor.history.commit(result, { before: selection, after: selection });
-    return rebuildTrees(
-      { ...editor, state: result.state, selection },
-      editor,
-      config,
-      result.dirtyIds,
-    );
+  // A table / host container before N (Word): text never merges into it. A
+  // NON-empty N stays (no-op); an EMPTY N is removed through `deleteUnits` (a ¶ that
+  // invariant I needs stays) and the caret goes to the end of the last cell.
+  if (prevBlock.inlineContent === null) {
+    if (currentLen(currentBlock) > 0) return null;
+    // Suggesting mode: a tracked deletion of the empty paragraph's own ¶ —
+    // keyed only when accepting would remove it (invariant I); the caret stays.
+    const ownInput = suggestionInputForBlock(editor, currentBlock.id);
+    if (ownInput !== null) return suggestMarkDeletion(editor, currentBlock, ownInput, pos);
+    const result = removeBlock(editor.document, currentBlock.id);
+    if (result.document === editor.document || resolveBlock(result.document, currentBlock.id) !== null) return null;
+    const lastId = lastLeafBlock(result.document, prevBlock.id);
+    const last = lastId === null ? null : getBlock(result.document, lastId);
+    if (last === null || last.inlineContent === null) return null;
+    return caretEdit(result, createPosition(last.id, inlineContentLength(last.inlineContent)));
   }
 
-  const prevEndOffset =
-    prevBlock.inlineContent === null
-      ? 0
-      : inlineContentLength(prevBlock.inlineContent);
+  // Suggesting mode: a tracked deletion of ¶prev (`deletionSuggestionId` on prev's
+  // ¶) instead of really merging — in ANY editing context (main body or a
+  // footnote / header / footer body). Blocks stay separate; the caret stays at N:0.
+  const joinInput = suggestionInputForBlock(editor, currentBlock.id);
+  if (joinInput !== null) return suggestMarkDeletion(editor, prevBlock, joinInput, createPosition(prevBlock.id, prevLen));
 
-  const result = mergeAdjacentBlocks(
-    editor.state,
-    prevBlock.id,
-    currentBlock.id,
-  );
-  if (result.state === editor.state) return editor;
-  const newCursor = createPosition(prevBlock.id, prevEndOffset);
-  const newSelection = createSpan(newCursor, newCursor);
-  editor.history.commit(result, {
-    before: selection,
-    after: newSelection,
-  });
-  return rebuildTrees(
-    { ...editor, state: result.state, selection: newSelection },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  // Delete ¶prev: the right paragraph N survives holding [...prev, ...N];
+  // the caret sits at the seam.
+  const result = mergeAdjacentBlocks(editor.document, prevBlock.id, currentBlock.id);
+  if (result.document === editor.document) return null;
+  return caretEdit(result, createPosition(result.survivorId, prevLen));
+}
+
+function currentLen(b: Block): number {
+  return b.inlineContent === null ? 0 : inlineContentLength(b.inlineContent);
 }

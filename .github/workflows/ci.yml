@@ -4,13 +4,26 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned to the SDK used for development so formatter/analyzer output is
+  # reproducible (the tall formatter style and new lints arrive with newer
+  # SDKs). Bump together with a local `dart format` / `dart analyze` pass.
+  DART_SDK: 3.6.2
+
 jobs:
   verify:
+    name: Format, analyze, VM tests, JS build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -18,19 +31,46 @@ jobs:
       - name: Set up Dart
         uses: dart-lang/setup-dart@v1
         with:
-          sdk: stable
+          sdk: ${{ env.DART_SDK }}
 
       - name: Install dependencies
         run: dart pub get
 
       - name: Check formatting
-        run: dart format --output=none --set-exit-if-changed .
+        run: dart format --output=none --set-exit-if-changed lib test web tool examples
 
       - name: Analyze
-        run: dart analyze
+        run: dart analyze lib test web
 
-      - name: Run tests
-        run: dart test
+      - name: Run VM tests
+        run: dart test --reporter github
 
       - name: Compile web example
         run: dart compile js web/main.dart -O2 -o /tmp/taleweaver-main.dart.js
+
+  browser:
+    name: Browser tests (Chrome)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Dart
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: ${{ env.DART_SDK }}
+
+      - name: Set up Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Install dependencies
+        run: dart pub get
+
+      - name: Run browser tests
+        env:
+          CHROME_EXECUTABLE: ${{ steps.chrome.outputs.chrome-path }}
+        run: dart test -p chrome --reporter github $(ls test/*_browser_test.dart)

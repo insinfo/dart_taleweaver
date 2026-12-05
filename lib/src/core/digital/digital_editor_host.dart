@@ -7,17 +7,40 @@ import 'package:web/web.dart' as web;
 
 import '../cascade/attr_registry.dart';
 import '../components/component_registry.dart';
+import '../cursor/cursor_ops.dart' show caretBeforeMarkers;
+import '../decorations/builtin_highlights.dart';
+import '../decorations/decoration_layers.dart';
+import '../decorations/decorations.dart';
 import '../editor/editor_action.dart';
 import '../editor/editor_state.dart';
+import '../editor/find_session.dart';
+import '../editor/foreign_change.dart' show transitionMappingFromChange;
+import '../editor/mapping_log.dart';
+import '../perf/perf_trace.dart';
 import '../state/block_id.dart';
 import '../state/block_position.dart';
-import '../state/extract_text.dart';
+import '../state/find_matches.dart';
+import '../state/inline_content.dart';
+import '../state/mark_attrs.dart';
+import '../state/position_mapping.dart';
+import '../state/serialize/fragment_clip.dart';
 import '../state/state.dart';
+import '../state/suggestions.dart';
 import 'browser_selection_bridge.dart';
+import 'cell_clip.dart';
+import 'decorate_dom.dart' show decoIdAttr;
+import 'decoration_pointer_dom.dart';
 import 'digital_editor_host_config.dart';
 import 'dom_browser_reconciler.dart';
 import 'editor_controller.dart';
+import 'html_parser.dart';
 import 'map_before_input.dart';
+import 'map_digital_key.dart';
+import 'render_to_dom.dart'
+    show createEndAnchor, endAnchorAttr, suggestionIdAttr;
+import 'rich_clipboard.dart';
+import 'selected_paragraphs.dart';
+import 'widget_caret_dom.dart';
 
 /// Mounts a browser-flowed, DOM-backed Taleweaver editing surface.
 ///
@@ -48,7 +71,34 @@ class DigitalEditorHost {
   final List<_DigitalDomListener> _listeners = [];
 
   late final BrowserSelectionBridge _selectionBridge;
+  late final CellClip _cellClip;
+  late final SelectedParagraphsTracker _selected;
   late final EditorStateListener _controllerListener;
+
+  /// The document [_selected] was last synced against.
+  State? _selectedSyncedState;
+
+  /// View-only decoration layers (suggestion highlights, host group styles,
+  /// comment highlights, find matches, host decorations), mapped through
+  /// every document transition since they were set.
+  final DecorationLayers _layers = createDecorationLayers();
+
+  /// Recent document transitions, so decorations computed against an older
+  /// document (`setDecorations(basedOn:)`) map onto the current one.
+  final MappingLog _log = createMappingLog();
+
+  /// The find / replace session (`findStart` … `findClose`).
+  final FindSession _find = createFindSession();
+
+  /// Delegated pointer tracking over decorated DOM (only with
+  /// `config.onDecorationPointer`).
+  DomDecorationPointer? _pointer;
+
+  /// The document the decoration layers were last advanced to.
+  late State _layersDocument;
+
+  /// A decoration-only redraw waits for the active IME composition to end.
+  bool _redrawPending = false;
 
   bool _destroyed = false;
   bool _readOnly = false;
@@ -150,8 +200,182 @@ class DigitalEditorHost {
   /// independent DOM-to-model mapping.
   web.HTMLElement? blockElement(BlockId blockId) => _blockElements[blockId];
 
+  /// The text blocks whose paragraph mark (`¶`) the selection covers, drawn
+  /// selected at their END anchor (a highlighted tracked `¶` glyph, or a
+  /// generated `.tw-selected-mark` indicator).
+  Set<BlockId> get selectedParagraphIds => _selected.marked;
+
   /// Whether this host has been destroyed.
   bool get isDestroyed => _destroyed;
+
+  /// The host decoration layer, mapped through every edit since it was set.
+  DecorationSet get decorations => _layers.host;
+
+  /// Every decoration layer merged — what this host draws.
+  DecorationSet get mergedDecorations => _layers.merged;
+
+  /// The current document version (the token for `setDecorations(basedOn:)`).
+  State get version => _layersDocument;
+
+  /// Replaces the host decorations. They stay attached through later edits
+  /// (position-mapped) until replaced; a decoration whose range is deleted
+  /// disappears.
+  ///
+  /// [basedOn] is the document the decorations were computed against
+  /// (default: the current one). A host that computes asynchronously passes
+  /// it so its result is mapped through the edits made meanwhile; if that
+  /// document is too old to map (outside the mapping log) the decorations are
+  /// dropped rather than drawn on the wrong text.
+  void setDecorations(List<Decoration> decorations, {State? basedOn}) {
+    if (_destroyed) return;
+    var current = decorations;
+    if (basedOn != null && !identical(basedOn, _layersDocument)) {
+      final mapping = _log.mappingFrom(basedOn);
+      current = mapping == null
+          ? const []
+          : mapDecorationSet(
+              createDecorationSet(basedOn, decorations),
+              _layersDocument,
+              mapping,
+            ).decorations;
+    }
+    _layerOp((doc) => _layers.setHost(doc, current));
+  }
+
+  /// Highlights find matches ([activeIndex] emphasized); mapped through edits
+  /// until cleared. Find highlights are ONE layer: this writes it directly,
+  /// [findStart] takes it over while its session is open, and [findClose]
+  /// clears it.
+  void setFindHighlights(List<TextMatch> matches, int activeIndex) =>
+      _layerOp((doc) => _layers.setFind(doc, matches, activeIndex));
+
+  void clearFindHighlights() =>
+      _layerOp((doc) => _layers.setFind(doc, const [], -1));
+
+  /// Highlights comment ranges; re-resolved from live state on every edit.
+  void setCommentHighlights(List<CommentHighlight> highlights) =>
+      _layerOp((doc) => _layers.setComments(doc, highlights));
+
+  void clearCommentHighlights() =>
+      _layerOp((doc) => _layers.setComments(doc, null));
+
+  /// Highlights pending suggestion ranges (and the tracked ¶ glyphs naming
+  /// them); re-resolved from live state on every edit.
+  void setSuggestionHighlights(List<SuggestionHighlight> highlights) =>
+      _layerOp((doc) => _layers.setSuggestions(doc, highlights));
+
+  void clearSuggestionHighlights() =>
+      _layerOp((doc) => _layers.setSuggestions(doc, null));
+
+  /// Host per-group styling of suggestions (e.g. per `metadata.source`), kept
+  /// live through proposals, accept / reject and undo. `null` clears it.
+  void setSuggestionStyles(SuggestionGroupStyle? styleOf) =>
+      _layerOp((doc) => _layers.setSuggestionStyles(doc, styleOf));
+
+  /// The on-screen rects of a pending suggestion (the counterpart of print's
+  /// `getSuggestionRangeRects`): its text's client rects + every boundary ¶
+  /// glyph naming it (a paragraph / section-break suggestion covers no
+  /// character). Empty when the suggestion has no live range.
+  List<web.DOMRect> suggestionRects(SuggestionId suggestionId) {
+    if (_destroyed) return const [];
+    final state = controller.editor.state;
+    final range = resolveSuggestionRange(state, suggestionId);
+    if (range == null) return const [];
+    // The tracked ¶ glyphs naming the suggestion (a ¶'s range covers no
+    // character), in the range's blocks: O(its blocks).
+    final generated = <web.DOMRect>[];
+    final blocks = [
+      ...?blocksBetween(state, range.start.blockId, range.end.blockId),
+      range.end.blockId,
+    ];
+    for (final id in blocks) {
+      final glyph = _blockElements[id]
+          ?.querySelector(':scope > .tw-break-mark')
+          ?.firstElementChild;
+      if (glyph == null) continue;
+      final named = (glyph.parentElement?.getAttribute(suggestionIdAttr) ?? '')
+          .split(' ');
+      if (!named.contains(suggestionId.value)) continue;
+      _addRect(generated, glyph.getBoundingClientRect());
+    }
+    bool within(web.DOMRect r, web.DOMRect g) =>
+        r.left >= g.left &&
+        r.top >= g.top &&
+        r.right <= g.right &&
+        r.bottom <= g.bottom;
+    final out = <web.DOMRect>[];
+    final a = _selectionBridge.pointAt(range.start);
+    final b = _selectionBridge.pointAt(range.end);
+    if (a != null && b != null) {
+      final r = (surface.ownerDocument ?? document).createRange();
+      r.setStart(a.node, a.offset);
+      r.setEnd(b.node, b.offset);
+      // Zero-width rects (a caret-like edge, a generated anchor, the empty
+      // slice at a block start) and rects inside a ¶ glyph / section-break
+      // label (added once below) are not highlight area.
+      final rects = r.getClientRects();
+      for (var i = 0; i < rects.length; i++) {
+        final rect = rects.item(i)!;
+        if (rect.width > 0 &&
+            rect.height > 0 &&
+            !generated.any((g) => within(rect, g))) {
+          _addRect(out, rect);
+        }
+      }
+    }
+    for (final g in generated) {
+      _addRect(out, g);
+    }
+    return out;
+  }
+
+  /// Find / replace (same contract as the print controller): highlights
+  /// every match, activates the first at/after the caret and scrolls it into
+  /// view; matches are re-found after every edit while the session is open.
+  /// Never moves the caret.
+  FindStatus findStart(String query, [FindMatchesOptions? options]) {
+    if (_destroyed) return _emptyFindStatus;
+    _find.start(controller.editor.state, controller.editor.selection.focus,
+        query, options);
+    return _showFind(true);
+  }
+
+  FindStatus findNext() {
+    if (_destroyed) return _emptyFindStatus;
+    _find.next();
+    return _showFind(true);
+  }
+
+  FindStatus findPrev() {
+    if (_destroyed) return _emptyFindStatus;
+    _find.prev();
+    return _showFind(true);
+  }
+
+  void findClose() {
+    if (_destroyed) return;
+    _find.close();
+    _layerOp((doc) => _layers.setFind(doc, const [], -1));
+  }
+
+  FindStatus findStatus() => _destroyed ? _emptyFindStatus : _find.status();
+
+  /// Replaces the active match (one undo step); the session re-finds
+  /// afterwards.
+  FindStatus replaceActive(String replacement) {
+    if (_destroyed) return _emptyFindStatus;
+    final action = _find.replaceActiveAction(replacement);
+    if (action != null) controller.dispatch(action);
+    return _find.status();
+  }
+
+  /// Replaces every match (one undo step).
+  FindStatus replaceAll(String replacement) {
+    if (_destroyed) return _emptyFindStatus;
+    final action = _find.replaceAllAction(replacement);
+    if (action != null) controller.dispatch(action);
+    return _find.status();
+  }
 
   /// Whether user-originated edits are disabled.
   bool get readOnly => _readOnly;
@@ -210,7 +434,10 @@ class DigitalEditorHost {
       listener.target.removeEventListener(listener.type, listener.callback);
     }
     _listeners.clear();
+    _pointer?.destroy();
+    _pointer = null;
     controller.removeListener(_controllerListener);
+    _cellClip.disconnect();
     _reconciler.destroy();
     _blockElements.clear();
     surface.contentEditable = 'false';
@@ -224,18 +451,41 @@ class DigitalEditorHost {
   void _mount() {
     _configureSurface();
     container.appendChild(surface);
-    _reconciler.mount(controller.editor.state);
+    // Clips hanging ¶ glyphs at their table cell's border box (cell-clip.ts);
+    // a no-op without ResizeObserver.
+    _cellClip = createCellClip(document, _isMountedBlockElement);
+    // Draws every ¶ the selection covers selected (selected-paragraphs.ts);
+    // a newly drawn indicator is handed to the cell clip.
+    _selected = SelectedParagraphsTracker(onChange: _onSelectedParagraph);
+    _layersDocument = controller.editor.state;
+    _log.reset(_layersDocument);
+    final initialDecorations = config.decorations;
+    if (initialDecorations != null) {
+      _layers.setHost(_layersDocument, initialDecorations);
+    }
+    _reconciler.mount(controller.editor.state, decorations: _layers.merged);
     _indexBlockElements();
+    _syncSelectedParagraphs(controller.editor);
     _selectionBridge = BrowserSelectionBridge(
       surface,
       window: window,
       blockElementLookup: (id) => _blockElements[id],
+      stateOf: () => controller.editor.state,
     );
     _lastSelectionNotification = controller.editor.selection;
     _lastDocumentRevision = controller.editor.state.doc.revision;
     _controllerListener = _onControllerState;
     controller.addListener(_controllerListener);
     _installListeners();
+    final onPointer = config.onDecorationPointer;
+    if (onPointer != null) {
+      _pointer = DomDecorationPointer(
+        surface,
+        () => _layers.merged,
+        onPointer,
+        (id) => _blockElements[id],
+      );
+    }
     restoreSelection();
     config.onMount?.call(surface);
   }
@@ -290,10 +540,15 @@ class DigitalEditorHost {
     final revision = state.state.doc.revision;
     final documentChanged = revision != _lastDocumentRevision;
     _lastDocumentRevision = revision;
+    _advanceLayers(state, documentChanged: documentChanged);
     if (documentChanged) {
-      _reconciler.reconcile(state.state);
+      _redrawPending = false;
+      _reconciler.reconcile(state.state, decorations: _layers.merged);
       _indexBlockElements();
+      _remountSelectedParagraphs();
+      _pointer?.sync();
     }
+    _syncSelectedParagraphs(state);
     restoreSelection();
 
     final previousSelection = _lastSelectionNotification;
@@ -361,6 +616,46 @@ class DigitalEditorHost {
     if (_readOnly) return;
 
     _syncSelection(_selectionBridge.readDomSelection());
+
+    // Ctrl/Cmd+Shift+V: paste without formatting (plain text only from the
+    // async Clipboard API).
+    if (isPasteWithoutFormattingKey(
+      key: key.key,
+      ctrl: key.ctrlKey,
+      meta: key.metaKey,
+      shift: key.shiftKey,
+    )) {
+      key.preventDefault();
+      _pasteWithoutFormattingFromClipboard();
+      return;
+    }
+
+    // Generated markers / END anchors and decoration widgets carry no caret
+    // stop in the model: before the browser's default inline-axis arrow move,
+    // put the DOM caret past them so no keypress is dead.
+    if (key.key.startsWith('Arrow') &&
+        !key.metaKey &&
+        !key.ctrlKey &&
+        !key.altKey) {
+      final sel = window.getSelection();
+      final focusNode = sel?.focusNode;
+      final focusEl = focusNode == null
+          ? null
+          : focusNode.nodeType == web.Node.ELEMENT_NODE
+              ? focusNode as web.Element
+              : focusNode.parentElement;
+      final forward = sel == null || focusEl == null
+          ? null
+          : inlineArrowForward(key.key, window.getComputedStyle(focusEl));
+      if (sel != null && forward != null) {
+        final model = controller.editor.selection;
+        if (key.shiftKey || positionsEqual(model.anchor, model.focus)) {
+          _hopMarkers(sel, forward, key.shiftKey);
+        }
+        hopWidgets(sel, forward, key.shiftKey);
+      }
+    }
+
     final focusBlock = resolveBlock(
             controller.editor.state, controller.editor.selection.focus.blockId)
         ?.block;
@@ -390,20 +685,30 @@ class DigitalEditorHost {
     config.onCompositionEnd?.call(composition);
     if (_readOnly || composition.defaultPrevented) {
       controller.compositionCancel();
+      if (_redrawPending) _redraw();
       return;
     }
     _syncSelection(_selectionBridge.readDomSelection());
     controller.compositionEnd(composition.data);
+    // Decoration changes deferred while composing are drawn now.
+    if (_redrawPending) _redraw();
   }
 
   void _onCompositionCancel(web.Event _) {
     if (_destroyed) return;
     controller.compositionCancel();
+    if (_redrawPending) _redraw();
   }
 
   void _onSelectionChange(web.Event _) {
     if (_destroyed || controller.isComposing) return;
-    _syncSelection(_selectionBridge.readDomSelection());
+    final selection = _selectionBridge.readDomSelection();
+    // A caret in / after a generated ¶: keep it before the mark.
+    if (selection != null &&
+        positionsEqual(selection.anchor, selection.focus)) {
+      _selectionBridge.normalizeCaret(selection.focus);
+    }
+    _syncSelection(selection);
   }
 
   void _onCopy(web.Event event) {
@@ -414,13 +719,12 @@ class DigitalEditorHost {
     copy.preventDefault();
     final selection = _selectionBridge.readDomSelection();
     _syncSelection(selection);
-    final text = extractText(
+    final payload = buildClipboardPayload(
       controller.editor.state,
       controller.editor.selection,
-      builtinEmbedSerializer,
-      config.suggestionView,
+      suggestionView: config.suggestionView,
     );
-    copy.clipboardData?.setData('text/plain', text);
+    _writeClipboardPayload(copy.clipboardData, payload);
   }
 
   void _onCut(web.Event event) {
@@ -432,13 +736,12 @@ class DigitalEditorHost {
     final selection = _selectionBridge.readDomSelection();
     _syncSelection(selection);
     final activeSelection = controller.editor.selection;
-    final text = extractText(
+    final payload = buildClipboardPayload(
       controller.editor.state,
       activeSelection,
-      builtinEmbedSerializer,
-      config.suggestionView,
+      suggestionView: config.suggestionView,
     );
-    cut.clipboardData?.setData('text/plain', text);
+    _writeClipboardPayload(cut.clipboardData, payload);
     if (!_readOnly) controller.dispatch(DeleteRangeAction(activeSelection));
   }
 
@@ -450,8 +753,66 @@ class DigitalEditorHost {
     paste.preventDefault();
     if (_readOnly) return;
     _syncSelection(_selectionBridge.readDomSelection());
-    final text = _plainText(paste.clipboardData);
-    if (text.isNotEmpty) controller.dispatch(PasteTextAction(text));
+    final text = _clipboardData(paste.clipboardData, 'text/plain');
+    final html = _clipboardData(paste.clipboardData, 'text/html');
+    final clip = _clipboardData(paste.clipboardData, taleweaverClipMime);
+    if (text.isEmpty && html.isEmpty && clip.isEmpty) return;
+
+    final hasParser = controller.config.htmlParser != null;
+    final needsRichFallback = !hasParser &&
+        html.isNotEmpty &&
+        (clip.isEmpty ||
+            decodeFragmentClip(
+                  clip,
+                  attrRegistry: controller.config.attrRegistry ??
+                      attrRegistryOf(controller.editor.state.doc),
+                ) ==
+                null);
+
+    if (!needsRichFallback) {
+      controller.dispatch(PasteAction(
+        text: text.isNotEmpty ? text : null,
+        html: html.isNotEmpty ? html : null,
+        clip: clip.isNotEmpty ? clip : null,
+      ));
+      return;
+    }
+
+    // Fallback when an externally provided controller's EditorConfig omits
+    // htmlParser: decode HTML via applyRichPaste so rich paste still works.
+    final history = controller.editor.history;
+    history.beginCapture(selectionBefore: controller.editor.selection);
+    final pasted = applyRichPaste(
+      controller.editor.state,
+      controller.editor.selection,
+      text: text.isNotEmpty ? text : null,
+      html: html,
+      clip: clip.isNotEmpty ? clip : null,
+    );
+    history.commit(selectionAfter: pasted.selection);
+    if (pasted.source != RichPasteSource.none) {
+      controller.replaceState(EditorState(
+        state: pasted.state,
+        selection: pasted.selection,
+        history: history,
+        containerWidth: controller.editor.containerWidth,
+        lastDirtyIds: pasted.dirtyIds,
+      ));
+    }
+  }
+
+  void _pasteWithoutFormattingFromClipboard() {
+    try {
+      window.navigator.clipboard.readText().toDart.then((JSString jsText) {
+        if (_destroyed || _readOnly) return;
+        final text = jsText.toDart;
+        if (text.isNotEmpty) controller.dispatch(PasteTextAction(text));
+      }).catchError((Object _) {
+        // Clipboard read permission denied or unavailable; ignore cleanly.
+      });
+    } catch (_) {
+      // Clipboard API unavailable in this browser context.
+    }
   }
 
   void _onDrop(web.Event event) {
@@ -503,6 +864,145 @@ class DigitalEditorHost {
     }
   }
 
+  /// Structural markers and generated END anchors carry no caret stop in the
+  /// model, but the browser gives each one: the DOM caret can sit before a
+  /// marker the model stands after (re-reading it changes nothing, so it is
+  /// not re-placed), and a caret past an END anchor is pulled back before it.
+  /// Before the browser's default arrow move, put the DOM caret past them in
+  /// the direction of travel, so the move advances one real character (or
+  /// leaves the ¶).
+  void _hopMarkers(web.Selection sel, bool forward, bool extend) {
+    final document = controller.editor.state;
+    final focus = controller.editor.selection.focus;
+    final el = _blockElements[focus.blockId];
+    final content = resolveBlock(document, focus.blockId)?.block.inlineContent;
+    if (el == null || content == null) return;
+    final before = caretBeforeMarkers(document, focus);
+    ({web.Node node, int offset})? point;
+    if (!forward) {
+      if (before.offset < focus.offset) {
+        point = _selectionBridge.pointAt(before);
+      }
+    } else {
+      final anchors = el.querySelectorAll(':scope > [$endAnchorAttr]');
+      final last =
+          anchors.length == 0 ? null : anchors.item(anchors.length - 1);
+      if (last != null && focus.offset == inlineContentLength(content)) {
+        var index = 0;
+        for (var i = 0; i < el.childNodes.length; i++) {
+          if (el.childNodes.item(i)!.isSameNode(last)) {
+            index = i;
+            break;
+          }
+        }
+        point = (node: el, offset: index + 1);
+      } else if (before.offset < focus.offset) {
+        point = _selectionBridge.pointAt(focus);
+      }
+    }
+    if (point == null) return;
+    if (extend) {
+      sel.extend(point.node, point.offset);
+    } else {
+      sel.collapse(point.node, point.offset);
+    }
+  }
+
+  /// Carries every decoration layer (and the open find session) through the
+  /// transition to [state].
+  ///
+  /// Selection-only transitions keep the same [State] (and are skipped here).
+  /// A different [State] over the same document revision (e.g. a snapshot
+  /// handed in through `replaceState`) is logged as an identity step, so
+  /// `basedOn` versions taken before it keep mapping, and moves no decoration.
+  /// A text-identical change (formatting, accepting / rejecting a formatting
+  /// suggestion) maps as identity; the layers derived from live state judge
+  /// it by its dirty set ([DecorationLayers.advance]).
+  void _advanceLayers(EditorState state, {required bool documentChanged}) {
+    final prev = _layersDocument;
+    final next = state.state;
+    if (identical(prev, next)) return;
+    _layersDocument = next;
+    if (!documentChanged) {
+      _log.record(prev, next, identityMapping);
+      return;
+    }
+    var mapping = transitionMappingFromChange(prev, next, state.lastChange);
+    final dirty = state.lastDirtyIds;
+    if (identical(mapping, unknownMapping) && dirty != null) {
+      mapping = createPositionMapping(prev, next, dirty);
+    }
+    _log.record(prev, next, mapping);
+    _layers.advance(prev, next, dirty, mapping: mapping);
+    if (_find.active) {
+      // Re-find only in the edited blocks; redraw only the blocks whose
+      // matches changed.
+      final refreshed = _find.refresh(next, mapping);
+      final changed = refreshed.changedBlocks;
+      if (changed == null) {
+        _layers.setFind(next, _find.matches(), _find.activeIndex());
+      } else {
+        _layers.patchFind(next, _find.matches(), _find.activeIndex(), changed);
+      }
+    }
+  }
+
+  /// Runs a decoration-layer setter against the current document, then
+  /// redraws.
+  void _layerOp(void Function(State document) op) {
+    if (_destroyed) return;
+    op(_layersDocument);
+    _redraw();
+  }
+
+  /// Re-draws after a decoration-only change (no document transition). Never
+  /// under an active IME composition: the redraw is deferred to its end.
+  void _redraw() {
+    if (_destroyed) return;
+    if (controller.isComposing) {
+      _redrawPending = true;
+      return;
+    }
+    _redrawPending = false;
+    // Re-project the selection only if the DOM selection is in this surface:
+    // a decoration change made from elsewhere (a find box, a side panel)
+    // must not pull the page selection into the editor.
+    final focusNode = window.getSelection()?.focusNode;
+    final ownsSelection = focusNode != null && surface.contains(focusNode);
+    _reconciler.reconcile(controller.editor.state, decorations: _layers.merged);
+    _indexBlockElements();
+    _remountSelectedParagraphs();
+    if (ownsSelection) restoreSelection();
+    _pointer?.sync();
+  }
+
+  /// Shows the session's matches and scrolls the active one into view (never
+  /// moves the caret).
+  FindStatus _showFind(bool scroll) {
+    _layerOp(
+        (doc) => _layers.setFind(doc, _find.matches(), _find.activeIndex()));
+    if (scroll) {
+      final matches = _find.matches();
+      final active = _find.activeIndex();
+      if (active >= 0 && active < matches.length) {
+        final match = matches[active];
+        final id = findDecorationId(match);
+        final nodes =
+            _blockElements[match.blockId]?.querySelectorAll('[$decoIdAttr]');
+        for (var i = 0; i < (nodes?.length ?? 0); i++) {
+          final el = nodes!.item(i)! as web.Element;
+          if (el.getAttribute(decoIdAttr) != id) continue;
+          el.scrollIntoView(web.ScrollIntoViewOptions(
+            block: 'nearest',
+            inline: 'nearest',
+          ));
+          break;
+        }
+      }
+    }
+    return _find.status();
+  }
+
   void _indexBlockElements() {
     _blockElements.clear();
     final root = _reconciler.root;
@@ -518,6 +1018,107 @@ class DigitalEditorHost {
     final rawId = element.getAttribute('data-block-id');
     if (rawId == null || rawId.isEmpty) return;
     _blockElements[BlockId(rawId)] = element;
+    _cellClip.watch(element);
+  }
+
+  /// Brings the drawn selected-¶ indicators in line with [state]'s selection.
+  ///
+  /// A document change of known extent (`lastChange` made from the document
+  /// synced last) re-judges only its changed blocks; any other document change
+  /// re-derives the covered set (touching only blocks whose state differs).
+  void _syncSelectedParagraphs(EditorState state) {
+    final previous = _selectedSyncedState;
+    _selectedSyncedState = state.state;
+    final change = state.lastChange;
+    final known = previous != null &&
+        !identical(previous, state.state) &&
+        change != null &&
+        identical(change.from, previous);
+    _selected.sync(
+      state.state,
+      state.selection,
+      dirtyIds: known ? change.dirtyIds : null,
+      previousDocument: known ? change.from : null,
+    );
+  }
+
+  /// A block element was (re)mounted: draw its indicator again if its ¶ is
+  /// selected. The reconciler patches every keyed element to the fresh render,
+  /// which drops generated indicators, so every marked block is repainted.
+  void _remountSelectedParagraphs() {
+    for (final id in _selected.marked) {
+      final element = _blockElements[id];
+      if (element != null) _paintSelected(element, true);
+    }
+  }
+
+  void _onSelectedParagraph(BlockId id, bool selected) {
+    final element = _blockElements[id];
+    if (element != null) _paintSelected(element, selected);
+  }
+
+  /// Draws (or clears) [element]'s selected-¶ look: a tracked ¶ glyph /
+  /// section label is highlighted; any other paragraph gets a generated
+  /// two-space indicator after its content.
+  void _paintSelected(web.HTMLElement element, bool on) {
+    // Deterministic perf counter (no-op unless tracing).
+    recordSample('digital.selectedParagraph', 0);
+    final tracked = element.querySelector(':scope > .tw-break-mark');
+    if (tracked != null) {
+      tracked.classList.toggle('tw-selected', on);
+      final glyph = tracked.firstElementChild;
+      if (glyph != null) {
+        final style = (glyph as web.HTMLElement).style;
+        if (on) {
+          style.setProperty('background-color', 'Highlight');
+        } else {
+          style.removeProperty('background-color');
+        }
+      }
+    } else if (on) {
+      if (element.querySelector(':scope > .$selectedMarkClass') == null) {
+        // Two spaces wide (print's newline-indicator extent), after the
+        // content: before an empty line's filler, a list marker and nested
+        // sub-lists.
+        final mark = createEndAnchor(
+          element.ownerDocument ?? document,
+          '$selectedMarkClass tw-selected',
+          'tw-selected-mark-glyph',
+          '  ',
+          'pointer-events: none; background-color: Highlight',
+        );
+        element.insertBefore(
+          mark,
+          element.querySelector(':scope > br[data-tw-empty-line], '
+              ':scope > [data-tw-marker], :scope > ul, :scope > ol'),
+        );
+      }
+    } else {
+      element.querySelector(':scope > .$selectedMarkClass')?.remove();
+    }
+    // A block element just received an indicator: the cell clip measures it.
+    if (on) _cellClip.watch(element);
+  }
+
+  /// Whether [element] is still the element mounted for its block id.
+  bool _isMountedBlockElement(web.HTMLElement element) {
+    final rawId = element.getAttribute('data-block-id');
+    if (rawId == null || rawId.isEmpty) return false;
+    final mounted = _blockElements[BlockId(rawId)];
+    return mounted != null && mounted.isSameNode(element);
+  }
+}
+
+const FindStatus _emptyFindStatus = FindStatus(total: 0, activeIndex: -1);
+
+/// Pushes [r] unless an identical rect is already in [rects].
+void _addRect(List<web.DOMRect> rects, web.DOMRect r) {
+  if (!rects.any((x) =>
+      x.left == r.left &&
+      x.top == r.top &&
+      x.width == r.width &&
+      x.height == r.height)) {
+    rects.add(r);
   }
 }
 
@@ -545,6 +1146,9 @@ EditorConfig _editorConfigFor(
     suggestingAuthor: source.suggestingAuthor,
     componentRegistry: source.componentRegistry ?? componentRegistry,
     pageConfig: source.pageConfig,
+    attrRegistry: source.attrRegistry,
+    htmlParser: source.htmlParser ?? dartHtmlParser,
+    extensions: source.extensions,
   );
 }
 
@@ -553,12 +1157,29 @@ bool _isMacPlatform(web.Window window) {
       .hasMatch(window.navigator.userAgent);
 }
 
-String _plainText(web.DataTransfer? transfer) {
+String _plainText(web.DataTransfer? transfer) =>
+    _clipboardData(transfer, 'text/plain');
+
+String _clipboardData(web.DataTransfer? transfer, String mimeType) {
   if (transfer == null) return '';
   try {
-    return transfer.getData('text/plain');
+    return transfer.getData(mimeType);
   } catch (_) {
     // Synthetic events may expose no functional DataTransfer object.
     return '';
+  }
+}
+
+void _writeClipboardPayload(
+  web.DataTransfer? transfer,
+  ClipboardPayload payload,
+) {
+  if (transfer == null) return;
+  try {
+    transfer.setData('text/plain', payload.plainText);
+    transfer.setData('text/html', payload.html);
+    transfer.setData(taleweaverClipMime, payload.clip);
+  } catch (_) {
+    // Synthetic events may expose no functional DataTransfer object.
   }
 }

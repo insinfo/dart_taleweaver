@@ -19,6 +19,10 @@ class InlineContent {
   /// An empty inline content with no items.
   static const empty = InlineContent([]);
 
+  Map<String, dynamic> toJson() => {
+        'items': items.map((item) => item.toJson()).toList(),
+      };
+
   @override
   String toString() => 'InlineContent(${items.length} items)';
 }
@@ -29,6 +33,8 @@ sealed class InlineItem {
 
   /// The attrs that wrap this item (formatting for text, link/comment for embeds).
   ReadonlyAttrs get attrs;
+
+  Map<String, dynamic> toJson();
 }
 
 /// A run of styled text. `text` is in UTF-16 code units.

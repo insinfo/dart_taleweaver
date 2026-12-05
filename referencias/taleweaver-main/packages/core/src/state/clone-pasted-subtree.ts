@@ -1,11 +1,12 @@
-import type { State } from "./state";
-import { getBlock, getEmbedContent } from "./state";
+import type { Document } from "./document";
+import { getBlock, getEmbedContent } from "./document";
 import type { Block } from "./block";
 import type { BlockId, IdAllocator } from "./block-id";
 import type { InlineContent, InlineItem } from "./inline-content";
 import { assertNoIdCollision } from "./id-collision-check";
-import { STATE_INTERNAL } from "./state-internal";
+import { DOCUMENT_INTERNAL } from "./document-internal";
 import { COMMENT_START_EMBED_TYPE, COMMENT_END_EMBED_TYPE } from "./comments";
+import { bookmarkIdOf, collectBookmarks } from "./bookmarks";
 
 /**
  * The product of cloning a subtree from a source state. Self-contained
@@ -19,13 +20,13 @@ import { COMMENT_START_EMBED_TYPE, COMMENT_END_EMBED_TYPE } from "./comments";
  *     and any further contentBlockId references it contains all land here
  *     as well.
  *
- * The split mirrors State.blocks vs State.embedContents segregation:
+ * The split mirrors Document.blocks vs Document.embedContents segregation:
  * the caller inserts each map into the destination's matching tree.
  *
  * `rootId` is the new BlockId of the cloned root (always in `blocks`).
  *
  * Both maps are plain JS Maps of immutable Block snapshots. This op does
- * NOT mutate the source State (the underlying Y.Doc is never touched).
+ * NOT mutate the source Document (the underlying Y.Doc is never touched).
  */
 export interface ClonedSubtree {
   readonly blocks: ReadonlyMap<BlockId, Block>;
@@ -57,22 +58,35 @@ export interface ClonedSubtree {
  * the appropriate source map (corrupted source state).
  */
 export function clonePastedSubtree(
-  sourceState: State,
+  sourceDocument: Document,
   sourceRootId: BlockId,
   allocator: IdAllocator,
   // The doc the clone will be inserted INTO — the namespace newly-allocated
   // ids must not collide with. Defaults to `sourceState` for same-document
   // paste (source === destination). For cross-document paste, pass the
   // destination state so the dev collision check guards the right namespace.
-  destinationState: State = sourceState,
+  destinationDocument: Document = sourceDocument,
+  // false for extraction (a copy / cut, not a paste): every bookmark marker is kept —
+  // `extractFragment` applies its own edge rule to the whole fragment.
+  pasteRule = true,
 ): ClonedSubtree {
-  if (getBlock(sourceState, sourceRootId) === null) {
+  // Bookmarks (Word): a pasted bookmark pair is kept iff the destination has
+  // NO live pair of its id at paste time — a copy within the document drops it (the
+  // original is live), cut + paste and a paste into another document keep it. The
+  // destination's pairs are collected once, on the first bookmark marker met.
+  let live: Map<string, unknown> | null = null;
+  const liveInDestination = (bookmarkId: string): boolean => {
+    if (!pasteRule) return false;
+    live ??= collectBookmarks(destinationDocument);
+    return live.has(bookmarkId);
+  };
+  if (getBlock(sourceDocument, sourceRootId) === null) {
     throw new Error(
       `clonePastedSubtree: source root "${sourceRootId}" not found in sourceState`,
     );
   }
 
-  // Phase 1: collect all reachable block ids, partitioned by tree.
+  // Pass 1: collect all reachable block ids, partitioned by tree.
   //   treeIds: ids reachable via main-tree walk (children).
   //   embedContentIds: ids reachable via EmbedItem.contentBlockId references
   //     (recursive: includes the embed-content's own children + nested refs).
@@ -81,9 +95,9 @@ export function clonePastedSubtree(
   // walker uses `getEmbedContent` exclusively for further traversal from it.
   const treeIds = new Set<BlockId>();
   const embedContentIds = new Set<BlockId>();
-  collectTreeSubtreeIds(sourceState, sourceRootId, treeIds, embedContentIds);
+  collectTreeSubtreeIds(sourceDocument, sourceRootId, treeIds, embedContentIds);
 
-  // Phase 2: allocate a new id for each visited id. Allocation order:
+  // Pass 2: allocate a new id for each visited id. Allocation order:
   // tree ids first (in walk order), then embed-content ids. Either order
   // is valid — internal references are remapped by id, not by allocation
   // position.
@@ -95,7 +109,7 @@ export function clonePastedSubtree(
   // `destinationState === sourceState`.) This matters more here than for
   // single-block ops because clonePastedSubtree allocates many ids in a row,
   // multiplying collision risk under counter-based test allocators.
-  const destinationDoc = destinationState[STATE_INTERNAL].doc;
+  const destinationDoc = destinationDocument[DOCUMENT_INTERNAL].doc;
   const idMap = new Map<BlockId, BlockId>();
   for (const oldId of treeIds) {
     const newId = allocator.allocate();
@@ -108,13 +122,13 @@ export function clonePastedSubtree(
     idMap.set(oldId, newId);
   }
 
-  // Phase 3: construct cloned blocks with rewritten references, routed to
+  // Pass 3: construct cloned blocks with rewritten references, routed to
   // the correct output map by their classification.
   const clonedBlocks = new Map<BlockId, Block>();
   const clonedEmbedContents = new Map<BlockId, Block>();
 
   for (const oldId of treeIds) {
-    const oldBlock = getBlock(sourceState, oldId);
+    const oldBlock = getBlock(sourceDocument, oldId);
     if (oldBlock === null) {
       // Defensive — treeIds only contains ids that resolved during phase 1.
       throw new Error(
@@ -134,14 +148,15 @@ export function clonePastedSubtree(
       firstChildId: mapId(oldBlock.firstChildId, idMap),
       lastChildId: mapId(oldBlock.lastChildId, idMap),
       inlineContent: oldBlock.inlineContent
-        ? rewriteInlineContent(oldBlock.inlineContent, idMap)
+        ? rewriteInlineContent(oldBlock.inlineContent, idMap, liveInDestination)
         : null,
+      ...(oldBlock.markAttrs !== undefined ? { markAttrs: oldBlock.markAttrs } : {}),
     });
     clonedBlocks.set(newId, cloned);
   }
 
   for (const oldId of embedContentIds) {
-    const oldBlock = getEmbedContent(sourceState, oldId);
+    const oldBlock = getEmbedContent(sourceDocument, oldId);
     if (oldBlock === null) {
       // Defensive — embedContentIds only contains ids that resolved during phase 1.
       throw new Error(
@@ -165,8 +180,9 @@ export function clonePastedSubtree(
       firstChildId: mapId(oldBlock.firstChildId, idMap),
       lastChildId: mapId(oldBlock.lastChildId, idMap),
       inlineContent: oldBlock.inlineContent
-        ? rewriteInlineContent(oldBlock.inlineContent, idMap)
+        ? rewriteInlineContent(oldBlock.inlineContent, idMap, liveInDestination)
         : null,
+      ...(oldBlock.markAttrs !== undefined ? { markAttrs: oldBlock.markAttrs } : {}),
     });
     clonedEmbedContents.set(newId, cloned);
   }
@@ -198,13 +214,13 @@ export function clonePastedSubtree(
  * are outside the subtree.
  */
 function collectTreeSubtreeIds(
-  state: State,
+  document: Document,
   id: BlockId,
   treeIds: Set<BlockId>,
   embedContentIds: Set<BlockId>,
 ): void {
   if (treeIds.has(id) || embedContentIds.has(id)) return;
-  const block = getBlock(state, id);
+  const block = getBlock(document, id);
   if (block === null) {
     throw new Error(`clonePastedSubtree: referenced block "${id}" not found in sourceState`);
   }
@@ -215,8 +231,8 @@ function collectTreeSubtreeIds(
   let cur: BlockId | null = block.firstChildId;
   while (cur !== null) {
     if (treeIds.has(cur) || embedContentIds.has(cur)) break;
-    collectTreeSubtreeIds(state, cur, treeIds, embedContentIds);
-    const child = getBlock(state, cur);
+    collectTreeSubtreeIds(document, cur, treeIds, embedContentIds);
+    const child = getBlock(document, cur);
     cur = child ? child.nextSiblingId : null;
   }
 
@@ -226,7 +242,7 @@ function collectTreeSubtreeIds(
       if (item.kind !== "embed") continue;
       const cbId = item.properties.contentBlockId;
       if (typeof cbId !== "string") continue;
-      collectEmbedContentSubtreeIds(state, cbId as BlockId, treeIds, embedContentIds);
+      collectEmbedContentSubtreeIds(document, cbId as BlockId, treeIds, embedContentIds);
     }
   }
 }
@@ -243,13 +259,13 @@ function collectTreeSubtreeIds(
  * matching `resolveBlock`'s main → embedContents precedence.
  */
 function collectEmbedContentSubtreeIds(
-  state: State,
+  document: Document,
   id: BlockId,
   treeIds: Set<BlockId>,
   embedContentIds: Set<BlockId>,
 ): void {
   if (treeIds.has(id) || embedContentIds.has(id)) return;
-  const block = getEmbedContent(state, id);
+  const block = getEmbedContent(document, id);
   if (block === null) {
     throw new Error(
       `clonePastedSubtree: referenced embed-content block "${id}" not found in sourceState`,
@@ -262,8 +278,8 @@ function collectEmbedContentSubtreeIds(
   let cur: BlockId | null = block.firstChildId;
   while (cur !== null) {
     if (treeIds.has(cur) || embedContentIds.has(cur)) break;
-    collectEmbedContentSubtreeIds(state, cur, treeIds, embedContentIds);
-    const child = getEmbedContent(state, cur);
+    collectEmbedContentSubtreeIds(document, cur, treeIds, embedContentIds);
+    const child = getEmbedContent(document, cur);
     cur = child ? child.nextSiblingId : null;
   }
 
@@ -273,7 +289,7 @@ function collectEmbedContentSubtreeIds(
       if (item.kind !== "embed") continue;
       const cbId = item.properties.contentBlockId;
       if (typeof cbId !== "string") continue;
-      collectEmbedContentSubtreeIds(state, cbId as BlockId, treeIds, embedContentIds);
+      collectEmbedContentSubtreeIds(document, cbId as BlockId, treeIds, embedContentIds);
     }
   }
 }
@@ -305,6 +321,7 @@ function requireMapped(idMap: Map<BlockId, BlockId>, oldId: BlockId): BlockId {
 function rewriteInlineContent(
   content: InlineContent,
   idMap: Map<BlockId, BlockId>,
+  liveInDestination: (bookmarkId: string) => boolean,
 ): InlineContent {
   const newItems: InlineItem[] = content.items.flatMap((item) => {
     if (item.kind === "embed") {
@@ -312,7 +329,7 @@ function rewriteInlineContent(
       // the comment / its commentId (Google-Docs-faithful — a paste of a
       // commented range drops the markers, leaving the copied text uncommented).
       // The markers carry `properties.commentId` and own no body, so they pass
-      // the contentBlockId/targetId rebinds below verbatim if not dropped here.
+      // the contentBlockId rebind below verbatim if not dropped here.
       if (
         item.embedType === COMMENT_START_EMBED_TYPE ||
         item.embedType === COMMENT_END_EMBED_TYPE
@@ -335,27 +352,10 @@ function rewriteInlineContent(
         });
         return rewritten;
       }
-      // A POINTER embed (a cross-reference: `properties.targetId`) points at a block
-      // it does NOT own — unlike `contentBlockId`, which the walkers follow + clone.
-      // The walkers never follow `targetId` (they key on `contentBlockId`), so the
-      // target is in `idMap` ONLY when it was independently part of the copied
-      // subtree. Rebind in that case (you copied the reference AND its target → the
-      // clone references the cloned target, matching Google Docs); otherwise leave it
-      // pointing at the ORIGINAL target (the target is outside the paste). NEVER throw
-      // on a missing id — a pointer to an outside block is a legal state.
-      const targetId = item.properties.targetId;
-      if (typeof targetId === "string") {
-        const newTargetId = idMap.get(targetId as BlockId);
-        if (newTargetId !== undefined) {
-          const rewritten: InlineItem = Object.freeze({
-            kind: "embed",
-            embedType: item.embedType,
-            attrs: item.attrs,
-            properties: Object.freeze({ ...item.properties, targetId: newTargetId }),
-          });
-          return rewritten;
-        }
-      }
+      // A bookmark marker whose id has a live pair in the destination is dropped
+      // (the pasted fields then reference that live bookmark, as in Word).
+      const bookmarkId = bookmarkIdOf(item);
+      if (bookmarkId !== null && liveInDestination(bookmarkId)) return [];
     }
     return item;
   });

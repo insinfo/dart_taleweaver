@@ -5,6 +5,8 @@ import '../../attrs.dart';
 
 import '../../block_id.dart';
 import '../../block_position.dart';
+import '../../break_suggestions.dart';
+import '../../break_tags.dart';
 import '../../inline_content.dart';
 import '../../state.dart';
 import '../../suggestions.dart';
@@ -12,6 +14,7 @@ import '../../tw_doc.dart';
 // yMapAsObject etc if needed? Wait, I will need some y-utils in dart.
 
 import '../apply_attrs.dart';
+import '../merge_blocks.dart' show deleteParagraphMark;
 import 'utils.dart';
 
 OperationResult markFormatting(
@@ -34,31 +37,65 @@ OperationResult markFormatting(
     return OperationResult(state: state, dirtyIds: {});
   }
 
-  final decision = resolveCoalesce(
-    state,
-    span,
-    input.id,
-    formattingSuggestionAttr,
-    (record) =>
-        record.kind == 'formatting' &&
-        record.author == input.author &&
-        attrsEqual(record.proposedAttrs ?? {}, proposedAttrs),
-  );
+  final decision = input.noCoalesce
+      ? CoalesceDecision(id: input.id, reusing: false)
+      : resolveCoalesce(
+          state,
+          span,
+          input.id,
+          formattingSuggestionAttr,
+          (record) =>
+              record.kind == 'formatting' &&
+              record.author == input.author &&
+              record.groupId == input.groupId &&
+              attrsEqual(record.proposedAttrs ?? {}, proposedAttrs),
+        );
+
+  // Lamport order bump: rank strictly above every formatting suggestion this
+  // range already carries.
+  var maxExistingOrder = 0;
+  for (final seg in plan.segments) {
+    final content = seg.block.inlineContent;
+    if (content == null) continue;
+    for (final item in content.items) {
+      for (final sid in formattingSuggestionIds(item.attrs)) {
+        final rec = readSuggestionRecord(state.doc, sid);
+        if (rec?.order != null && rec!.order! > maxExistingOrder) {
+          maxExistingOrder = rec.order!;
+        }
+      }
+    }
+  }
+  var order = input.order ?? nextSuggestionOrder();
+  if (order <= maxExistingOrder) {
+    order = maxExistingOrder + 1;
+  }
+  observeSuggestionOrder(order);
 
   return applyOperation(state, (doc) {
     applyAttrsToRangeInTx(
-        doc, plan, {formattingSuggestionAttr: decision.id.value},
-        customEquals: null);
+      doc,
+      plan,
+      {
+        formattingSuggestionAttr: decision.id.value,
+        formattingSuggestionKey(decision.id): true,
+      },
+      customEquals: null,
+    );
     if (!decision.reusing) {
       writeSuggestionRecordInTx(
-          doc,
-          SuggestionRecord(
-            id: decision.id,
-            kind: 'formatting',
-            author: input.author,
-            createdAt: input.createdAt,
-            proposedAttrs: proposedAttrs,
-          ));
+        doc,
+        SuggestionRecord(
+          id: decision.id,
+          kind: 'formatting',
+          author: input.author,
+          createdAt: input.createdAt,
+          order: order,
+          proposedAttrs: proposedAttrs,
+          groupId: input.groupId,
+          metadata: input.metadata,
+        ),
+      );
     }
   });
 }
@@ -72,6 +109,12 @@ class DeletionRebuild {
 
 class MarkDeletionPlan {
   final List<ResolveWrite> writes;
+
+  /// The ¶s inside the span this deletion keys or (own insertions) removes.
+  final List<MarkDeletionStep> steps;
+
+  /// True iff ≥1 in-range run received the deletion attr or ≥1 ¶ key is
+  /// written (drives the record write).
   final bool taggedAny;
   final SuggestionId id;
   final bool reusing;
@@ -79,11 +122,99 @@ class MarkDeletionPlan {
 
   const MarkDeletionPlan({
     required this.writes,
+    this.steps = const [],
     required this.taggedAny,
     required this.id,
     required this.reusing,
     required this.kind,
   });
+}
+
+/// One ¶ a suggested deletion acts on: keyed with the deletion id, or — the
+/// author's own pending insertion — removed for real.
+class MarkDeletionStep {
+  final BlockId id;
+  final bool remove;
+
+  const MarkDeletionStep({required this.id, required this.remove});
+}
+
+/// The ¶s a suggested deletion over [span] by [author] acts on
+/// ([paragraphMarksInSpan]: every ¶ inside the span that accepting would
+/// delete), minus those already deletion-keyed.
+///
+/// Port of `planMarkSteps` (`suggestion-ops.ts`).
+List<MarkDeletionStep> planMarkSteps(State state, Span span, String author) {
+  final out = <MarkDeletionStep>[];
+  for (final b in paragraphMarksInSpan(state, span)) {
+    final rule = markDeletionOf(state, b, author);
+    if (rule != MarkDeletion.keep) {
+      out.add(MarkDeletionStep(id: b.id, remove: rule == MarkDeletion.remove));
+    }
+  }
+  return out;
+}
+
+/// Key the ¶ steps with deletion id [id] (the own-insertion removals are left
+/// to [applyMarkStepRemovals], run after the transaction). Run AFTER every
+/// offset write of the op. Returns whether any key was written (the caller
+/// writes the record). MUST run inside a transaction.
+bool applyMarkStepKeysInTx(
+    TwDoc doc, List<MarkDeletionStep> steps, SuggestionId id) {
+  var wrote = false;
+  for (final m in steps) {
+    if (m.remove) continue;
+    writeBreakTagInTx(doc, m.id, deletionTagKey, id);
+    wrote = true;
+  }
+  return wrote;
+}
+
+/// Delete the author's own pending ¶s of [steps] for real
+/// ([deleteParagraphMark]) on top of [result], in REVERSE document order (a
+/// Dart removal merges the next paragraph into ¶'s owner, which keeps its id,
+/// so earlier ids stay valid). A spent insertion record no carrier names any
+/// more is dropped (as [markParagraphMarkDeletion]; upstream leaves it
+/// orphaned, which its reads skip).
+OperationResult applyMarkStepRemovals(
+  OperationResult result,
+  List<MarkDeletionStep> steps, {
+  Map<String, AttrEqualsFn>? customEquals,
+}) {
+  if (!steps.any((m) => m.remove)) return result;
+  var state = result.state;
+  final dirty = <BlockId>{...result.dirtyIds};
+  final spent = <SuggestionId>{};
+  for (var i = steps.length - 1; i >= 0; i--) {
+    final m = steps[i];
+    if (!m.remove) continue;
+    final insId = resolveBlock(state, m.id)?.block.breakSuggestion?.insertionId;
+    final removal =
+        deleteParagraphMark(state, m.id, customEquals: customEquals);
+    if (!removal.deleted) continue;
+    if (insId != null) spent.add(insId);
+    state = removal.result.state;
+    dirty.addAll(removal.result.dirtyIds);
+  }
+  if (spent.isEmpty) return OperationResult(state: state, dirtyIds: dirty);
+  final live = buildSuggestionRangeIndex(state);
+  final orphans = [
+    for (final id in spent)
+      if (!live.containsKey(id) && state.doc.suggestions.containsKey(id.value))
+        id,
+  ];
+  if (orphans.isNotEmpty) {
+    final rootId = state.rootId;
+    final cleaned = applyOperation(state, (doc) {
+      for (final id in orphans) {
+        doc.suggestions.remove(id.value);
+      }
+      doc.markDirty(rootId.value);
+    });
+    state = cleaned.state;
+    dirty.addAll(cleaned.dirtyIds);
+  }
+  return OperationResult(state: state, dirtyIds: dirty);
 }
 
 class ResolveWrite {
@@ -113,7 +244,7 @@ OperationResult markDeletion(State state, Span span, SuggestionMintInput input,
     return OperationResult(state: state, dirtyIds: {});
   }
 
-  return applyOperation(state, (d) {
+  final struck = applyOperation(state, (d) {
     for (final write in plan.writes) {
       applyDeletionStrikeInTx(
         d,
@@ -127,6 +258,8 @@ OperationResult markDeletion(State state, Span span, SuggestionMintInput input,
         'markDeletion',
       );
     }
+    // The ¶s inside the span (after the strikes).
+    applyMarkStepKeysInTx(d, plan.steps, plan.id);
 
     if (plan.taggedAny && !plan.reusing) {
       writeSuggestionRecordInTx(
@@ -136,9 +269,13 @@ OperationResult markDeletion(State state, Span span, SuggestionMintInput input,
             kind: 'deletion',
             author: input.author,
             createdAt: input.createdAt,
+            order: input.order ?? nextSuggestionOrder(),
+            groupId: input.groupId,
+            metadata: input.metadata,
           ));
     }
   });
+  return applyMarkStepRemovals(struck, plan.steps, customEquals: customEquals);
 }
 
 MarkDeletionPlan? planMarkDeletion(
@@ -156,17 +293,23 @@ MarkDeletionPlan? planMarkDeletion(
     return null;
   }
 
-  final decision = resolveCoalesce(
-    state,
-    span,
-    input.id,
-    deletionSuggestionAttr,
-    (record) => record.kind == 'deletion' && record.author == input.author,
-  );
+  final decision = input.noCoalesce
+      ? CoalesceDecision(id: input.id, reusing: false)
+      : resolveCoalesce(
+          state,
+          span,
+          input.id,
+          deletionSuggestionAttr,
+          (record) =>
+              record.kind == 'deletion' &&
+              record.author == input.author &&
+              record.groupId == input.groupId,
+        );
 
   final doc = state.doc;
   final writes = <ResolveWrite>[];
-  var taggedAny = false;
+  final steps = planMarkSteps(state, span, input.author);
+  var taggedAny = steps.any((m) => !m.remove);
 
   for (final seg in plan.segments) {
     if (seg.rangeStart >= seg.rangeEnd) continue;
@@ -195,6 +338,7 @@ MarkDeletionPlan? planMarkDeletion(
 
   return MarkDeletionPlan(
     writes: writes,
+    steps: steps,
     taggedAny: taggedAny,
     id: decision.id,
     reusing: decision.reusing,

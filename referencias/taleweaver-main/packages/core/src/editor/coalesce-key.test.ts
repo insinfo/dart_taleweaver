@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { coalesceKeyOf } from "./coalesce-key";
+import { coalesceKeyOf } from "./reduce-editor";
 import type { EditorAction } from "./editor-action";
 import { createSpan, createPosition } from "../state";
 import type { BlockId } from "../state";
@@ -16,6 +16,13 @@ describe("coalesceKeyOf", () => {
     expect(coalesceKeyOf({ type: "DELETE_FORWARD" })).toBe("delete");
     expect(coalesceKeyOf({ type: "DELETE_WORD", direction: "backward" })).toBe("delete");
     expect(coalesceKeyOf({ type: "DELETE_RANGE", span: SAMPLE_SPAN })).toBe("delete");
+  });
+
+  it("PASTE stays a discrete (non-coalescing) unit after widening", () => {
+    // T8: PASTE widened to { text?, html?, clip? }; must still key to "command".
+    expect(coalesceKeyOf({ type: "PASTE", html: "<p>x</p>" })).toBe("command");
+    expect(coalesceKeyOf({ type: "PASTE", clip: "abc", html: "<p>x</p>", text: "x" })).toBe("command");
+    expect(coalesceKeyOf({ type: "PASTE" })).toBe("command");
   });
 
   it("classifies discrete commands", () => {

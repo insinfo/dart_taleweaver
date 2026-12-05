@@ -1,27 +1,30 @@
 import type { ReadonlyAttrs } from "../attrs";
 import type { Block } from "../block";
+import type { BreakSuggestion } from "../break-tags";
 import type { BlockId, IdAllocator } from "../block-id";
 import type { BlockKind, BlockKindResolver } from "../block-kinds";
 import type { InlineContent, InlineItem } from "../inline-content";
-import type { State } from "../state";
-import { getBlock, getEmbedContent, getTemplateContent } from "../state";
-import { STATE_INTERNAL } from "../state-internal";
-import { getEmbedContentsMap, getTemplateContentsMap } from "../yjs-doc";
-import { getListDefsForState, type ListDef, type ListLevelConfig } from "../list-defs";
+import type { Document } from "../document";
+import { getBlock, getEmbedContent, getTemplateContent } from "../document";
+import { getEmbedContentIds, getTemplateContentIds } from "../document";
+import { getListDefsForDocument, type ListDef, type ListLevelConfig } from "../list-defs";
 import { getComments, type CommentRecord, type CommentReply } from "../comments";
 import {
   getSuggestions,
   type SuggestionRecord,
   type SuggestionKind,
+  type SuggestionId,
+  isValidSuggestionOrder,
 } from "../suggestions";
 import { isCounterStyle } from "../../styles/format-counter";
 import type { CounterRestart } from "../../numbering/types";
-import { buildStateFromBlocks } from "../build-state-from-blocks";
+import { buildDocumentFromBlocks } from "../build-document-from-blocks";
+import { normalizeLegacyAttrs } from "../upgrade";
 import type { DocumentSerializer } from "./document-serializer";
 import { MalformedDocumentError } from "./document-serializer";
 
 /**
- * Stable format id for the v1 human-friendly JSON serializer. A readable,
+ * Stable format id for the human-friendly JSON serializer. A readable,
  * hand-authorable document format that is LOSSLESS for everything EXCEPT tables
  * (the binary serializer is the lossless escape for table-bearing documents).
  * A future format change ships a NEW id — old JSON is never reinterpreted under
@@ -62,6 +65,10 @@ export interface JsonNode {
   readonly attrs?: Record<string, unknown>;
   readonly content?: JsonInlineItem[];
   readonly children?: JsonNode[];
+  /** Pending paragraph / section-break suggestion tags on this block (see `break-tags.ts`). */
+  readonly breakSuggestion?: { readonly insertionId?: string; readonly deletionId?: string };
+  /** A paragraph's ¶ character props (`Block.markAttrs`); omitted when empty. */
+  readonly markAttrs?: Record<string, unknown>;
 }
 
 /** A wire inline item: a styled text run OR an embed marker. `attrs`/`props` omitted when empty. */
@@ -118,41 +125,41 @@ export function createJsonDocumentSerializer(deps: {
   return {
     format: JSON_FORMAT,
 
-    encode(state: State): string {
-      const doc: JsonDocument = encodeDocument(state, blockKindResolver);
+    encode(document: Document): string {
+      const doc: JsonDocument = encodeDocument(document, blockKindResolver);
       return JSON.stringify(doc, null, 2);
     },
 
-    decode(source: string): State {
+    decode(source: string): Document {
       return decodeDocument(source, allocator, blockKindResolver);
     },
   };
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Encode: State → JsonDocument
+// Encode: Document → JsonDocument
 // ─────────────────────────────────────────────────────────────────────────
 
 function encodeDocument(
-  state: State,
+  document: Document,
   resolver: BlockKindResolver,
 ): JsonDocument {
   const root = encodeNode(
-    state,
-    state.rootId,
+    document,
+    document.rootId,
     (s, id) => getBlock(s, id),
     resolver,
   );
 
   const embedRoots = encodeForestRoots(
-    state,
-    [...getEmbedContentsMap(state[STATE_INTERNAL].doc).keys()] as BlockId[],
+    document,
+    [...getEmbedContentIds(document)],
     (s, id) => getEmbedContent(s, id),
     resolver,
   );
   const templateRoots = encodeForestRoots(
-    state,
-    [...getTemplateContentsMap(state[STATE_INTERNAL].doc).keys()] as BlockId[],
+    document,
+    [...getTemplateContentIds(document)],
     (s, id) => getTemplateContent(s, id),
     resolver,
   );
@@ -171,11 +178,11 @@ function encodeDocument(
   if (embedRoots.length > 0) out.embedContents = embedRoots;
   if (templateRoots.length > 0) out.templateContents = templateRoots;
 
-  const listDefs = encodeListDefs(state);
+  const listDefs = encodeListDefs(document);
   if (listDefs !== undefined) out.listDefs = listDefs;
-  const comments = encodeComments(state);
+  const comments = encodeComments(document);
   if (comments !== undefined) out.comments = comments;
-  const suggestions = encodeSuggestions(state);
+  const suggestions = encodeSuggestions(document);
   if (suggestions !== undefined) out.suggestions = suggestions;
 
   return out;
@@ -188,16 +195,16 @@ function encodeDocument(
  * emitted in the underlying map's key order (deterministic).
  */
 function encodeForestRoots(
-  state: State,
+  document: Document,
   ids: ReadonlyArray<BlockId>,
-  read: (s: State, id: BlockId) => Block | null,
+  read: (s: Document, id: BlockId) => Block | null,
   resolver: BlockKindResolver,
 ): JsonNode[] {
   const roots: JsonNode[] = [];
   for (const id of ids) {
-    const block = read(state, id);
+    const block = read(document, id);
     if (block !== null && block.parentId === null) {
-      roots.push(encodeNode(state, id, read, resolver));
+      roots.push(encodeNode(document, id, read, resolver));
     }
   }
   return roots;
@@ -210,12 +217,12 @@ function encodeForestRoots(
  * type (the lossless escape is the binary serializer).
  */
 function encodeNode(
-  state: State,
+  document: Document,
   id: BlockId,
-  read: (s: State, id: BlockId) => Block | null,
+  read: (s: Document, id: BlockId) => Block | null,
   resolver: BlockKindResolver,
 ): JsonNode {
-  const block = read(state, id);
+  const block = read(document, id);
   if (block === null) {
     throw new Error(`json-serializer: block "${id}" not found during encode`);
   }
@@ -234,15 +241,19 @@ function encodeNode(
     attrs?: Record<string, unknown>;
     content?: JsonInlineItem[];
     children?: JsonNode[];
+    breakSuggestion?: JsonNode["breakSuggestion"];
+    markAttrs?: Record<string, unknown>;
   } = { id: block.id, type: block.type };
 
   if (Object.keys(block.attrs).length > 0) {
     node.attrs = { ...block.attrs };
   }
+  if (block.breakSuggestion !== undefined) node.breakSuggestion = { ...block.breakSuggestion };
+  if (block.markAttrs !== undefined) node.markAttrs = { ...block.markAttrs };
 
   switch (kind) {
     case "container":
-      node.children = encodeChildren(state, block, read, resolver);
+      node.children = encodeChildren(document, block, read, resolver);
       break;
     case "inline-bearing-leaf":
       node.content = encodeInlineContent(block.inlineContent);
@@ -261,16 +272,16 @@ function encodeNode(
 
 /** Walk a container's `firstChildId` → `nextSiblingId` chain, encoding each child. */
 function encodeChildren(
-  state: State,
+  document: Document,
   parent: Block,
-  read: (s: State, id: BlockId) => Block | null,
+  read: (s: Document, id: BlockId) => Block | null,
   resolver: BlockKindResolver,
 ): JsonNode[] {
   const out: JsonNode[] = [];
   let childId = parent.firstChildId;
   while (childId !== null) {
-    out.push(encodeNode(state, childId, read, resolver));
-    const child = read(state, childId);
+    out.push(encodeNode(document, childId, read, resolver));
+    const child = read(document, childId);
     if (child === null) break;
     childId = child.nextSiblingId;
   }
@@ -301,8 +312,8 @@ function encodeInlineItem(item: InlineItem): JsonInlineItem {
   return out;
 }
 
-function encodeListDefs(state: State): Record<string, ListDef> | undefined {
-  const defs = getListDefsForState(state);
+function encodeListDefs(document: Document): Record<string, ListDef> | undefined {
+  const defs = getListDefsForDocument(document);
   if (defs.size === 0) return undefined;
   const out: Record<string, ListDef> = {};
   for (const listId of [...defs.keys()].sort()) {
@@ -319,9 +330,9 @@ function encodeListDefs(state: State): Record<string, ListDef> | undefined {
  * marker embeds in inline content, so it is NEVER serialized.
  */
 function encodeComments(
-  state: State,
+  document: Document,
 ): Record<string, BareCommentRecord> | undefined {
-  const comments = getComments(state);
+  const comments = getComments(document);
   if (comments.length === 0) return undefined;
   const out: Record<string, BareCommentRecord> = {};
   // Stable order: sort by id.
@@ -344,21 +355,32 @@ function encodeComments(
  * range is reconstructed on decode from the suggestion-id-tagged inline items).
  */
 function encodeSuggestions(
-  state: State,
+  document: Document,
 ): Record<string, BareSuggestionRecord> | undefined {
-  const suggestions = getSuggestions(state);
+  const suggestions = getSuggestions(document);
   if (suggestions.length === 0) return undefined;
   const out: Record<string, BareSuggestionRecord> = {};
   const sorted = [...suggestions].sort((a, b) =>
     a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
   );
   for (const s of sorted) {
-    const bare: { kind: SuggestionRecord["kind"]; author: string; createdAt: number; proposedAttrs?: Readonly<Record<string, unknown>> } = {
+    const bare: {
+      kind: SuggestionRecord["kind"];
+      author: string;
+      createdAt: number;
+      order?: number;
+      proposedAttrs?: Readonly<Record<string, unknown>>;
+      groupId?: string;
+      metadata?: Readonly<Record<string, unknown>>;
+    } = {
       kind: s.kind,
       author: s.author,
       createdAt: s.createdAt,
     };
+    if (s.order !== undefined) bare.order = s.order;
     if (s.proposedAttrs !== undefined) bare.proposedAttrs = { ...s.proposedAttrs };
+    if (s.groupId !== undefined) bare.groupId = s.groupId;
+    if (s.metadata !== undefined) bare.metadata = { ...s.metadata };
     out[s.id] = bare;
   }
   return out;
@@ -375,14 +397,14 @@ function resolveKind(resolver: BlockKindResolver, type: string): BlockKind {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Decode: JSON string → State
+// Decode: JSON string → Document
 // ─────────────────────────────────────────────────────────────────────────
 
 function decodeDocument(
   source: string,
   allocator: IdAllocator,
   resolver: BlockKindResolver,
-): State {
+): Document {
   let parsed: unknown;
   try {
     parsed = JSON.parse(source);
@@ -407,7 +429,7 @@ function decodeDocument(
     flattenNode(node, null, templateContents, allocator, resolver);
   }
 
-  return buildStateFromBlocks({
+  return buildDocumentFromBlocks({
     rootId,
     blocks,
     embedContents: embedContents.length > 0 ? embedContents : undefined,
@@ -415,6 +437,7 @@ function decodeDocument(
     listDefs: decodeListDefs(parsed.listDefs),
     comments: decodeComments(parsed.comments),
     suggestions: decodeSuggestions(parsed.suggestions),
+    resolver,
   });
 }
 
@@ -449,6 +472,8 @@ function flattenNode(
   const attrs = decodeAttrs(raw.attrs);
   const kind = resolveKind(resolver, type);
   const inlineContent = decodeInlineContent(kind, raw.content);
+  const breakSuggestion = decodeBreakSuggestion(raw.breakSuggestion);
+  const markAttrs = isRecord(raw.markAttrs) && Object.keys(raw.markAttrs).length > 0 ? decodeAttrs(raw.markAttrs) : undefined;
 
   // Push self FIRST (document order), with child/sibling links patched in below.
   const selfIndex = out.length;
@@ -463,6 +488,8 @@ function flattenNode(
       firstChildId: null,
       lastChildId: null,
       inlineContent,
+      ...(breakSuggestion !== undefined ? { breakSuggestion } : {}),
+      ...(markAttrs !== undefined ? { markAttrs } : {}),
     }) as Block,
   );
 
@@ -513,6 +540,17 @@ function flattenNode(
   return { id, index: selfIndex };
 }
 
+/** A node's break-suggestion tags (string ids only; anything else is dropped). */
+function decodeBreakSuggestion(raw: unknown): BreakSuggestion | undefined {
+  if (!isRecord(raw)) return undefined;
+  const out: { insertionId?: SuggestionId; deletionId?: SuggestionId } = {};
+  for (const field of ["insertionId", "deletionId"] as const) {
+    const v = raw[field];
+    if (typeof v === "string") out[field] = v as SuggestionId;
+  }
+  return Object.keys(out).length > 0 ? Object.freeze(out) : undefined;
+}
+
 /**
  * Reconstruct a block's `inlineContent` from its KIND (NOT from the presence of
  * the `content` key — that is the whole point of the kind-driven schema):
@@ -537,18 +575,28 @@ function decodeInlineItem(raw: unknown): InlineItem {
     return Object.freeze({
       kind: "text",
       text: raw.text,
-      attrs: decodeAttrs(raw.attrs),
+      attrs: decodeInlineAttrs(raw.attrs),
     });
   }
   if (typeof raw.embed === "string") {
     return Object.freeze({
       kind: "embed",
       embedType: raw.embed,
-      attrs: decodeAttrs(raw.attrs),
+      attrs: decodeInlineAttrs(raw.attrs),
       properties: decodeProps(raw.props),
     });
   }
   throw new MalformedDocumentError(JSON_FORMAT);
+}
+
+/**
+ * Inline-run attrs: the same normalization as `upgradeDocument` (stored `null`
+ * values are dropped — the current storage never holds them — and a legacy single
+ * `formattingSuggestionId` becomes its per-suggestion tag). The JSON format is
+ * unchanged; only its decoder normalizes.
+ */
+function decodeInlineAttrs(raw: unknown): ReadonlyAttrs {
+  return Object.freeze(normalizeLegacyAttrs(decodeAttrs(raw)));
 }
 
 function decodeAttrs(raw: unknown): ReadonlyAttrs {
@@ -567,7 +615,7 @@ function decodeProps(raw: unknown): Readonly<Record<string, unknown>> {
  * Decode + VALIDATE the `listDefs` side-table. This is an INGRESS surface
  * (hand-authored JSON), so every record is validated field-by-field and a
  * mismatch throws `MalformedDocumentError` — a malformed def must NOT crash raw
- * in `writeListDefInTx` (`def.levels.map`) nor slip a corrupt level into State.
+ * in `writeListDefInTx` (`def.levels.map`) nor slip a corrupt level into Document.
  * Each `ListDef` is reconstructed from validated named fields (no blind cast).
  */
 function decodeListDefs(raw: unknown): Record<string, ListDef> | undefined {
@@ -661,7 +709,7 @@ function isSuggestionKind(value: unknown): value is SuggestionKind {
  * Decode + VALIDATE the `suggestions` side-table. INGRESS surface: an invalid
  * `kind` (not in the {@link SuggestionKind} union), a missing `author`, or a
  * non-object `proposedAttrs` must throw `MalformedDocumentError` rather than be
- * silently accepted corrupt into State. Each record is built from validated
+ * silently accepted corrupt into Document. Each record is built from validated
  * named fields ONLY (id from the map key; no `...rec` spread).
  */
 function decodeSuggestions(raw: unknown): SuggestionRecord[] | undefined {
@@ -673,21 +721,19 @@ function decodeSuggestions(raw: unknown): SuggestionRecord[] | undefined {
     if (!isSuggestionKind(rec.kind)) throw new MalformedDocumentError(JSON_FORMAT);
     if (typeof rec.author !== "string") throw new MalformedDocumentError(JSON_FORMAT);
     if (typeof rec.createdAt !== "number") throw new MalformedDocumentError(JSON_FORMAT);
-    const record: SuggestionRecord =
-      rec.proposedAttrs === undefined
-        ? {
-            id: id as SuggestionRecord["id"],
-            kind: rec.kind,
-            author: rec.author,
-            createdAt: rec.createdAt,
-          }
-        : {
-            id: id as SuggestionRecord["id"],
-            kind: rec.kind,
-            author: rec.author,
-            createdAt: rec.createdAt,
-            proposedAttrs: decodeProposedAttrs(rec.proposedAttrs),
-          };
+    if (rec.groupId !== undefined && typeof rec.groupId !== "string") throw new MalformedDocumentError(JSON_FORMAT);
+    if (rec.order !== undefined && !isValidSuggestionOrder(rec.order)) throw new MalformedDocumentError(JSON_FORMAT);
+    if (rec.metadata !== undefined && !isRecord(rec.metadata)) throw new MalformedDocumentError(JSON_FORMAT);
+    const record: SuggestionRecord = {
+      id: id as SuggestionRecord["id"],
+      kind: rec.kind,
+      author: rec.author,
+      createdAt: rec.createdAt,
+      ...(isValidSuggestionOrder(rec.order) ? { order: rec.order } : {}),
+      ...(rec.proposedAttrs !== undefined ? { proposedAttrs: decodeProposedAttrs(rec.proposedAttrs) } : {}),
+      ...(typeof rec.groupId === "string" ? { groupId: rec.groupId } : {}),
+      ...(isRecord(rec.metadata) ? { metadata: Object.freeze({ ...rec.metadata }) } : {}),
+    };
     out.push(record);
   }
   return out;

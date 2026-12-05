@@ -1,5 +1,138 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-05 (d):
+- **Coordenadas de página (bug crítico)**: filhos de `PageBox` passaram de
+  coordenadas de documento para relativas à página, com margens aplicadas e
+  `PageBox` = folha inteira (contrato TS `paginate.ts`/`virtual-layout-tree.ts`);
+  insets crescentes `max(margem, header/footer)`; fragmentos rebaseados.
+- **Tabelas**: cada célula é um BFC (parágrafos via `layoutBlockInline` com dono
+  = parágrafo), `columnWidths` como frações (TS), altura de linha/rowSpan
+  (Passes B/C), fragmentação sem fragmentos de 1 linha; cross-ref de página em
+  célula substituída.
+- **Canvas**: `MultiColumnBox` pintado com `column-rule`.
+- **Modo sugestão**: `planMarkSteps` (¶ internos em seleção multi-bloco), Enter
+  com seleção, paste multilinha com chaves de break, Backspace em list-item
+  (unlist/outdent), Backspace/Delete em fronteira de seção sem exceção.
+  Divergência: quebra de seção inserida no início de parágrafo + Backspace
+  funde os parágrafos (TS mantém separados).
+- **Core**: `createDecorationSet` mantém peças vazias de borda; `DecorationLayers`
+  re-deriva por `touched`; accept/reject de sugestão desfazível; ações só de
+  seleção preservam o `State`.
+- **Digital**: API de decorações do `DigitalEditorHost` (widgets, realces,
+  estilos de grupo, `suggestionRects`, ponteiro, hop de setas, sessão de busca).
+- **Print web**: `DomMirrorHost`, `reconcileMirror`, seleção no espelho,
+  `WidgetOverlay`, `PrintEditorDomBinding`, `placeWidgets`.
+- **Yjs**: 189 casos da suíte TS portados (172 passam, 17 skip com motivo —
+  APIs v14/attribution e recursos ausentes do UndoManager); correções de
+  sync causal, `mergeUpdates`, DeleteSet recursivo, deltas de formatação,
+  `createDocFromSnapshot`, relpos binário, undo/redo.
+- **Pendente**: auto-layout intrínseco de colunas de tabela; margens de
+  parágrafo dentro de células; UndoManager sem eventos/`deleteFilter`/
+  `trackedOrigins` por classe; 117 casos Yjs v14 (IdMap/IdSet/attribution/
+  delta/doc/y-xml).
+- **Validação**: format, analyze (0), `dart test` (1114 passed, 18 skipped),
+  Chrome (179 passed), `dart compile js -O2` verdes.
+
+Checkpoint 2026-12-05 (c): layout de produção migrado e paridade de campos:
+- **Print produção por spans**: `layoutBlockInline` (bfc.dart) substitui o
+  achatamento em texto puro em `LayoutDriver`, `virtual_layout_tree` e
+  parágrafos-folha de `template_layout` — embeds atômicos (1 offset), estilos
+  por run, `text-align`, bidi, tabs; espaços finais pendurados no alinhamento;
+  runs com x relativo à linha (corrige deslocamento duplo em center/end/RTL);
+  fix de largura perdida após quebra suave em `layoutInlineText`.
+- **Campos tardios (TS collect/resolve/substitute/patch-field-widths)**:
+  `collect_page_fields`, `resolve_page_fields`, `substitute_layout_fields`,
+  `layout_field_convergence`; cross-reference em modo página resolvida após
+  paginação; page-number/page-count de template como átomos; `/GoTo` no PDF via
+  `metadata.targetId` do run.
+- **Render**: cross-reference como átomo inline-block (`cross_reference_atom`),
+  invalidação incremental do host quando o alvo some.
+- **Digital**: glifos ¶ rastreados / "Section Break" (`endAnchorAttr` em
+  `render_to_dom`), indicador de ¶ selecionado, `normalizeCaret`, cell-clip
+  re-observando glifos.
+- **Reducer**: ¶ rastreado em modo sugestão (Enter, Backspace/Delete na
+  fronteira, quebra de seção) com aceitar/rejeitar estrutural.
+- **Canvas**: `font_config` (`buildCssFontString`), shaper e pintura usando a
+  string CSS completa (antes o shaper media em `10px sans-serif`);
+  `canvas_measurer`, `offscreen_surface`, `image_cache`.
+- **Pendente**: células de tabela ainda usam texto achatado (cross-ref de página
+  em célula mostra "00"); `markDeletion` multi-bloco sem ¶ internos; paste
+  multilinha sugerido ainda grava embeds legados; Backspace no início de
+  list-item em sugestão; Backspace direto no início de seção lança
+  `cross-parent spans`.
+- **Validação**: format, analyze (0), `dart test` (858 passed, 1 skipped),
+  Chrome (86 passed), `dart compile js -O2` verdes.
+
+Checkpoint 2026-12-05 (b): novo lote portado em paralelo:
+- **IFC**: `ifc_align.dart` (`computeAlignmentOffset`, `computeJustifyExpansions`)
+  com justificação exata (soma == gap; espaço final pendurado, não esticado;
+  linha não justificada RTL ancorada à direita); spans atômicos para
+  inline-block/embeds em `layoutBlockTree` (1 unidade de offset, largura medida
+  no estilo próprio, `verticalAlign` super/sub elevando a baseline).
+- **Geometria print**: `locateTableCellAtPoint`, `pageOfFieldTarget` +
+  `PageSpanIndex` (adaptadores para páginas/`buildPageIndex`), `establishesNewBFC`,
+  `computeDecorationRects`/`blockIdsInBand` e `mapKeyEvent`/`NavIntent` do print
+  (`key_handler.dart`); fix de tipo em `buildBoundaryMarkIndex`.
+- **Render**: `buildFootnoteMarker` (sobrescrito 0.75em) para `footnote-anchor`,
+  renumeração incremental de âncoras e corpo da nota com `"1."` (paridade TS).
+- **Digital**: `createCellClip`/`clipGlyph` ligado ao `DigitalEditorHost`
+  (glifos ¶ pendurados ainda não renderizados no DOM Dart).
+- **Hyphenation**: aliases `createMockHyphenator`/`createLiangHyphenator`.
+- Teste Ctrl+Enter do host fixado em `mac: false` (falhava só no macOS).
+- ~~Pendente: layout de produção em texto puro~~ → resolvido no checkpoint (c).
+- **Validação**: format, `dart analyze` (0 issues), `dart test` (738 passed,
+  1 skipped), testes browser Chrome (59 passed) e `dart compile js -O2` verdes.
+
+Checkpoint 2026-12-05: referência `referencias/taleweaver-main` atualizada para
+o `main` upstream (`8665929` → `4e9ce47`, até o PR #169) e portabilidade
+expandida em paralelo com compatibilidade preservada:
+- **Separação pura VM/Web**: criada a superfície pura `lib/taleweaver_core.dart`
+  e `lib/taleweaver_pdf.dart` mantendo `lib/taleweaver.dart` com os adaptadores
+  browser em `lib/src/taleweaver_web.dart`.
+- **PDF puro (`lib/src/pdf/`)**: portado `@taleweaver/pdf` completo em Dart puro
+  (FlateDecode RFC 1950/1951, `PdfWriter`/`parsePdf`, Standard-14, subsetting
+  TrueType `glyf` e OpenType CFF com `/ToUnicode` e exclusão de soft-hyphen,
+  JPEG/PNG + `/SMask`, Tagged PDF/UA `/StructTreeRoot` + `/MCID`, `/Outlines`,
+  links `/URI`/`/GoTo` e emissão multipágina de `PageBox`).
+- **Layout Unicode & Texto**: corrigido `text_tokenize.dart`; UAX #14 LB1–LB31
+  completo (Unicode 16); UAX #9 completo incluindo regra L1; `IntrinsicContribution`
+  e `IntrinsicSizesCache`.
+- **Footnotes, Cascade & Acessibilidade**: pacote `lib/src/core/footnotes/`
+  completo (incluindo ciclo `symbol`), correção de `EmLength` em
+  `flatten_lengths.dart`, `cascade_bodies`/`cascade_embed_contents`/`cascade_template_contents`,
+  e `accessibility.dart` com travessia cross-tree, listas aninhadas por nível,
+  `headerRowCount`, mesclagem de runs adjacentes e suporte a `text-box`/`shape`.
+- **Core State, Marks, Bookmarks, Fragments & Decorations**: `typedef Document = State`,
+  `SnapshotCache` em overlay imutável + `peekBlock`, `MarkSpec`/`registerMark`,
+  `active_formatting`/`word_count`/`mark_ranges`, `bookmarks` e cross-references,
+  object-block ranges (`object_range`, `paragraph_mark`, `span_iteration`,
+  `delete_range`), sugestões empilhadas `formattingSuggestionId:<id>` +
+  `SuggestionGroup` + `break_tags`/`break_suggestions`, `extractFragment`/
+  `insertFragment`/`fragment_clip`/`base64`, correções em `html_decode`/`html_encode`/
+  `json_serializer`, `InlineContent.toJson()` (fix em `TwUndoManager`),
+  `PositionMapping` e `lib/src/core/decorations/`.
+- **Editor Shell, Extensions, Proposals, Anchors & FindSession**: `Editor`
+  mutável (`createEditor`, fila reentrante `dispatch`, `subscribe`, `snapshot`,
+  `setConfig`, rollback), `Edit`/`applyEdit`, `DocumentChange`, `MappingLog`,
+  `AnchorSet`, `FindSession`, `typing_attrs`, `atomic_marks`, `extensions`
+  (`TRANSACTION`, `Command`, `keymap`, `InputRule`, `Trigger`), `proposals`
+  (`PROPOSE`/`dispatchProposal`), `SetMarkAction`/`RemoveMarkAction`/
+  `InsertLineBreakAction`/`PasteAction` rico e `ApplyForeignChangeAction`.
+- **Render, Print & Digital**: `resolveCrossReference` por bookmark, TOC via
+  `buildTocEntrySubtree`, `renderCascadedIncremental` com reuso, `LayoutDriver`,
+  `pdf_outline`, `resolve_goto_destination`, IFC multi-span/bidi/alinhamento/tabs,
+  BFC com margens/padding/bordas, `line_navigation`/`visual_motion`/`comment_rects`/
+  `suggestion_rects`/`paint_cache`, `dartHtmlParser` via `package:html`, clipboard
+  rico 3-formatos (`text/plain`, `text/html`, `application/x-taleweaver-clip`),
+  `Ctrl/Cmd+Shift+V`, `decorate_dom`, `selected_paragraphs` e mapeamento de
+  blocos-objeto na selection bridge.
+- **Yjs CRDT (`lib/src/yjs/`)**: unificação YATA em `YText`/`YArray`/`YMap`,
+  `insertEmbed`/`applyDelta`/`toDelta` com sync V1/V2, `YUndoManager` colaborativo
+  com `redone`, `YEvent` com `delta`/`keys`/`observeDeep` e subdocs em `YDoc`.
+- **Validação**: `dart format --output=none --set-exit-if-changed lib test web`,
+  `dart analyze` (0 issues), `dart test` (**546 passed, 1 skipped opt-in E2E**)
+  e `dart compile js web/main.dart -O2` verdes.
+
 Checkpoint 2026-08-02: `WordPaginationController` deixou de agendar reflow
 para transações somente de seleção. A medição continua sendo solicitada para
 mudanças reais de conteúdo, seções, templates ou geometria, preservando a

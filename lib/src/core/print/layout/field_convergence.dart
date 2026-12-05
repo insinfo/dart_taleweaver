@@ -8,6 +8,7 @@ library;
 
 import '../../render/render_node.dart';
 import '../../state/page_field.dart';
+import 'collect_page_fields.dart' show isCrossRefPageAtom;
 
 const int maxFieldConvergenceIterations = 5;
 const double fieldWidthEpsilon = 0.01;
@@ -19,7 +20,10 @@ class ConvergenceField {
   const ConvergenceField(this.embedKey, this.reservedWidth);
 }
 
-/// Extracts page-field placeholders from a rendered template tree.
+/// Extracts layout-field placeholders from a rendered tree: page-field
+/// atoms and page-mode cross-reference atoms with a target (TS
+/// `collectPageFields`; see `collect_page_fields.dart` for the full
+/// [FieldSpec] walk the layout producers use).
 ///
 /// Keys are stable inline render keys (`block/inline/index`), matching the
 /// identity used by the TypeScript field-convergence driver.
@@ -32,6 +36,11 @@ List<ConvergenceField> collectPageFields(RenderNode root,
       if (metadata?.embedType == pageFieldEmbedType &&
           isPageFieldKind(metadata?.fieldKind)) {
         result.add(ConvergenceField(node.key, reservedWidth));
+        return;
+      }
+      if (isCrossRefPageAtom(node) && metadata?.targetId != null) {
+        result.add(ConvergenceField(node.key, reservedWidth));
+        return;
       }
       for (final child in node.children) visit(child);
     }

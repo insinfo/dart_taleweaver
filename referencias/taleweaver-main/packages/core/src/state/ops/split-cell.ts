@@ -1,10 +1,11 @@
 import type * as Y from "yjs";
-import type { State, OperationResult } from "../state";
-import { applyOperation, getBlock } from "../state";
+import type { Document, OperationResult } from "../document";
+import { applyOperation, getBlock } from "../document";
 import type { BlockId, IdAllocator } from "../block-id";
 import type { ReadonlyAttrs } from "../attrs";
-import { getBlocksMap, getYBlock, requireInTransaction } from "../yjs-doc";
-import { buildYBlock } from "../y-block";
+import { requireInTransaction } from "../yjs-doc";
+import { setCellSpan, implicitSlots, createCell } from "../table-storage";
+import { getRegistry } from "../registry";
 import { assertNoIdCollision } from "../id-collision-check";
 import { setBlockAttrsInTx } from "./set-block-attrs";
 import { buildTableGrid } from "../table-context";
@@ -12,7 +13,7 @@ import type { TableContext } from "../table-context";
 
 /**
  * Pre-computed mutation plan for `splitCellInTx`. Everything is derived from the
- * PRE-mutation occupancy grid (F5): the surviving cell's de-spanned attrs and,
+ * PRE-mutation occupancy grid: the surviving cell's de-spanned attrs and,
  * per affected grid row, the run of brand-new 1×1 cells to splice in plus the
  * existing sibling cells they sit between.
  */
@@ -40,20 +41,20 @@ export interface SplitCellPlan {
  * filled with new empty 1×1 cells. Caret is unchanged (the handler's concern).
  *
  * Caller (the editor handler) must have resolved `ctx` via `resolveTableContext`
- * and guarded the ragged case. This op is a NO-OP (returns the same `state`) when
+ * and guarded the ragged case. This op is a NO-OP (returns the same `document`) when
  * the caret cell is not a real span — `planSplitCell` returns null.
  *
  * MAIN-TREE ONLY. The grid column count is unchanged (the rectangle's columns
  * already existed), so `columnWidths` is untouched.
  */
 export function splitCell(
-  state: State,
+  document: Document,
   ctx: TableContext,
   allocator: IdAllocator,
 ): OperationResult {
-  const plan = planSplitCell(state, ctx, allocator);
-  if (plan === null) return { state, dirtyIds: new Set<BlockId>() };
-  return applyOperation(state, (doc) => {
+  const plan = planSplitCell(document, ctx, allocator);
+  if (plan === null) return { document, dirtyIds: new Set<BlockId>() };
+  return applyOperation(document, (doc) => {
     splitCellInTx(doc, plan);
   });
 }
@@ -69,11 +70,11 @@ export function splitCell(
  * is correctly excluded, and the new cells land relative to the row's own cells.
  */
 export function planSplitCell(
-  state: State,
+  document: Document,
   ctx: TableContext,
   allocator: IdAllocator,
 ): SplitCellPlan | null {
-  const grid = buildTableGrid(state, ctx.tableId);
+  const grid = buildTableGrid(document, ctx.tableId);
   if (grid === null) return null;
   const target = grid.cells.find((c) => c.cellId === ctx.cellId);
   if (target === undefined) return null;
@@ -84,7 +85,7 @@ export function planSplitCell(
   const lastRow = r0 + target.rowSpan - 1;
   const lastCol = c0 + target.colSpan - 1;
 
-  const cell = getBlock(state, ctx.cellId);
+  const cell = getBlock(document, ctx.cellId);
   if (cell === null) return null;
   const survivorAttrs = dropSpanAttrs(cell.attrs);
 
@@ -142,71 +143,24 @@ function dropSpanAttrs(attrs: ReadonlyAttrs): ReadonlyAttrs {
  */
 export function splitCellInTx(doc: Y.Doc, plan: SplitCellPlan): void {
   requireInTransaction(doc, "splitCell");
-
-  const blocksMap = getBlocksMap(doc);
   for (const row of plan.rows) {
     for (const nc of row.newCells) {
       assertNoIdCollision(doc, nc.cellId, "splitCell");
       assertNoIdCollision(doc, nc.paragraphId, "splitCell");
     }
   }
-
+  // Unmerge = drop the span keys: every covered cell shows its PHYSICAL flow again
+  // (nothing moves). Slots without a real cell get the planner's fresh cells.
+  const reg = getRegistry(doc);
+  const ce = reg.get(plan.cellId);
+  const tableId = ce === undefined ? undefined : reg.get(String(ce.get("row")))?.get("table");
+  setCellSpan(doc, plan.cellId, null, null);
   setBlockAttrsInTx(doc, plan.cellId, plan.survivorAttrs, "splitCell");
-
+  if (typeof tableId !== "string") return;
   for (const row of plan.rows) {
-    const seq = row.newCells;
-    for (const [i, nc] of seq.entries()) {
-      const prevCell = seq[i - 1];
-      const nextCell = seq[i + 1];
-      const prev = i === 0 ? row.prevCellId : (prevCell?.cellId ?? null);
-      const next = i === seq.length - 1 ? row.nextCellId : (nextCell?.cellId ?? null);
-      blocksMap.set(
-        nc.cellId,
-        buildYBlock({
-          type: "table-cell",
-          attrs: {},
-          parentId: row.rowId,
-          prevSiblingId: prev,
-          nextSiblingId: next,
-          firstChildId: nc.paragraphId,
-          lastChildId: nc.paragraphId,
-          inlineContent: null,
-        }),
-      );
-      blocksMap.set(
-        nc.paragraphId,
-        buildYBlock({
-          type: "paragraph",
-          attrs: {},
-          parentId: nc.cellId,
-          prevSiblingId: null,
-          nextSiblingId: null,
-          firstChildId: null,
-          lastChildId: null,
-          inlineContent: { items: [] },
-        }),
-      );
-    }
-
-    // Re-link the surrounding existing siblings to the ends of the new run
-    // (insertBlock boundary discipline: write row first/lastChildId only at a head/tail).
-    const firstCell = seq[0];
-    const lastCell = seq[seq.length - 1];
-    if (firstCell === undefined || lastCell === undefined) {
-      throw new Error("splitCell: row has no new cells (unreachable)");
-    }
-    const first = firstCell.cellId;
-    const last = lastCell.cellId;
-    if (row.prevCellId !== null) {
-      getYBlock(doc, row.prevCellId, "splitCell").set("nextSiblingId", first);
-    }
-    if (row.nextCellId !== null) {
-      getYBlock(doc, row.nextCellId, "splitCell").set("prevSiblingId", last);
-    }
-    if (row.prevCellId === null || row.nextCellId === null) {
-      const yRow = getYBlock(doc, row.rowId, "splitCell");
-      if (row.prevCellId === null) yRow.set("firstChildId", first);
-      if (row.nextCellId === null) yRow.set("lastChildId", last);
-    }
+    implicitSlots(doc, tableId, row.rowId).forEach((col, i) => {
+      const nc = row.newCells[i];
+      if (nc !== undefined) createCell(doc, row.rowId, col, nc.cellId, nc.paragraphId);
+    });
   }
 }

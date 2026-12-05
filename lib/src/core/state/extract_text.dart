@@ -6,6 +6,7 @@ library;
 import 'dart:math';
 
 import 'block_position.dart';
+import 'bookmarks.dart';
 import 'comments.dart';
 import 'inline_content.dart';
 import 'page_field.dart';
@@ -27,6 +28,8 @@ String builtinEmbedSerializer(EmbedItem item) {
       return '\t';
     case commentStartEmbedType:
     case commentEndEmbedType:
+    case bookmarkStartEmbedType:
+    case bookmarkEndEmbedType:
     case blockJoinSuggestionEmbedType:
     case blockSplitSuggestionEmbedType:
       return '';

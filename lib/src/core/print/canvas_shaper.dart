@@ -8,6 +8,7 @@ import '../layout/text_shaper.dart';
 import '../layout/text_spacing.dart';
 import '../styles/computed_style.dart';
 import '../styles/writing_mode.dart';
+import 'font_config.dart';
 
 /// Shapes one UAX #29 grapheme cluster at a time using Canvas2D metrics.
 ///
@@ -28,13 +29,10 @@ class _CanvasShaper implements TextShaper {
   final web.CanvasRenderingContext2D context;
   _CanvasShaper(this.context);
 
+  // The canonical `ctx.font` string lives in font_config.dart (same as the TS
+  // canvas shaper, which calls `buildCssFontString`).
   void _setFont(ComputedStyle style) {
-    final size =
-        (style.fontSize is num ? style.fontSize as num : 16).toDouble();
-    final weight = style.fontWeight.toString().split('.').last;
-    final italic = style.fontStyle.toString().split('.').last == 'italic';
-    context.font =
-        '${italic ? 'italic ' : ''}$weight ${size}px ${style.fontFamily}';
+    context.font = buildCssFontStringFromComputed(style);
   }
 
   @override

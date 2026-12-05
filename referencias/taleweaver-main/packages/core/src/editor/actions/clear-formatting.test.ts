@@ -1,7 +1,7 @@
+import { finalSectionOf } from "../../test-utils/document-builders";
 import { describe, it, expect } from "vitest";
 import {
-  createInitialEditorState,
-  reduceEditor,
+  createEditor,
   createDefaultComponentRegistry,
   createDefaultAttrRegistry,
   getBlock,
@@ -22,11 +22,11 @@ function makeConfig(): EditorConfig {
 
 /** All text items from the doc's first (and only) paragraph. */
 function textItems(
-  editor: ReturnType<typeof createInitialEditorState>,
+  editor: ReturnType<typeof createEditor>,
 ): TextItem[] {
-  const root = getBlock(editor.state, editor.state.rootId);
+  const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
   if (root === null || root.firstChildId === null) return [];
-  const p = getBlock(editor.state, root.firstChildId);
+  const p = getBlock(editor.document, root.firstChildId);
   if (p === null || p.inlineContent === null) return [];
   return p.inlineContent.items.filter(
     (i): i is TextItem => i.kind === "text",
@@ -34,35 +34,31 @@ function textItems(
 }
 
 function selectAll(
-  editor: ReturnType<typeof createInitialEditorState>,
+  editor: ReturnType<typeof createEditor>,
   length: number,
-  config: EditorConfig,
-): ReturnType<typeof createInitialEditorState> {
-  const root = getBlock(editor.state, editor.state.rootId);
+): ReturnType<typeof createEditor> {
+  const root = getBlock(editor.document, finalSectionOf(editor.document)); // the root holds sections
   if (root === null || root.firstChildId === null) throw new Error("no para");
   const pId = root.firstChildId;
-  return reduceEditor(
-    editor,
-    {
+  editor.dispatch({
       type: "SET_SELECTION",
       selection: createSpan(createPosition(pId, 0), createPosition(pId, length)),
-    },
-    config,
-  );
+    });
+    return editor;
 }
 
 describe("handleClearFormatting", () => {
   it("removes every inline-format attr from each text item in the selection", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "format me" }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "format me" });
     // Apply a spread of inline formats: bold + color + font size.
-    editor = selectAll(editor, 9, config);
-    editor = reduceEditor(editor, { type: "TOGGLE_STYLE", style: "bold" }, config);
-    editor = selectAll(editor, 9, config);
-    editor = reduceEditor(editor, { type: "SET_TEXT_COLOR", color: "#ff0000" }, config);
-    editor = selectAll(editor, 9, config);
-    editor = reduceEditor(editor, { type: "SET_FONT_SIZE", size: 24 }, config);
+    editor = selectAll(editor, 9);
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    editor = selectAll(editor, 9);
+    editor.dispatch({ type: "SET_TEXT_COLOR", color: "#ff0000" });
+    editor = selectAll(editor, 9);
+    editor.dispatch({ type: "SET_FONT_SIZE", size: 24 });
 
     // Sanity: the formats actually landed.
     const before = textItems(editor);
@@ -71,8 +67,8 @@ describe("handleClearFormatting", () => {
     expect(before.some((i) => i.attrs.color === "#ff0000")).toBe(true);
     expect(before.some((i) => i.attrs.fontSize === 24)).toBe(true);
 
-    editor = selectAll(editor, 9, config);
-    editor = reduceEditor(editor, { type: "CLEAR_FORMATTING" }, config);
+    editor = selectAll(editor, 9);
+    editor.dispatch({ type: "CLEAR_FORMATTING" });
 
     const after = textItems(editor);
     // The text content survives untouched.
@@ -87,39 +83,39 @@ describe("handleClearFormatting", () => {
 
   it("no-ops on an already-clean selection (returns the same editor ref)", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "plain text" }, config);
-    editor = selectAll(editor, 10, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "plain text" });
+    editor = selectAll(editor, 10);
     const before = editor;
-    editor = reduceEditor(editor, { type: "CLEAR_FORMATTING" }, config);
-    // State-equality short-circuit: nothing to clear → same editor object.
+    editor.dispatch({ type: "CLEAR_FORMATTING" });
+    // Document-equality short-circuit: nothing to clear → same editor object.
     expect(editor).toBe(before);
   });
 
   it("no-ops on a collapsed selection (same state reference)", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "hello" }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "hello" });
     const before = editor;
     // Collapsed at end of insert.
-    editor = reduceEditor(editor, { type: "CLEAR_FORMATTING" }, config);
+    editor.dispatch({ type: "CLEAR_FORMATTING" });
     // Same state reference (no-op; reducer entry-clears lastDirtyIds).
-    expect(editor.state).toBe(before.state);
+    expect(editor.document).toBe(before.document);
   });
 
   it("undo restores all the cleared formatting in one step", () => {
     const config = makeConfig();
-    let editor = createInitialEditorState(config);
-    editor = reduceEditor(editor, { type: "INSERT_TEXT", text: "format me" }, config);
-    editor = selectAll(editor, 9, config);
-    editor = reduceEditor(editor, { type: "TOGGLE_STYLE", style: "bold" }, config);
-    editor = selectAll(editor, 9, config);
-    editor = reduceEditor(editor, { type: "SET_TEXT_COLOR", color: "#ff0000" }, config);
-    editor = selectAll(editor, 9, config);
-    editor = reduceEditor(editor, { type: "SET_FONT_SIZE", size: 24 }, config);
+    let editor = createEditor(config);
+    editor.dispatch({ type: "INSERT_TEXT", text: "format me" });
+    editor = selectAll(editor, 9);
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    editor = selectAll(editor, 9);
+    editor.dispatch({ type: "SET_TEXT_COLOR", color: "#ff0000" });
+    editor = selectAll(editor, 9);
+    editor.dispatch({ type: "SET_FONT_SIZE", size: 24 });
 
-    editor = selectAll(editor, 9, config);
-    editor = reduceEditor(editor, { type: "CLEAR_FORMATTING" }, config);
+    editor = selectAll(editor, 9);
+    editor.dispatch({ type: "CLEAR_FORMATTING" });
     // Cleared.
     for (const item of textItems(editor)) {
       for (const key of INLINE_FORMAT_ATTR_KEYS) {
@@ -128,7 +124,7 @@ describe("handleClearFormatting", () => {
     }
 
     // A single undo brings every format back at once.
-    editor = reduceEditor(editor, { type: "UNDO" }, config);
+    editor.dispatch({ type: "UNDO" });
     const restored = textItems(editor);
     expect(restored.some((i) => i.attrs.bold === true)).toBe(true);
     expect(restored.some((i) => i.attrs.color === "#ff0000")).toBe(true);

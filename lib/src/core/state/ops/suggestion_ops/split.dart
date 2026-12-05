@@ -5,6 +5,8 @@ import '../../attrs.dart';
 import '../../block_compare.dart';
 import '../../block_id.dart';
 import '../../block_position.dart';
+import '../../break_suggestions.dart';
+import '../../break_tags.dart';
 import '../../inline_content.dart';
 import '../../state.dart';
 import '../../suggestions.dart';
@@ -66,12 +68,6 @@ OperationResult splitWithSuggestionOverSelection(
     newAttrs: newBlockInit?['attrs'] as Map<String, dynamic>?,
   );
 
-  final embed = EmbedItem(
-    embedType: blockSplitSuggestionEmbedType,
-    attrs: const {},
-    properties: {'suggestionId': input.insertionId.value},
-  );
-
   return applyOperation(state, (doc) {
     for (final w in delPlan.writes) {
       applyDeletionStrikeInTx(
@@ -87,22 +83,10 @@ OperationResult splitWithSuggestionOverSelection(
       );
     }
 
+    // The REAL structural split; then key the new ¶ (the head B's, which keeps
+    // the struck selection before the cut) as the suggested split.
     splitBlockAtPositionInTx(doc, splitPlan);
-
-    final targetMap = splitPlan.kind == ResolvedBlockKind.embed
-        ? doc.getEmbedContentMap(blockB.value)
-        : (splitPlan.kind == ResolvedBlockKind.template
-            ? doc.getTemplateContentMap(blockB.value)
-            : doc.getBlockMap(blockB.value));
-
-    if (targetMap != null) {
-      final yItems = targetMap['inlineContent'];
-      if (yItems is InlineContent) {
-        final newItems = List<InlineItem>.from(yItems.items)..add(embed);
-        targetMap['inlineContent'] = InlineContent(newItems);
-        doc.markDirty(blockB.value);
-      }
-    }
+    writeBreakTagInTx(doc, blockB, insertionTagKey, input.insertionId);
 
     if (delPlan.taggedAny && !delPlan.reusing) {
       writeSuggestionRecordInTx(
@@ -122,6 +106,7 @@ OperationResult splitWithSuggestionOverSelection(
           kind: 'insertion',
           author: input.author,
           createdAt: input.createdAt,
+          order: nextSuggestionOrder(),
         ));
   });
 }

@@ -18,6 +18,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { createEditorController } from "./index";
 import * as core from "@taleweaver/core";
+import { finalSection } from "./test-utils/final-section"; // body blocks live in the final section
 
 const measurer: core.TextMeasurer = core.createMockMeasurer(8, 16);
 
@@ -29,10 +30,10 @@ function config(): core.EditorConfig {
   };
 }
 
-function seededEditorState(text: string): core.EditorState {
+function seededEditorState(text: string): core.Editor {
   const cfg = config();
-  let editor = core.createInitialEditorState(cfg);
-  editor = core.reduceEditor(editor, { type: "INSERT_TEXT", text }, cfg);
+  let editor = core.createEditor(cfg);
+  editor.dispatch({ type: "INSERT_TEXT", text });
   return editor;
 }
 
@@ -84,8 +85,7 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
 
   it("findStatus() reflects {total, activeIndex} across findStart / findNext", () => {
     const editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
-    const ctrl = createEditorController(mount(), { measurer, dispatch: vi.fn() });
-    ctrl.update(editor);
+    const ctrl = createEditorController(mount(), { measurer, editor });
 
     // No session yet → {0, -1}.
     expect(ctrl.findStatus()).toEqual({ total: 0, activeIndex: -1 });
@@ -106,11 +106,10 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
 
   it("replaceActive dispatches REPLACE_MATCH with the active TextMatch + replacement", () => {
     const editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
-    const blockId = core.getBlock(editor.state, editor.state.rootId)?.firstChildId;
+    const blockId = finalSection(editor.document)?.firstChildId;
     if (blockId === null || blockId === undefined) throw new Error("no block");
-    const dispatch = vi.fn();
-    const ctrl = createEditorController(mount(), { measurer, dispatch });
-    ctrl.update(editor);
+    const ctrl = createEditorController(mount(), { measurer, editor });
+    const dispatch = vi.spyOn(editor, "dispatch");
 
     ctrl.findStart("foo"); // activeIndex 0 (cursor at end → wraps to first)
     expect(ctrl.findStatus()).toEqual({ total: 3, activeIndex: 0 });
@@ -136,31 +135,23 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
     // matches. The activeIndex was 0 and stays numerically 0 (no manual advance)
     // → it now points at what was the 2nd "foo" (Google Docs "advance after
     // replace"). The match COUNT drops 3 → 2.
-    const cfg = config();
-    let editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
-    const ctrl = createEditorController(mount(), {
-      measurer,
-      dispatch: (action) => {
-        editor = core.reduceEditor(editor, action, cfg);
-      },
-    });
-    ctrl.update(editor);
+    const editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
+    const ctrl = createEditorController(mount(), { measurer, editor });
 
     ctrl.findStart("foo");
     expect(ctrl.findStatus()).toEqual({ total: 3, activeIndex: 0 });
 
-    ctrl.replaceActive("qux"); // dispatch mutates `editor` via reduceEditor
-    ctrl.update(editor); // EditorView's [editorState] effect → live recompute
+    ctrl.replaceActive("qux"); // dispatches to `editor`; the controller re-renders (live recompute)
 
     // 2 "foo" left; activeIndex stayed 0 (now the surviving first "foo"). No
     // manual ++ would have skipped to index 1.
     expect(ctrl.findStatus()).toEqual({ total: 2, activeIndex: 0 });
     // The text actually changed.
-    const replacedBlockId = core.getBlock(editor.state, editor.state.rootId)?.firstChildId;
+    const replacedBlockId = finalSection(editor.document)?.firstChildId;
     if (replacedBlockId === null || replacedBlockId === undefined) throw new Error("no block");
     expect(
       core.extractText(
-        editor.state,
+        editor.document,
         core.createSpan(
           core.createPosition(replacedBlockId, 0),
           core.createPosition(replacedBlockId, 3),
@@ -172,22 +163,15 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
     ctrl.destroy();
   });
 
-  it("replaceActive at the LAST match clamps activeIndex to the new last index", () => {
+  it("replaceActive at the LAST match advances past it, wrapping to the first match", () => {
     // Navigate to the LAST match (index 2 of 3), replace it with "qux" (which
     // does NOT re-match "foo"). After feeding the dispatched state back, the doc
-    // is "foo bar foo baz qux" → 2 "foo" matches. The prior activeIndex was 2,
-    // now out of range for length 2, so the live-recompute clamp
-    // `Math.min(Math.max(prior, 0), matches.length - 1)` must drop it to the new
-    // last index 1 (not stuck at 2, not -1). This pins the Math.min clamp arm.
-    const cfg = config();
-    let editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
-    const ctrl = createEditorController(mount(), {
-      measurer,
-      dispatch: (action) => {
-        editor = core.reduceEditor(editor, action, cfg);
-      },
-    });
-    ctrl.update(editor);
+    // is "foo bar foo baz qux" → 2 "foo" matches. The shared core find session
+    // activates the first match AFTER the replacement, wrapping (Google Docs) —
+    // there is none after it, so the active match wraps to index 0 (never stuck
+    // out of range, never -1).
+    const editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
+    const ctrl = createEditorController(mount(), { measurer, editor });
 
     ctrl.findStart("foo");
     ctrl.findNext(); // index 0 → 1
@@ -195,31 +179,29 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
     expect(ctrl.findStatus()).toEqual({ total: 3, activeIndex: 2 });
 
     ctrl.replaceActive("qux"); // replace the last "foo"; "qux" does not re-match
-    ctrl.update(editor); // live recompute against the new state
 
-    // 2 "foo" left; prior activeIndex 2 is out of range → clamped to new last 1.
-    expect(ctrl.findStatus()).toEqual({ total: 2, activeIndex: 1 });
+    // 2 "foo" left; nothing after the replacement → wraps to the first match.
+    expect(ctrl.findStatus()).toEqual({ total: 2, activeIndex: 0 });
 
     ctrl.destroy();
   });
 
-  it("replaceActive returns the (pre-refresh) current FindStatus", () => {
+  it("replaceActive returns the FindStatus after the replacement (rendered inside the dispatch)", () => {
     const editor = seededEditorState("foo bar foo baz foo");
-    const ctrl = createEditorController(mount(), { measurer, dispatch: vi.fn() });
-    ctrl.update(editor);
+    const ctrl = createEditorController(mount(), { measurer, editor });
 
     ctrl.findStart("foo");
-    // dispatch is a vi.fn that never feeds state back, so status is unchanged.
-    expect(ctrl.replaceActive("XYZ")).toEqual({ total: 3, activeIndex: 0 });
+    // The controller re-renders from its subscription during the dispatch: the session
+    // has already refreshed (one "foo" replaced, the active index stays 0).
+    expect(ctrl.replaceActive("XYZ")).toEqual({ total: 2, activeIndex: 0 });
 
     ctrl.destroy();
   });
 
   it("replaceActive is a no-op (no dispatch) when there is no session", () => {
     const editor = seededEditorState("foo bar foo");
-    const dispatch = vi.fn();
-    const ctrl = createEditorController(mount(), { measurer, dispatch });
-    ctrl.update(editor);
+    const ctrl = createEditorController(mount(), { measurer, editor });
+    const dispatch = vi.spyOn(editor, "dispatch");
 
     expect(ctrl.replaceActive("XYZ")).toEqual({ total: 0, activeIndex: -1 });
     expect(dispatch).not.toHaveBeenCalled();
@@ -229,9 +211,8 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
 
   it("replaceActive is a no-op (no dispatch) when the session has zero matches", () => {
     const editor = seededEditorState("foo bar foo");
-    const dispatch = vi.fn();
-    const ctrl = createEditorController(mount(), { measurer, dispatch });
-    ctrl.update(editor);
+    const ctrl = createEditorController(mount(), { measurer, editor });
+    const dispatch = vi.spyOn(editor, "dispatch");
 
     ctrl.findStart("zzz"); // no matches → activeIndex -1
     dispatch.mockClear();
@@ -245,11 +226,10 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
 
   it("replaceAll dispatches REPLACE_ALL with all session matches + replacement", () => {
     const editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
-    const blockId = core.getBlock(editor.state, editor.state.rootId)?.firstChildId;
+    const blockId = finalSection(editor.document)?.firstChildId;
     if (blockId === null || blockId === undefined) throw new Error("no block");
-    const dispatch = vi.fn();
-    const ctrl = createEditorController(mount(), { measurer, dispatch });
-    ctrl.update(editor);
+    const ctrl = createEditorController(mount(), { measurer, editor });
+    const dispatch = vi.spyOn(editor, "dispatch");
 
     ctrl.findStart("foo");
     dispatch.mockClear();
@@ -270,21 +250,13 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
   });
 
   it("replaceAll: after the dispatched state is fed back, the match count drops to 0", () => {
-    const cfg = config();
-    let editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
-    const ctrl = createEditorController(mount(), {
-      measurer,
-      dispatch: (action) => {
-        editor = core.reduceEditor(editor, action, cfg);
-      },
-    });
-    ctrl.update(editor);
+    const editor = seededEditorState("foo bar foo baz foo"); // 3 × "foo"
+    const ctrl = createEditorController(mount(), { measurer, editor });
 
     ctrl.findStart("foo");
     expect(ctrl.findStatus()).toEqual({ total: 3, activeIndex: 0 });
 
     ctrl.replaceAll("qux"); // every "foo" → "qux"
-    ctrl.update(editor); // live recompute against the new state
 
     // No "foo" left → total 0.
     expect(ctrl.findStatus()).toEqual({ total: 0, activeIndex: -1 });
@@ -294,9 +266,8 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
 
   it("replaceAll is a no-op (no dispatch) when there is no session", () => {
     const editor = seededEditorState("foo bar foo");
-    const dispatch = vi.fn();
-    const ctrl = createEditorController(mount(), { measurer, dispatch });
-    ctrl.update(editor);
+    const ctrl = createEditorController(mount(), { measurer, editor });
+    const dispatch = vi.spyOn(editor, "dispatch");
 
     expect(ctrl.replaceAll("XYZ")).toEqual({ total: 0, activeIndex: -1 });
     expect(dispatch).not.toHaveBeenCalled();
@@ -306,9 +277,8 @@ describe("find/replace controller methods (#433 sub-slice A)", () => {
 
   it("replaceAll is a no-op (no dispatch) when the session has zero matches", () => {
     const editor = seededEditorState("foo bar foo");
-    const dispatch = vi.fn();
-    const ctrl = createEditorController(mount(), { measurer, dispatch });
-    ctrl.update(editor);
+    const ctrl = createEditorController(mount(), { measurer, editor });
+    const dispatch = vi.spyOn(editor, "dispatch");
 
     ctrl.findStart("zzz");
     dispatch.mockClear();

@@ -5,10 +5,12 @@ import 'package:web/web.dart' as web;
 
 import '../cascade/attr_registry.dart';
 import '../components/component_registry.dart';
+import '../decorations/decorations.dart';
 import '../editor/editor_state.dart';
 import '../state/block_id.dart';
 import '../state/block_position.dart';
 import '../state/suggestions.dart';
+import 'decoration_pointer_dom.dart';
 
 /// Called after the controller transitions to a new editor state.
 typedef DigitalEditorHostStateCallback = void Function(EditorState state);
@@ -116,6 +118,16 @@ class DigitalEditorHostConfig {
   final void Function(web.CompositionEvent event)? onCompositionStart;
   final void Function(web.CompositionEvent event)? onCompositionEnd;
 
+  /// Initial host decorations (view-only; see
+  /// `DigitalEditorHost.setDecorations`).
+  final List<Decoration>? decorations;
+
+  /// Pointer events on decorated content: `enter` / `leave` as the pointer
+  /// moves over a decoration's DOM, `click` on it. Reports the live
+  /// (edit-mapped) decoration and its on-screen rects. Fires for built-in
+  /// highlights too (ids prefixed `tw-`).
+  final DecorationPointerDomCallback? onDecorationPointer;
+
   const DigitalEditorHostConfig({
     this.componentRegistry,
     this.attrRegistry,
@@ -149,6 +161,8 @@ class DigitalEditorHostConfig {
     this.onDrop,
     this.onCompositionStart,
     this.onCompositionEnd,
+    this.decorations,
+    this.onDecorationPointer,
   }) : readOnly = readonly ?? readOnly;
 
   /// Portuguese/TypeScript-style spelling retained as a convenience alias.

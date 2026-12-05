@@ -1,10 +1,10 @@
-import type { EditorState } from "../editor-state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
 import { createPosition, createSpan, selectionContextOf } from "../../state";
-import {
-  firstBoundaryBlock,
-  lastBoundaryBlock,
-  endOffsetOf,
-} from "./expand-document-boundary";
+import { firstBoundaryBlock } from "./helpers/first-boundary-block";
+import { lastBoundaryBlock } from "./helpers/last-boundary-block";
+import { endOffsetOf } from "./helpers/end-offset-of";
+import type { ActionOf } from "../editor-action";
 
 /**
  * MOVE_DOCUMENT_BOUNDARY (Ctrl+Home / Ctrl+End) — CONTEXT-AWARE, the collapsed
@@ -17,21 +17,21 @@ import {
  * `handleExpandDocumentBoundary`; the only difference is the result is collapsed.
  */
 export function handleMoveDocumentBoundary(
-  editor: EditorState,
-  boundary: "start" | "end",
-): EditorState {
-  const ctxRoot = selectionContextOf(editor.state, editor.selection.focus.blockId);
-  if (ctxRoot === null) return editor;
+  editor: Editor,
+  { boundary }: ActionOf<"MOVE_DOCUMENT_BOUNDARY">,
+): Edit | null {
+  const ctxRoot = selectionContextOf(editor.document, editor.selection.focus.blockId);
+  if (ctxRoot === null) return null;
 
   const targetId =
     boundary === "start"
-      ? firstBoundaryBlock(editor.state, ctxRoot)
-      : lastBoundaryBlock(editor.state, ctxRoot);
-  if (targetId === null) return editor;
+      ? firstBoundaryBlock(editor.document, ctxRoot)
+      : lastBoundaryBlock(editor.document, ctxRoot);
+  if (targetId === null) return null;
 
-  const offset = boundary === "start" ? 0 : endOffsetOf(editor.state, targetId);
-  if (offset === null) return editor;
+  const offset = boundary === "start" ? 0 : endOffsetOf(editor.document, targetId);
+  if (offset === null) return null;
 
   const pos = createPosition(targetId, offset);
-  return { ...editor, selection: createSpan(pos, pos) };
+  return { selection: createSpan(pos, pos) };
 }

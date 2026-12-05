@@ -39,16 +39,17 @@ import 'package:taleweaver/src/core/state/block_id.dart';
 
 void main() {
   test('inline insertion operations preserve ordered content', () {
-    final state = createEmptyDocument(allocator: createTestAllocator('ops'));
+    var state = createEmptyDocument(allocator: createTestAllocator('ops'));
     final paragraph = getBlock(state, state.rootId)!.firstChildId!;
     final position = Position(blockId: paragraph, offset: 0);
-    insertTab(state, position);
-    insertPageField(state, position, 'page');
-    insertInlineImage(
-        state,
-        position,
-        const InlineImageProperties(
-            src: 'x.png', width: 10, height: 10, alt: 'x'));
+    state = insertTab(state, position).state;
+    state = insertPageField(state, position, 'page').state;
+    state = insertInlineImage(
+            state,
+            position,
+            const InlineImageProperties(
+                src: 'x.png', width: 10, height: 10, alt: 'x'))
+        .state;
     final content = getBlock(state, paragraph)!.inlineContent!;
     expect(content.items.whereType<EmbedItem>(), hasLength(3));
   });

@@ -1,9 +1,11 @@
-import type { Selection } from "../../state";
-import type { EditorState } from "../editor-state";
-import type { CaretAffinity } from "../../cursor/selection";
+import { selectionContextOf } from "../../state";
+import type { Edit } from "../edit";
+import { isDevMode } from "../../state/dev-mode";
+import type { Editor } from "../editor";
+import type { ActionOf } from "../editor-action";
 
 /**
- * `SET_SELECTION` handler. Sets the new selection and the (#323) non-undoable
+ * `SET_SELECTION` handler. Sets the new selection and the non-undoable
  * `caretPageHint` view state in one shot:
  *   - A header/footer SLOT click passes the clicked page → the caret renders on
  *     that page's slot instance.
@@ -13,7 +15,7 @@ import type { CaretAffinity } from "../../cursor/selection";
  * Because the value is set here (not centrally cleared in `reduceEditor` the way
  * `targetX` is), passing `undefined` is the explicit clear.
  *
- * `caretAffinity` (P4-C.2.2b §D) is the caret ASSOCIATION seed at a bidi
+ * `caretAffinity` is the caret ASSOCIATION seed at a bidi
  * direction boundary. UNLIKE `caretPageHint`, this field IS centrally reset in
  * `reduceEditor` via `clearTransientViewState` — which fires after every action
  * EXCEPT `SET_SELECTION` (the sole action that manages it), so it never goes
@@ -21,7 +23,7 @@ import type { CaretAffinity } from "../../cursor/selection";
  * affinity passes `undefined`, which clears it (correct — no boundary context to
  * preserve).
  *
- * `anchorAffinity` (#503) is the symmetric ANCHOR-side seed. Post-Phase-0b the
+ * `anchorAffinity` is the symmetric ANCHOR-side seed. The
  * backend NavIntent resolver ORIGINATES affinity (the line/expand handlers that
  * used to seed it moved out of core), so `SET_SELECTION` now ACCEPTS AND STORES
  * the passed `anchorAffinity` as-given (a programmatic / body `SET_SELECTION`
@@ -35,13 +37,35 @@ import type { CaretAffinity } from "../../cursor/selection";
  * passes no `targetX`, so the field is untouched here and cleared centrally.
  */
 export function handleSetSelection(
-  editor: EditorState,
-  selection: Selection,
-  caretPageHint?: number,
-  caretAffinity?: CaretAffinity,
-  anchorAffinity?: CaretAffinity,
-  targetX?: number | null,
-): EditorState {
-  const next: EditorState = { ...editor, selection, caretPageHint, caretAffinity, anchorAffinity };
-  return targetX === undefined ? next : { ...next, targetX };
+  editor: Editor,
+  { selection, caretPageHint, caretAffinity, anchorAffinity, targetX }: ActionOf<"SET_SELECTION">,
+): Edit | null {
+  // Engine backstop: a Span must keep BOTH endpoints in the SAME
+  // selection context (the main document tree, OR one footnote/embed body,
+  // OR one header/footer/template body). Cross-context spans are unsupported
+  // by the data model — `iterateSpan` throws on them — so storing one here is
+  // a latent crash deferred to the first consumer. `SET_SELECTION` is the only
+  // reducer arm that accepts an arbitrary externally-supplied span (MOVE_*/
+  // EXPAND_*/SELECT_ALL are context-confined by construction), so it is the
+  // chokepoint. The DOM controller already guards pointer-drag at the UX
+  // layer; this is the caller-agnostic engine guard. Dev-throw (fail fast on
+  // the programmer error) + production no-op (keep the prior in-context
+  // selection rather than corrupt state), matching the codebase invariant
+  // pattern (assertChainIntegrity / requireInTransaction). Root ids are
+  // globally unique, so same-context ⇔ equal non-null `selectionContextOf`.
+  const anchorCtx = selectionContextOf(editor.document, selection.anchor.blockId);
+  const focusCtx = selectionContextOf(editor.document, selection.focus.blockId);
+  if (anchorCtx === null || focusCtx === null || anchorCtx !== focusCtx) {
+    if (isDevMode()) {
+      throw new Error(
+        `reduceEditor SET_SELECTION: cross-context selection rejected — anchor ` +
+          `block "${selection.anchor.blockId}" (context "${anchorCtx}") and focus ` +
+          `block "${selection.focus.blockId}" (context "${focusCtx}") are in ` +
+          `different selection contexts; a span must stay within one context.`,
+      );
+    }
+    return null; // production backstop: no-op, keep the prior in-context selection
+  }
+  return { selection, view: { caretPageHint, caretAffinity, anchorAffinity, targetX } };
 }
+

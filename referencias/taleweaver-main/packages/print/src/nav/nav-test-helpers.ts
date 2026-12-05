@@ -9,23 +9,23 @@
  *
  * These tests therefore can't use core's internal test-utils (they don't cross the
  * package boundary). Instead they author documents through the PUBLIC editor API
- * (`createInitialEditorState` + `reduceEditor` with `INSERT_TEXT` / `SPLIT_NODE` /
+ * (`createEditor` + `editor.dispatch` with `INSERT_TEXT` / `SPLIT_NODE` /
  * `SET_SELECTION` / …), rebuild the layout via `createLayoutDriver`, and drive one
- * nav keystroke through `resolveNavIntent` → `reduceEditor`.
+ * nav keystroke through `resolveNavIntent` → `editor.dispatch`.
  *
  * `nav(ctx, intent)` is the central primitive: rebuild the driver layout for the
  * current state, resolve the intent against it, and apply the resulting action (or
  * leave the state untouched when the intent is a no-op `null`). This is exactly the
  * controller's per-keystroke loop, distilled for tests.
  */
-import { createInitialEditorState, createEditorStateFromState, reduceEditor, createDefaultComponentRegistry, createDefaultAttrRegistry, createMockShaper, getBlock, createPosition, createSpan, initialSelectionForState, type EditorState, type EditorConfig, type EditorAction, type Selection, type Position, type State, type BlockId, type PageConfig, type Hyphenator, type TextShaper, type ComponentRegistry, type AttrRegistry } from "@taleweaver/core";
+import { createEditor, createDefaultComponentRegistry, createDefaultAttrRegistry, createMockShaper, firstLeafBlock, createPosition, createSpan, type Editor, type EditorConfig, type EditorAction, type Selection, type Position, type Document, type BlockId, type PageConfig, type Hyphenator, type TextShaper, type ComponentRegistry, type AttrRegistry, type CaretAffinity } from "@taleweaver/core";
 import { type LayoutBox, type VirtualLayoutTree } from "../index";
 import { createLayoutDriver, type LayoutDriver } from "../layout-driver/layout-driver";
 import { resolveNavIntent, type NavIntent } from "./nav-intent";
 
 /** The full nav-test context: the editor state + everything `nav` needs to step it. */
 export interface NavCtx {
-  readonly editor: EditorState;
+  readonly editor: Editor;
   readonly config: EditorConfig;
   readonly driver: LayoutDriver;
   readonly measurer: TextShaper;
@@ -53,9 +53,8 @@ export interface MakeNavEditorOptions {
 
 /**
  * Build a fresh nav-test context: a default `EditorConfig` (NO measurer/hyphenator
- * — those left core in Phase 0b) + a `LayoutDriver` carrying the geometry config.
- * The component/attr registries are the SAME instances on both configs (the host
- * contract — see `LayoutConfig`'s docstring).
+ * — those left core in Phase 0b) + a `LayoutDriver` carrying the geometry config
+ * (the driver reads the registries / page setup from the rebuilt editor's config).
  */
 export function makeNavEditor(opts: MakeNavEditorOptions = {}): NavCtx {
   const containerWidth = opts.containerWidth ?? 800;
@@ -72,16 +71,10 @@ export function makeNavEditor(opts: MakeNavEditorOptions = {}): NavCtx {
     now: opts.now,
   };
 
-  const driver = createLayoutDriver({
-    measurer,
-    hyphenator: opts.hyphenator,
-    pageConfig: opts.pageConfig,
-    componentRegistry,
-    attrRegistry,
-  });
+  const driver = createLayoutDriver({ measurer, hyphenator: opts.hyphenator });
 
   return {
-    editor: createInitialEditorState(config),
+    editor: createEditor(config),
     config,
     driver,
     measurer,
@@ -92,12 +85,12 @@ export function makeNavEditor(opts: MakeNavEditorOptions = {}): NavCtx {
 }
 
 /**
- * Build a nav-test context seeded from an arbitrary `State` (e.g. one produced by
+ * Build a nav-test context seeded from an arbitrary `Document` (e.g. one produced by
  * `@taleweaver/core`'s `decodeHtml`), rather than the empty document. The initial
  * selection is the document's natural start (first content block, offset 0).
  * Everything else (config, driver, registries) matches `makeNavEditor`.
  */
-export function makeNavEditorFromState(state: State, opts: MakeNavEditorOptions = {}): NavCtx {
+export function makeNavEditorFromDocument(document: Document, opts: MakeNavEditorOptions = {}): NavCtx {
   const containerWidth = opts.containerWidth ?? 800;
   const measurer = createMockShaper(opts.charWidth ?? 8, opts.lineHeight ?? 16);
   const componentRegistry = createDefaultComponentRegistry();
@@ -110,16 +103,10 @@ export function makeNavEditorFromState(state: State, opts: MakeNavEditorOptions 
     pageConfig: opts.pageConfig,
   };
 
-  const driver = createLayoutDriver({
-    measurer,
-    hyphenator: opts.hyphenator,
-    pageConfig: opts.pageConfig,
-    componentRegistry,
-    attrRegistry,
-  });
+  const driver = createLayoutDriver({ measurer, hyphenator: opts.hyphenator });
 
   return {
-    editor: createEditorStateFromState(state, initialSelectionForState(state), config),
+    editor: createEditor(config, { document }),
     config,
     driver,
     measurer,
@@ -131,7 +118,7 @@ export function makeNavEditorFromState(state: State, opts: MakeNavEditorOptions 
 
 /** The driver-built layout tree for the context's CURRENT editor state. */
 export function layoutOf(ctx: NavCtx): LayoutBox | VirtualLayoutTree {
-  return ctx.driver.rebuild(ctx.editor.state, ctx.containerWidth, ctx.editor.lastDirtyIds ?? null);
+  return ctx.driver.rebuild(ctx.editor);
 }
 
 /**
@@ -143,13 +130,15 @@ export function layoutOf(ctx: NavCtx): LayoutBox | VirtualLayoutTree {
 export function nav(ctx: NavCtx, intent: NavIntent): NavCtx {
   const lt = layoutOf(ctx);
   const action = resolveNavIntent(intent, ctx.editor, lt, ctx.measurer, ctx.componentRegistry);
-  if (action === null) return ctx;
-  return { ...ctx, editor: reduceEditor(ctx.editor, action, ctx.config) };
+  if (action !== null) ctx.editor.dispatch(action);
+  return ctx;
 }
 
 /** Apply a non-nav `EditorAction` (INSERT_TEXT, SPLIT_NODE, TOGGLE_STYLE, …). */
 export function dispatch(ctx: NavCtx, action: EditorAction): NavCtx {
-  return { ...ctx, editor: reduceEditor(ctx.editor, action, ctx.config) };
+  ctx.editor.setConfig(ctx.config);
+  ctx.editor.dispatch(action);
+  return ctx;
 }
 
 /** Type a literal string one INSERT_TEXT per character (matches keystroke coalescing). */
@@ -171,6 +160,12 @@ export function setSelection(ctx: NavCtx, selection: Selection): NavCtx {
   return dispatch(ctx, { type: "SET_SELECTION", selection });
 }
 
+/** Keep the selection; set the caret / anchor bidi affinities (each omitted one stays). */
+export function setAffinity(ctx: NavCtx, affinity: { caretAffinity?: CaretAffinity; anchorAffinity?: CaretAffinity }): NavCtx {
+  const { selection, caretPageHint, caretAffinity, anchorAffinity } = ctx.editor;
+  return dispatch(ctx, { type: "SET_SELECTION", selection, caretPageHint, caretAffinity, anchorAffinity, ...affinity });
+}
+
 /** Place a collapsed caret at `(blockId, offset)` (clears any prior affinity). */
 export function caretAt(ctx: NavCtx, blockId: BlockId, offset: number): NavCtx {
   const pos = createPosition(blockId, offset);
@@ -179,14 +174,15 @@ export function caretAt(ctx: NavCtx, blockId: BlockId, offset: number): NavCtx {
 
 /**
  * The first content block id of a fresh editor (the only paragraph after
- * `createInitialEditorState`). Throws on a malformed seed.
+ * `createEditor`). Throws on a malformed seed.
  */
 export function firstBlockId(ctx: NavCtx): BlockId {
-  const root = getBlock(ctx.editor.state, ctx.editor.state.rootId);
-  if (root === null || root.firstChildId === null) {
+  // The root holds sections only — descend to the first paragraph.
+  const id = firstLeafBlock(ctx.editor.document, ctx.editor.document.rootId);
+  if (id === null) {
     throw new Error("nav-test-helpers: editor seed has no content block");
   }
-  return root.firstChildId;
+  return id;
 }
 
 /** The current collapsed-caret focus position. */

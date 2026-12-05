@@ -5,16 +5,14 @@ library;
 
 import '../../url_safety.dart';
 import '../block_id.dart';
+import '../bookmarks.dart';
 import '../build_document_from_tree.dart';
 import '../inline_content.dart';
 import '../list_defs.dart';
 import '../state.dart';
 import 'html_node.dart';
 
-const hardBreakEmbedType =
-    'hard-break'; // I should use the one from inline_content or define it here if needed.
-// Wait, I will import it from inline_content.dart if it's there.
-// Or I'll just use 'hard-break' inline since it's just a string const.
+final RegExp _wsCollapse = RegExp(r'\s+');
 
 ListDef _decimalListDef() {
   return ListDef(levels: [
@@ -77,9 +75,10 @@ void _accumulateNode(
   List<InlineItem> out,
 ) {
   if (node.kind == HtmlNodeKind.text) {
-    final value = node.data;
+    final value = node.data.replaceAll(_wsCollapse, ' ');
     if (value.isNotEmpty) {
-      out.add(TextItem(text: value, attrs: Map.from(activeAttrs)));
+      out.add(
+          TextItem(text: value, attrs: Map<String, dynamic>.from(activeAttrs)));
     }
     return;
   }
@@ -87,8 +86,8 @@ void _accumulateNode(
 
   final tag = node.tagName;
   if (tag == 'BR') {
-    out.add(
-        EmbedItem(embedType: hardBreakEmbedType, attrs: {}, properties: {}));
+    out.add(const EmbedItem(
+        embedType: hardBreakEmbedType, attrs: {}, properties: {}));
     return;
   }
 
@@ -102,11 +101,27 @@ void _accumulateNode(
 
   if (tag == 'A') {
     final href = node.getAttribute('href');
+    final bookmarkId = node.getAttribute('id') ?? node.getAttribute('name');
+    final hasBookmark = bookmarkId != null && bookmarkId.isNotEmpty;
+    if (hasBookmark) {
+      out.add(EmbedItem(
+        embedType: bookmarkStartEmbedType,
+        attrs: const {},
+        properties: {'bookmarkId': bookmarkId},
+      ));
+    }
     final nextAttrs = Map<String, dynamic>.from(activeAttrs);
     if (href != null && isExportSafeLinkUrl(href)) {
       nextAttrs['link'] = href;
     }
     _accumulateInline(node, nextAttrs, out);
+    if (hasBookmark) {
+      out.add(EmbedItem(
+        embedType: bookmarkEndEmbedType,
+        attrs: const {},
+        properties: {'bookmarkId': bookmarkId},
+      ));
+    }
     return;
   }
 
@@ -123,10 +138,57 @@ void _accumulateInline(
   }
 }
 
-Map<String, dynamic> _inlineContentOf(HtmlNode el) {
+/// Trim leading/trailing collapsed spaces at the edges of an inline item list.
+List<InlineItem> trimEdgeSpaces(List<InlineItem> items) {
+  final merged = mergeAdjacentTextItems(items);
+  if (merged.isEmpty) return merged;
+  final out = List<InlineItem>.from(merged);
+
+  // Trim leading space from the first non-marker text item.
+  for (var i = 0; i < out.length; i++) {
+    final it = out[i];
+    if (it is EmbedItem &&
+        (it.embedType == bookmarkStartEmbedType ||
+            it.embedType == bookmarkEndEmbedType)) {
+      continue;
+    }
+    if (it is TextItem) {
+      final trimmed = it.text.replaceFirst(RegExp(r'^ +'), '');
+      if (trimmed.isEmpty) {
+        out.removeAt(i);
+      } else if (trimmed != it.text) {
+        out[i] = TextItem(text: trimmed, attrs: it.attrs);
+      }
+    }
+    break;
+  }
+
+  // Trim trailing space from the last non-marker text item.
+  for (var i = out.length - 1; i >= 0; i--) {
+    final it = out[i];
+    if (it is EmbedItem &&
+        (it.embedType == bookmarkStartEmbedType ||
+            it.embedType == bookmarkEndEmbedType)) {
+      continue;
+    }
+    if (it is TextItem) {
+      final trimmed = it.text.replaceFirst(RegExp(r' +$'), '');
+      if (trimmed.isEmpty) {
+        out.removeAt(i);
+      } else if (trimmed != it.text) {
+        out[i] = TextItem(text: trimmed, attrs: it.attrs);
+      }
+    }
+    break;
+  }
+
+  return out;
+}
+
+InlineContent _inlineContentOf(HtmlNode el) {
   final items = <InlineItem>[];
   _accumulateInline(el, {}, items);
-  return {'items': items.map((e) => (e as dynamic).toJson()).toList()};
+  return InlineContent(trimEdgeSpaces(items));
 }
 
 int _headingLevelFromTag(String tag) {
@@ -255,9 +317,7 @@ void _walkList(
     acc.blocks.add(LeafBlockNode(
       type: 'list-item',
       attrs: liAttrs,
-      inlineContent: {
-        'items': items.map((e) => (e as dynamic).toJson()).toList()
-      },
+      inlineContent: InlineContent(trimEdgeSpaces(items)),
     ));
 
     for (final nested in nestedLists) {
@@ -292,13 +352,14 @@ List<BlockNode> _decodeFlowContent(
 
   void flush() {
     if (pending.isEmpty) return;
-    cellAcc.blocks.add(LeafBlockNode(
-      type: 'paragraph',
-      attrs: _withInheritedAttrs(inherited) ?? {},
-      inlineContent: {
-        'items': pending.map((e) => (e as dynamic).toJson()).toList()
-      },
-    ));
+    final trimmed = trimEdgeSpaces(pending);
+    if (trimmed.isNotEmpty) {
+      cellAcc.blocks.add(LeafBlockNode(
+        type: 'paragraph',
+        attrs: _withInheritedAttrs(inherited) ?? {},
+        inlineContent: InlineContent(trimmed),
+      ));
+    }
     pending = [];
   }
 
@@ -368,7 +429,7 @@ ContainerBlockNode _decodeTableRow(
     if (children.isEmpty) {
       children = [
         LeafBlockNode(
-            type: 'paragraph', attrs: {}, inlineContent: {'items': []})
+            type: 'paragraph', attrs: {}, inlineContent: InlineContent.empty)
       ];
     }
 
@@ -461,8 +522,10 @@ void _decodeBlockElement(
       ));
       return;
     case 'HR':
-      acc.blocks.add(LeafBlockNode(
-          type: 'horizontal-line', attrs: {}, inlineContent: {'items': []}));
+      acc.blocks.add(const LeafBlockNode(
+          type: 'horizontal-line',
+          attrs: {},
+          inlineContent: InlineContent.empty));
       return;
     case 'IMG':
       final rawSrc = el.getAttribute('src');
@@ -487,7 +550,7 @@ void _decodeBlockElement(
       if (alt != null) attrs['alt'] = alt;
 
       acc.blocks.add(LeafBlockNode(
-          type: 'image', attrs: attrs, inlineContent: {'items': []}));
+          type: 'image', attrs: attrs, inlineContent: InlineContent.empty));
       return;
     case 'UL':
     case 'OL':
@@ -521,8 +584,8 @@ State decodeHtml(
   }
 
   if (acc.blocks.isEmpty) {
-    acc.blocks.add(LeafBlockNode(
-        type: 'paragraph', attrs: {}, inlineContent: {'items': []}));
+    acc.blocks.add(const LeafBlockNode(
+        type: 'paragraph', attrs: {}, inlineContent: InlineContent.empty));
   }
 
   final root =

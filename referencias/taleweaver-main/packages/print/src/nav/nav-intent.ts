@@ -9,11 +9,13 @@ import {
   isCrossContextSelection,
   expandedSpanCollapsePoint,
   moveByCharacter,
+  caretAfterMarkers,
   expandSelection,
   seedAnchorAffinity,
+  stepOffObject,
   isTextShaper,
   adaptShaperToMeasurer,
-  type EditorState,
+  type Editor,
   type EditorAction,
   type Position,
   type CaretAffinity,
@@ -23,12 +25,12 @@ import {
 } from "@taleweaver/core";
 import { moveToLine, moveToLineBoundary } from "../cursor/line-navigation";
 import { resolveLineForPosition, buildBlockGraphemeStepper } from "../cursor/visual-motion";
-import { buildLineBidiView, moveVisually } from "../cursor/line-bidi";
+import { buildLineBidiView, moveVisually, type GraphemeStepper, type LineBidiView, type MoveVisuallyResult } from "../cursor/line-bidi";
 import type { LayoutBox } from "../layout/layout-node";
 import type { VirtualLayoutTree } from "../layout/virtual-layout-tree";
 
 /**
- * The geometric-navigation INTENTS the print backend owns (Phase 0b). Core's
+ * The geometric-navigation INTENTS the print backend owns. Core's
  * reducer is geometry-free: it has NO MOVE_CURSOR / MOVE_LINE / EXPAND_* /
  * DELETE_LINE actions. Instead the controller maps the keystroke to one of these
  * `NavIntent`s, the backend's `resolveNavIntent` reads the driver-built
@@ -59,12 +61,12 @@ export type NavIntent =
  * This is a relocation of the seven core nav handlers' bodies, reading the
  * driver-built `layoutTree` + `measurer` instead of `editor.layoutTree` /
  * `config.measurer`, and RETURNING a `SET_SELECTION` / `DELETE_RANGE` (threading
- * both affinities + `targetX`) rather than mutating `EditorState`. Behavior is
+ * both affinities + `targetX`) rather than mutating `Editor`. Behavior is
  * byte-for-byte identical to the lifted handlers.
  */
 export function resolveNavIntent(
   intent: NavIntent,
-  editor: EditorState,
+  editor: Editor,
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextShaper | TextMeasurer,
   componentRegistry: ComponentRegistry,
@@ -106,6 +108,35 @@ function setCaret(
   };
 }
 
+/**
+ * A focus-only extender's result when the focus is an object endpoint (a range
+ * covering a rule / image / table whole): the focus steps past the whole object
+ * (core `stepOffObject`); `null` at the document edge. `undefined` for a text focus.
+ */
+function extendOffObject(
+  editor: Editor,
+  direction: "forward" | "backward",
+  anchorAffinity: CaretAffinity | undefined,
+): EditorAction | null | undefined {
+  const focus = stepOffObject(editor.document, editor.selection.focus, direction);
+  if (focus === undefined) return undefined;
+  if (focus === null) return null;
+  return {
+    type: "SET_SELECTION",
+    selection: createSpan(editor.selection.anchor, focus),
+    caretAffinity: undefined,
+    anchorAffinity,
+    targetX: null,
+  };
+}
+
+/** Arrow on a range: its edge in `direction`, or past it when that edge is an object (core `stepOffObject`). */
+function collapseOffObject(editor: Editor, direction: "forward" | "backward"): Position | null {
+  const edge = direction === "forward" ? spanEnd(editor.document, editor.selection) : spanStart(editor.document, editor.selection);
+  const off = stepOffObject(editor.document, edge, direction);
+  return off === undefined ? edge : off;
+}
+
 function toMeasurer(measurer: TextShaper | TextMeasurer): TextMeasurer {
   return isTextShaper(measurer) ? adaptShaperToMeasurer(measurer) : measurer;
 }
@@ -113,7 +144,7 @@ function toMeasurer(measurer: TextShaper | TextMeasurer): TextMeasurer {
 // ── MOVE_CURSOR (was move-cursor.ts) ───────────────────────────────────────
 
 function resolveMoveCursor(
-  editor: EditorState,
+  editor: Editor,
   direction: "forward" | "backward",
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextShaper | TextMeasurer,
@@ -121,24 +152,21 @@ function resolveMoveCursor(
 ): EditorAction | null {
   const { selection } = editor;
 
-  const objId = isObjectSelection(editor.state, selection, componentRegistry);
+  const objId = isObjectSelection(editor.document, selection, componentRegistry);
   if (objId !== null) {
-    const sel = objectMoveSelection(editor.state, objId, direction);
+    const sel = objectMoveSelection(editor.document, objId, direction);
     return sel === null ? null : { type: "SET_SELECTION", selection: sel, targetX: null };
   }
 
   const visualDir = direction === "forward" ? "right" : "left";
 
   if (!isCollapsed(selection)) {
-    const pos =
-      direction === "forward"
-        ? spanEnd(editor.state, selection)
-        : spanStart(editor.state, selection);
-    return setCaret(pos, undefined, null);
+    const pos = collapseOffObject(editor, direction);
+    return pos === null ? null : setCaret(pos, undefined, null);
   }
 
   const line = resolveLineForPosition(
-    editor.state,
+    editor.document,
     selection.focus,
     layoutTree,
     toMeasurer(measurer),
@@ -146,16 +174,16 @@ function resolveMoveCursor(
     editor.caretAffinity,
   );
   if (line === null) {
-    const newFocus = moveByCharacter(editor.state, selection.focus, direction);
+    const newFocus = moveByCharacter(editor.document, selection.focus, direction);
     return setCaret(newFocus, undefined, null);
   }
 
   const view = buildLineBidiView(line);
-  const step = buildBlockGraphemeStepper(editor.state, selection.focus.blockId);
-  const result = moveVisually(view, selection.focus.offset, editor.caretAffinity, visualDir, step);
+  const step = buildBlockGraphemeStepper(editor.document, selection.focus.blockId);
+  const result = stepPastMarkers(editor, view, visualDir, step);
 
   if ("exit" in result) {
-    const newFocus = moveByCharacter(editor.state, selection.focus, result.exitLogicalDir);
+    const newFocus = moveByCharacter(editor.document, selection.focus, result.exitLogicalDir);
     return setCaret(newFocus, undefined, null);
   }
 
@@ -163,10 +191,36 @@ function resolveMoveCursor(
   return setCaret(newFocus, result.caretAffinity, null);
 }
 
+/**
+ * One visual caret step from the focus that never stops beside a structural marker
+ * (bookmark / comment): the landing offset is normalized through
+ * core `caretAfterMarkers`; a landing that normalizes back to the focus (a gap
+ * between a marker and a character) steps again from there, so one press crosses
+ * one character. Block-local; each offset is visited at most once.
+ */
+function stepPastMarkers(
+  editor: Editor,
+  view: LineBidiView,
+  visualDir: "left" | "right",
+  step: GraphemeStepper,
+): MoveVisuallyResult {
+  const focus = editor.selection.focus;
+  const seen = new Set<number>([focus.offset]);
+  let result = moveVisually(view, focus.offset, editor.caretAffinity, visualDir, step);
+  while (!("exit" in result)) {
+    const landed = caretAfterMarkers(editor.document, createPosition(focus.blockId, result.offset)).offset;
+    if (landed !== focus.offset) return landed === result.offset ? result : { offset: landed, caretAffinity: "after" };
+    if (seen.has(result.offset)) return result;
+    seen.add(result.offset);
+    result = moveVisually(view, result.offset, result.caretAffinity, visualDir, step);
+  }
+  return result;
+}
+
 // ── EXPAND_SELECTION (was expand-selection.ts) ─────────────────────────────
 
 function resolveExpandSelection(
-  editor: EditorState,
+  editor: Editor,
   direction: "forward" | "backward",
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextShaper | TextMeasurer,
@@ -174,9 +228,11 @@ function resolveExpandSelection(
   const { selection } = editor;
   const visualDir = direction === "forward" ? "right" : "left";
   const newAnchorAffinity = seedAnchorAffinity(editor);
+  const offObject = extendOffObject(editor, direction, newAnchorAffinity);
+  if (offObject !== undefined) return offObject;
 
   const line = resolveLineForPosition(
-    editor.state,
+    editor.document,
     selection.focus,
     layoutTree,
     toMeasurer(measurer),
@@ -188,8 +244,8 @@ function resolveExpandSelection(
   }
 
   const view = buildLineBidiView(line);
-  const step = buildBlockGraphemeStepper(editor.state, selection.focus.blockId);
-  const result = moveVisually(view, selection.focus.offset, editor.caretAffinity, visualDir, step);
+  const step = buildBlockGraphemeStepper(editor.document, selection.focus.blockId);
+  const result = stepPastMarkers(editor, view, visualDir, step);
 
   if ("exit" in result) {
     return logicalExtend(editor, result.exitLogicalDir, newAnchorAffinity);
@@ -206,11 +262,11 @@ function resolveExpandSelection(
 }
 
 function logicalExtend(
-  editor: EditorState,
+  editor: Editor,
   direction: "forward" | "backward",
   newAnchorAffinity: CaretAffinity | undefined,
 ): EditorAction {
-  const newSelection = expandSelection(editor.state, editor.selection, direction);
+  const newSelection = expandSelection(editor.document, editor.selection, direction);
   return {
     type: "SET_SELECTION",
     selection: newSelection,
@@ -223,7 +279,7 @@ function logicalExtend(
 // ── MOVE_LINE (was move-line.ts) ───────────────────────────────────────────
 
 function resolveMoveLine(
-  editor: EditorState,
+  editor: Editor,
   direction: "up" | "down",
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextShaper | TextMeasurer,
@@ -231,20 +287,23 @@ function resolveMoveLine(
 ): EditorAction | null {
   const { selection } = editor;
 
-  const objId = isObjectSelection(editor.state, selection, componentRegistry);
+  const objId = isObjectSelection(editor.document, selection, componentRegistry);
   if (objId !== null) {
-    const sel = objectMoveSelection(editor.state, objId, direction === "up" ? "backward" : "forward");
+    const sel = objectMoveSelection(editor.document, objId, direction === "up" ? "backward" : "forward");
     return sel === null ? null : { type: "SET_SELECTION", selection: sel, targetX: null };
   }
 
   const moveFocus = isCollapsed(selection)
     ? selection.focus
     : direction === "up"
-      ? spanStart(editor.state, selection)
-      : spanEnd(editor.state, selection);
+      ? spanStart(editor.document, selection)
+      : spanEnd(editor.document, selection);
+  // A range ending on an object collapses past it (there is no line inside it to move from).
+  const off = isCollapsed(selection) ? undefined : stepOffObject(editor.document, moveFocus, direction === "up" ? "backward" : "forward");
+  if (off !== undefined) return off === null ? null : setCaret(off, undefined, null);
 
   const result = moveToLine(
-    editor.state,
+    editor.document,
     moveFocus,
     layoutTree,
     measurer,
@@ -259,14 +318,16 @@ function resolveMoveLine(
 // ── EXPAND_LINE (was expand-line.ts) ───────────────────────────────────────
 
 function resolveExpandLine(
-  editor: EditorState,
+  editor: Editor,
   direction: "up" | "down",
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextShaper | TextMeasurer,
 ): EditorAction | null {
   const newAnchorAffinity = seedAnchorAffinity(editor);
+  const offObject = extendOffObject(editor, direction === "up" ? "backward" : "forward", newAnchorAffinity);
+  if (offObject !== undefined) return offObject;
   const result = moveToLine(
-    editor.state,
+    editor.document,
     editor.selection.focus,
     layoutTree,
     measurer,
@@ -287,13 +348,13 @@ function resolveExpandLine(
 // ── MOVE_LINE_BOUNDARY (was move-line-boundary.ts) ─────────────────────────
 
 function resolveMoveLineBoundary(
-  editor: EditorState,
+  editor: Editor,
   boundary: "start" | "end",
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextShaper | TextMeasurer,
 ): EditorAction | null {
   const pos = moveToLineBoundary(
-    editor.state,
+    editor.document,
     editor.selection.focus,
     layoutTree,
     measurer,
@@ -302,20 +363,22 @@ function resolveMoveLineBoundary(
   );
   if (pos === null) return null;
   const caretAffinity: CaretAffinity = boundary === "start" ? "after" : "before";
-  return setCaret(pos, caretAffinity, null);
+  return setCaret(caretAfterMarkers(editor.document, pos), caretAffinity, null);
 }
 
 // ── EXPAND_LINE_BOUNDARY (was expand-line-boundary.ts) ─────────────────────
 
 function resolveExpandLineBoundary(
-  editor: EditorState,
+  editor: Editor,
   boundary: "start" | "end",
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextShaper | TextMeasurer,
 ): EditorAction | null {
   const newAnchorAffinity = seedAnchorAffinity(editor);
+  const offObject = extendOffObject(editor, boundary === "start" ? "backward" : "forward", newAnchorAffinity);
+  if (offObject !== undefined) return offObject;
   const pos = moveToLineBoundary(
-    editor.state,
+    editor.document,
     editor.selection.focus,
     layoutTree,
     measurer,
@@ -326,7 +389,7 @@ function resolveExpandLineBoundary(
   const caretAffinity: CaretAffinity = boundary === "start" ? "after" : "before";
   return {
     type: "SET_SELECTION",
-    selection: createSpan(editor.selection.anchor, pos),
+    selection: createSpan(editor.selection.anchor, caretAfterMarkers(editor.document, pos)),
     caretAffinity,
     anchorAffinity: newAnchorAffinity,
     targetX: null,
@@ -336,7 +399,7 @@ function resolveExpandLineBoundary(
 // ── DELETE_LINE (was delete-line.ts collapsed branch) ──────────────────────
 
 function resolveDeleteLine(
-  editor: EditorState,
+  editor: Editor,
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextShaper | TextMeasurer,
   componentRegistry: ComponentRegistry,
@@ -344,21 +407,21 @@ function resolveDeleteLine(
   const { selection } = editor;
 
   // Object selection: delete-to-line-start on a selected atomic-leaf is a no-op.
-  if (isObjectSelection(editor.state, selection, componentRegistry) !== null) {
+  if (isObjectSelection(editor.document, selection, componentRegistry) !== null) {
     return null;
   }
 
   if (!isCollapsed(selection)) {
     // A non-collapsed selection deletes the selection via the same context-aware
     // guards the lifted handler used; core's DELETE_RANGE normalizes + commits.
-    if (isCrossContextSelection(editor.state, selection)) return null;
-    const start = expandedSpanCollapsePoint(editor.state, selection);
+    if (isCrossContextSelection(editor.document, selection)) return null;
+    const start = expandedSpanCollapsePoint(editor.document, selection);
     if (start === null) return null;
     return { type: "DELETE_RANGE", span: selection };
   }
 
   const pos = selection.focus;
-  const lineStart = moveToLineBoundary(editor.state, pos, layoutTree, measurer, "start");
+  const lineStart = moveToLineBoundary(editor.document, pos, layoutTree, measurer, "start");
   if (lineStart === null) return null;
   if (lineStart.blockId === pos.blockId && lineStart.offset === pos.offset) return null;
   // Only within-block line deletion (line boundaries stay inside one block).

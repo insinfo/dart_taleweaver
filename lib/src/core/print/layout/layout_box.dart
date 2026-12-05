@@ -1,6 +1,10 @@
 library;
 
+import '../../layout/text_shaper.dart';
+import '../../render/layout_metadata.dart';
 import '../../state/block_id.dart';
+import '../../styles/column_config.dart';
+import '../../styles/tab_stops.dart';
 import '../../styles/writing_mode.dart';
 
 abstract class LayoutBox {
@@ -134,6 +138,25 @@ class TableCellBox extends LayoutBox {
 class TextRunBox extends LayoutBox {
   final String text;
   final int offsetLength;
+  final int? logicalOffsetStart;
+  final List<Cluster>? clusters;
+  final int bidiLevel;
+  final LeaderStyle? tabLeader;
+
+  /// Render metadata of the atomic inline (inline-block / embed) this run
+  /// was laid out from, e.g. a cross-reference field's `embedType`,
+  /// `targetId`, `refMode` and `numberStyle`. `null` for ordinary text runs.
+  ///
+  /// Carries the atom's identity past layout so late passes (page-field
+  /// substitution, PDF `/GoTo` links) can find it — the TS
+  /// `InlineBlockBox.metadata`/`targetId` counterpart.
+  final LayoutBoxMetadata? metadata;
+
+  /// Render key of the atomic inline this run was laid out from
+  /// (`${blockId}/inline/${i}` or `${tocId}/toc/${i}`); `null` for ordinary
+  /// text runs. Matches the `embedKey` of the layout-field passes.
+  final String? embedKey;
+
   const TextRunBox(
       {required super.key,
       required super.inlineOffset,
@@ -149,8 +172,49 @@ class TextRunBox extends LayoutBox {
       super.computedStyle,
       super.usedStyle,
       required this.text,
-      this.offsetLength = 0})
+      this.offsetLength = 0,
+      this.logicalOffsetStart,
+      this.clusters,
+      this.bidiLevel = 0,
+      this.tabLeader,
+      this.metadata,
+      this.embedKey})
       : super(type: 'text-run');
+
+  /// A copy with the given geometry / display text replaced; every other
+  /// field — including [metadata] and [embedKey] — is preserved.
+  TextRunBox copyWith({
+    double? inlineOffset,
+    double? blockOffset,
+    double? inlineSize,
+    double? x,
+    double? y,
+    double? width,
+    String? text,
+    List<Cluster>? clusters,
+  }) =>
+      TextRunBox(
+          key: key,
+          inlineOffset: inlineOffset ?? this.inlineOffset,
+          blockOffset: blockOffset ?? this.blockOffset,
+          inlineSize: inlineSize ?? this.inlineSize,
+          blockSize: blockSize,
+          x: x ?? this.x,
+          y: y ?? this.y,
+          width: width ?? this.width,
+          height: height,
+          writingMode: writingMode,
+          direction: direction,
+          computedStyle: computedStyle,
+          usedStyle: usedStyle,
+          text: text ?? this.text,
+          offsetLength: offsetLength,
+          logicalOffsetStart: logicalOffsetStart,
+          clusters: clusters ?? this.clusters,
+          bidiLevel: bidiLevel,
+          tabLeader: tabLeader,
+          metadata: metadata,
+          embedKey: embedKey);
 }
 
 /// Replaced inline image box used by the Canvas backend.
@@ -207,4 +271,214 @@ class LineBox extends LayoutBox {
       this.offsetStart = 0,
       this.endsWithHyphen = false})
       : super(type: 'line');
+}
+
+/// Multi-column container box holding side-by-side column [BlockBox] tracks.
+class MultiColumnBox extends LayoutBox {
+  final List<BlockBox> columns;
+  final double columnGap;
+  final ColumnRule? columnRule;
+
+  const MultiColumnBox({
+    required super.key,
+    required super.inlineOffset,
+    required super.blockOffset,
+    required super.inlineSize,
+    required super.blockSize,
+    required super.x,
+    required super.y,
+    required super.width,
+    required super.height,
+    required super.writingMode,
+    required super.direction,
+    super.computedStyle,
+    super.usedStyle,
+    this.columns = const [],
+    this.columnGap = 0,
+    this.columnRule,
+  }) : super(type: 'multicolumn');
+}
+
+/// Non-editable marker box (list marker, paragraph end `¶`, or section break).
+class MarkerBox extends LayoutBox {
+  final String text;
+  final BlockId? ownerBlockId;
+  final bool isBoundaryMark;
+  final bool isSectionBreak;
+  final double? maxInlineSize;
+
+  const MarkerBox({
+    required super.key,
+    required super.inlineOffset,
+    required super.blockOffset,
+    required super.inlineSize,
+    required super.blockSize,
+    required super.x,
+    required super.y,
+    required super.width,
+    required super.height,
+    required super.writingMode,
+    required super.direction,
+    super.computedStyle,
+    super.usedStyle,
+    required this.text,
+    this.ownerBlockId,
+    this.isBoundaryMark = false,
+    this.isSectionBreak = false,
+    this.maxInlineSize,
+  }) : super(type: 'marker');
+}
+
+/// [box] moved by the physical delta `(dx, dy)`; its logical offsets move by
+/// the same amounts (pagination only translates horizontal-tb content along
+/// the block axis). Descendants are parent-relative, so only the box itself
+/// is rebuilt. Returns [box] unchanged for a zero delta.
+LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
+  if (dx == 0 && dy == 0) return box;
+  final inlineOffset = box.inlineOffset + dx;
+  final blockOffset = box.blockOffset + dy;
+  final x = box.x + dx;
+  final y = box.y + dy;
+  return switch (box) {
+    BlockBox() => BlockBox(
+        key: box.key,
+        inlineOffset: inlineOffset,
+        blockOffset: blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: box.children,
+        ownerBlockId: box.ownerBlockId),
+    TableBox() => TableBox(
+        key: box.key,
+        inlineOffset: inlineOffset,
+        blockOffset: blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: box.children,
+        columnWidths: box.columnWidths,
+        rowHeights: box.rowHeights,
+        headerRowCount: box.headerRowCount),
+    TableRowBox() => TableRowBox(
+        key: box.key,
+        inlineOffset: inlineOffset,
+        blockOffset: blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: box.children),
+    TableCellBox() => TableCellBox(
+        key: box.key,
+        inlineOffset: inlineOffset,
+        blockOffset: blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: box.children,
+        rowSpan: box.rowSpan,
+        colSpan: box.colSpan),
+    TextRunBox() => box.copyWith(
+        inlineOffset: inlineOffset, blockOffset: blockOffset, x: x, y: y),
+    ImageBox() => ImageBox(
+        key: box.key,
+        inlineOffset: inlineOffset,
+        blockOffset: blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        src: box.src,
+        alt: box.alt),
+    LineBox() => LineBox(
+        key: box.key,
+        inlineOffset: inlineOffset,
+        blockOffset: blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: box.children,
+        baseline: box.baseline,
+        ownerBlockId: box.ownerBlockId,
+        offsetStart: box.offsetStart,
+        endsWithHyphen: box.endsWithHyphen),
+    MultiColumnBox() => MultiColumnBox(
+        key: box.key,
+        inlineOffset: inlineOffset,
+        blockOffset: blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        columns: box.columns,
+        columnGap: box.columnGap,
+        columnRule: box.columnRule),
+    MarkerBox() => MarkerBox(
+        key: box.key,
+        inlineOffset: inlineOffset,
+        blockOffset: blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        text: box.text,
+        ownerBlockId: box.ownerBlockId,
+        isBoundaryMark: box.isBoundaryMark,
+        isSectionBreak: box.isSectionBreak,
+        maxInlineSize: box.maxInlineSize),
+    _ => box,
+  };
 }

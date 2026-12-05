@@ -7,7 +7,12 @@ import '../attrs.dart';
 import '../block_id.dart';
 import '../block_position.dart';
 import '../block_schema.dart';
+import '../bookmarks.dart';
+import '../break_suggestions.dart';
+import '../break_tags.dart';
 import '../inline_content.dart';
+import '../mark_attrs.dart';
+import '../one_shot_attrs.dart';
 import '../state.dart';
 import '../tw_doc.dart';
 import '../suggestions.dart';
@@ -24,6 +29,7 @@ class SplitBlockPlan {
   final BlockId newBlockId;
   final String newType;
   final ReadonlyAttrs newAttrs;
+  final ReadonlyAttrs? headMarkAttrs;
   final int offset;
 
   const SplitBlockPlan({
@@ -34,6 +40,7 @@ class SplitBlockPlan {
     required this.newBlockId,
     required this.newType,
     required this.newAttrs,
+    this.headMarkAttrs,
     required this.offset,
   });
 }
@@ -77,13 +84,27 @@ void splitBlockAtPositionInTx(TwDoc doc, SplitBlockPlan plan) {
   final (prefix, suffix) =
       splitInlineContentAtOffset(inlineContent, plan.offset);
 
-  // Update original block (prefix)
+  // Update original block (prefix / head)
   yOriginal[BlockFields.inlineContent] = InlineContent(prefix);
   yOriginal[BlockFields.nextSiblingId] = plan.newBlockId.value;
+  // The split inserts a NEW ¶ ending the head (Word); the original ¶ — and any
+  // tracked-change keys on it (`Block.breakSuggestion`) — now ends the tail.
+  final movedBreak = breakSuggestionFromMap(yOriginal);
+  yOriginal.remove(BlockFields.breakSuggestion);
+  yOriginal.remove(insertionTagKey);
+  yOriginal.remove(deletionTagKey);
+  if (plan.headMarkAttrs != null) {
+    if (plan.headMarkAttrs!.isEmpty) {
+      yOriginal.remove(BlockFields.markAttrs);
+    } else {
+      yOriginal[BlockFields.markAttrs] =
+          Map<String, dynamic>.of(plan.headMarkAttrs!);
+    }
+  }
   doc.markDirty(plan.blockId.value);
 
   // Create new block (suffix)
-  final newBlockMap = {
+  final newBlockMap = <String, dynamic>{
     BlockFields.type: plan.newType,
     BlockFields.attrs: Map<String, dynamic>.of(plan.newAttrs),
     BlockFields.parentId: plan.parentId.value,
@@ -91,6 +112,7 @@ void splitBlockAtPositionInTx(TwDoc doc, SplitBlockPlan plan) {
     if (plan.originalNextId != null)
       BlockFields.nextSiblingId: plan.originalNextId!.value,
     BlockFields.inlineContent: InlineContent(suffix),
+    if (movedBreak != null) BlockFields.breakSuggestion: movedBreak,
   };
   _setMap(doc, plan.newBlockId, plan.kind, newBlockMap);
   doc.markDirty(plan.newBlockId.value);
@@ -143,7 +165,30 @@ SplitBlockPlan planSplitBlockAtPosition(
     throw StateError('splitBlockAtPosition: offset out of range');
   }
 
+  // Marker binding: keep end markers with preceding text and start markers
+  // with following text so bookmark/comment pairs stay intact across split.
+  final k =
+      splitOffsetBetweenMarkers(block.inlineContent!.items, position.offset);
   final newBlockId = allocator.allocate();
+
+  // Strip one-shot attrs (`listCounterOverride` and any AttrRegistry key with
+  // `inheritOnSplit == false`) on the new block unless explicit `newAttrs`
+  // were provided.
+  final resolvedNewAttrs =
+      newAttrs ?? withoutOneShotAttrs(block.attrs, state.doc);
+
+  // Propagate head ¶ character props (`headMarkAttrs`): inclusive formatting
+  // keys of the run before the caret (at offset 0, after it), or the block's
+  // own `markAttrs` when empty.
+  final isInclusive = inclusiveKeysOf(state.doc);
+  final ReadonlyAttrs? headMarkAttrs;
+  if (totalLen == 0) {
+    headMarkAttrs = block.markAttrs;
+  } else if (isInclusive == null) {
+    headMarkAttrs = null;
+  } else {
+    headMarkAttrs = _caretMarkAttrs(block.inlineContent!.items, k, isInclusive);
+  }
 
   return SplitBlockPlan(
     blockId: position.blockId,
@@ -152,9 +197,33 @@ SplitBlockPlan planSplitBlockAtPosition(
     originalNextId: block.nextSiblingId,
     newBlockId: newBlockId,
     newType: newType ?? block.type,
-    newAttrs: newAttrs ?? block.attrs,
-    offset: position.offset,
+    newAttrs: resolvedNewAttrs,
+    headMarkAttrs: headMarkAttrs,
+    offset: k,
   );
+}
+
+/// The inclusive formatting of the text run before offset [k] (at 0, after it).
+ReadonlyAttrs _caretMarkAttrs(
+  List<InlineItem> items,
+  int k,
+  InclusiveKey isInclusive,
+) {
+  var pos = 0;
+  ReadonlyAttrs? before;
+  ReadonlyAttrs? after;
+  for (final item in items) {
+    final len = item is TextItem ? item.text.length : 1;
+    if (item is TextItem) {
+      if (pos < k) {
+        before = item.attrs;
+      } else {
+        after ??= item.attrs;
+      }
+    }
+    pos += len;
+  }
+  return markAttrsOfRun(before ?? after ?? const {}, isInclusive);
 }
 
 // ---------------------------------------------------------------------------
@@ -195,37 +264,35 @@ OperationResult splitWithSuggestion(State state, Position position,
       newType: newBlockInit?['type'] as String?,
       newAttrs: newBlockInit?['attrs'] as ReadonlyAttrs?);
 
-  final embed = EmbedItem(
-    embedType: blockSplitSuggestionEmbedType,
-    attrs: emptyAttrs,
-    properties: {'suggestionId': input.id.value},
-  );
-
   return applyOperation(state, (doc) {
     splitBlockAtPositionInTx(doc, plan);
-
-    final targetMap = plan.kind == ResolvedBlockKind.embed
-        ? doc.getEmbedContentMap(plan.blockId.value)
-        : (plan.kind == ResolvedBlockKind.template
-            ? doc.getTemplateContentMap(plan.blockId.value)
-            : doc.getBlockMap(plan.blockId.value));
-
-    if (targetMap != null) {
-      final yItems = targetMap[BlockFields.inlineContent];
-      if (yItems is InlineContent) {
-        final newItems = List<InlineItem>.from(yItems.items)..add(embed);
-        targetMap[BlockFields.inlineContent] = InlineContent(newItems);
-        doc.markDirty(plan.blockId.value);
-      }
-    }
-
-    writeSuggestionRecordInTx(
-        doc,
-        SuggestionRecord(
-          id: input.id,
-          kind: 'insertion',
-          author: input.author,
-          createdAt: input.createdAt,
-        ));
+    // The head (the original block, which keeps the text before the cut) ends
+    // with the NEW ¶: key it as the suggested split.
+    writeSplitSuggestionInTx(doc, plan.blockId, input);
   });
+}
+
+/// Key the just-created ¶ ending block [headId] as a suggested split and write
+/// its `insertion` record. MUST run inside a transaction.
+///
+/// Port of `writeSplitSuggestionInTx` (`split-block.ts`). The Dart split keeps
+/// the original id on the head, so the new ¶ is the head's own.
+void writeSplitSuggestionInTx(
+  TwDoc doc,
+  BlockId headId,
+  SuggestionMintInput input,
+) {
+  writeBreakTagInTx(doc, headId, insertionTagKey, input.id);
+  writeSuggestionRecordInTx(
+    doc,
+    SuggestionRecord(
+      id: input.id,
+      kind: 'insertion',
+      author: input.author,
+      createdAt: input.createdAt,
+      order: input.order ?? nextSuggestionOrder(),
+      groupId: input.groupId,
+      metadata: input.metadata,
+    ),
+  );
 }

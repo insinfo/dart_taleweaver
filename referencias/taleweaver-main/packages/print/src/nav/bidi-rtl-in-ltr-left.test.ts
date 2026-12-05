@@ -22,6 +22,7 @@ import {
   nav,
   layoutOf,
   firstBlockId,
+  setAffinity,
   type NavCtx,
 } from "./nav-test-helpers";
 
@@ -41,7 +42,7 @@ function right(ctx: NavCtx): NavCtx {
 /** Rendered caret x for the current collapsed caret, threading caretAffinity. */
 function caretX(ctx: NavCtx): number {
   const px = resolvePixelPosition(
-    ctx.editor.state,
+    ctx.editor.document,
     ctx.editor.selection.focus,
     layoutOf(ctx),
     ctx.measurer,
@@ -73,7 +74,7 @@ describe("MOVE_CURSOR — RTL run inside LTR paragraph (#502)", () => {
     let ctx = typeText(makeNavEditor(), "ab זאב cd");
     const pid = firstBlockId(ctx);
     ctx = caretAt(ctx, pid, 3);
-    ctx = { ...ctx, editor: { ...ctx.editor, caretAffinity: "after" } };
+    ctx = setAffinity(ctx, { caretAffinity: "after" });
 
     const xs: number[] = [caretX(ctx)];
     for (let i = 0; i < 7; i++) {

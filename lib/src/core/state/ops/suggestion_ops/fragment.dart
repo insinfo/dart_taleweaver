@@ -1,10 +1,24 @@
 /// Suggestion fragment operations.
+///
+/// Port of the fragment-replace ops of `suggestion-ops.ts`
+/// (`planReplaceWithSuggestedFragment` / `replaceWithSuggestedFragment`): a
+/// possibly multi-block selection is replaced by a possibly multi-line
+/// fragment as ONE tracked suggestion. The fragment is a suggested INSERTION
+/// whose inter-line ¶s are keyed with the insertion id
+/// (`Block.breakSuggestion`), and a non-collapsed selection is SOFT-DELETED
+/// (struck) with the ¶s inside it keyed as deletions ([planMarkSteps]) — so
+/// accept re-flows the merged paragraph and reject restores the original
+/// split. (Legacy `block-split-suggestion` / `block-join-suggestion` embeds
+/// are no longer written; resolve still understands them in old documents.)
 library;
 
 import '../../block_compare.dart';
 import '../../attrs.dart';
 import '../../block_id.dart';
 import '../../block_position.dart';
+import '../../block_schema.dart';
+import '../../break_suggestions.dart';
+import '../../break_tags.dart';
 import '../../inline_content.dart';
 import '../../state.dart';
 import '../../suggestions.dart';
@@ -12,18 +26,54 @@ import '../../tw_doc.dart';
 
 import 'insert.dart';
 import '../insert_blocks_after.dart'; // for SiblingBlockInit
-import '../insert_new_blocks.dart';
 import '../insert_items.dart';
+import '../split_block.dart';
 import 'mark.dart';
 import 'utils.dart';
 
+/// One line after the first of a multi-line suggested fragment (`n > 1`): the
+/// new block split off below the start block B, in document order.
+class FragmentLineBlock {
+  final BlockId id;
+  final String type;
+  final ReadonlyAttrs attrs;
+
+  /// The line's (insertion-tagged) items, inserted at the block's start.
+  final List<InlineItem> items;
+
+  const FragmentLineBlock({
+    required this.id,
+    required this.type,
+    required this.attrs,
+    required this.items,
+  });
+}
+
 class ReplaceFragmentPlan {
   final List<ResolveWrite> writes;
-  final List<NewBlockSpec> newBlocks;
+
+  /// `n > 1`: the blocks of lines 1..n-1 (the last one takes B's original ¶
+  /// and B's struck tail).
+  final List<FragmentLineBlock> newBlocks;
   final List<SuggestionRecord> records;
   final Position endPosition;
+
+  /// `n == 1`: B's post-insert content (full replace after the strike).
   final InsertItemsPlan? bInsertPlan;
   final int fragmentLength;
+
+  /// The cut in B where line0 goes (the span start).
+  final int cut;
+
+  /// `n >= 1`: line0's tagged items.
+  final List<InlineItem> firstLineItems;
+
+  /// The insertion id keying each inserted ¶ (`n > 1`), else null.
+  final SuggestionId? insertionId;
+
+  /// The ¶s inside the struck span this deletion keys / removes, with [joinId].
+  final List<MarkDeletionStep> steps;
+  final SuggestionId? joinId;
 
   const ReplaceFragmentPlan({
     required this.writes,
@@ -32,6 +82,11 @@ class ReplaceFragmentPlan {
     required this.endPosition,
     this.bInsertPlan,
     required this.fragmentLength,
+    required this.cut,
+    this.firstLineItems = const [],
+    this.insertionId,
+    this.steps = const [],
+    this.joinId,
   });
 }
 
@@ -46,22 +101,6 @@ List<InlineItem> _tagInsertionRuns(List<InlineItem> items, SuggestionId insId) {
   }).toList();
 }
 
-EmbedItem _buildSplitSuggestionEmbed(SuggestionId insId) {
-  return EmbedItem(
-    embedType: blockSplitSuggestionEmbedType,
-    attrs: const {},
-    properties: {'suggestionId': insId.value},
-  );
-}
-
-EmbedItem _buildJoinSuggestionEmbed(SuggestionId delId) {
-  return EmbedItem(
-    embedType: blockJoinSuggestionEmbedType,
-    attrs: const {},
-    properties: {'suggestionId': delId.value},
-  );
-}
-
 List<InlineItem> _fragmentLineItems(SiblingBlockInit line, SuggestionId insId) {
   final items = line.inlineContent?.items ?? [];
   return _tagInsertionRuns(List<InlineItem>.from(items), insId);
@@ -70,6 +109,9 @@ List<InlineItem> _fragmentLineItems(SiblingBlockInit line, SuggestionId insId) {
 int _fragmentLineLength(SiblingBlockInit line) {
   return inlineContentLength(line.inlineContent ?? const InlineContent([]));
 }
+
+int _itemsLength(List<InlineItem> items) =>
+    items.fold(0, (n, it) => n + (it is TextItem ? it.text.length : 1));
 
 ReplaceFragmentPlan planReplaceWithSuggestedFragment(
     State state,
@@ -98,65 +140,41 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
         createdAt: input.createdAt,
       ));
 
-  List<InlineItem> prefix;
-  List<InlineItem> tailBundle;
+  // The start block B's post-strike content (prefix [0:c] plain ++ struck
+  // tail), the writes for OTHER struck blocks (interveners + E, struck in
+  // place) and the deletion record (≥1 run / ¶ tagged and not coalesced).
   List<InlineItem> bStrikeItems;
   final extraWrites = <ResolveWrite>[];
   SuggestionRecord? delRecord;
   SuggestionId? bDeletionId;
   var bRangeStart = 0;
   var bRangeEnd = 0;
-  var bAppendJoinEmbed = false;
 
   if (delPlan == null) {
-    final split = splitInlineContentAtOffset(resolved.block.inlineContent!, c);
-    prefix = split.$1.toList();
-    tailBundle = split.$2.toList();
     bStrikeItems = resolved.block.inlineContent!.items.toList();
   } else {
-    final end = spanEnd(state, span);
     final startBlockId = at.blockId;
-    final endBlockId = end.blockId;
-    final crossBlock = startBlockId != endBlockId;
-
     final bWrite =
         delPlan.writes.where((w) => w.blockId == startBlockId).firstOrNull;
     if (bWrite != null) {
       bRangeStart = bWrite.rangeStart;
       bRangeEnd = bWrite.rangeEnd;
     }
-    bAppendJoinEmbed = crossBlock;
-    bDeletionId = bWrite != null || crossBlock ? delPlan.id : null;
-
-    final bItems = bWrite != null
+    bDeletionId = bWrite != null ? delPlan.id : null;
+    bStrikeItems = bWrite != null
         ? bWrite.items
         : resolved.block.inlineContent!.items.toList();
-    bStrikeItems = bItems;
-
-    final split = splitInlineContentAtOffset(InlineContent(bItems), c);
-    prefix = split.$1.toList();
-    final afterPrefix = split.$2.toList();
-
-    tailBundle = crossBlock
-        ? [...afterPrefix, _buildJoinSuggestionEmbed(delPlan.id)]
-        : afterPrefix;
 
     for (final w in delPlan.writes) {
       if (w.blockId == startBlockId) continue;
-      final appendJoinEmbed = w.blockId != endBlockId;
-      final items = appendJoinEmbed
-          ? mergeAdjacentTextItems(
-              [...w.items, _buildJoinSuggestionEmbed(delPlan.id)])
-          : w.items;
-
       extraWrites.add(ResolveWrite(
         blockId: w.blockId,
         kind: delPlan.kind,
-        items: items,
+        items: w.items,
         rangeStart: w.rangeStart,
         rangeEnd: w.rangeEnd,
         deletionId: delPlan.id,
-        appendJoinEmbed: appendJoinEmbed,
+        appendJoinEmbed: false,
       ));
     }
 
@@ -177,21 +195,29 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
         rangeStart: bRangeStart,
         rangeEnd: bRangeEnd,
         deletionId: bDeletionId,
-        appendJoinEmbed: bAppendJoinEmbed,
+        appendJoinEmbed: false,
       );
 
+  final steps = delPlan?.steps ?? const <MarkDeletionStep>[];
+  final joinId = delPlan?.id;
+
   if (n == 0) {
-    final bItems = mergeAdjacentTextItems([...prefix, ...tailBundle]);
     return ReplaceFragmentPlan(
-      writes: [bWriteEntry(bItems), ...extraWrites],
+      writes: [bWriteEntry(bStrikeItems), ...extraWrites],
       newBlocks: const [],
       records: delRecord == null ? [] : [delRecord],
       endPosition: at,
       bInsertPlan: null,
       fragmentLength: n,
+      cut: c,
+      steps: steps,
+      joinId: joinId,
     );
   }
 
+  // Insertion id: n == 1 coalesces into an adjacent same-author insertion;
+  // n > 1 ALWAYS mints fresh — the whole paste is ONE accept/reject unit and
+  // its ¶ keys must NOT fold into a pre-existing insertion's id.
   SuggestionId insId;
   SuggestionRecord? insRecord;
 
@@ -224,98 +250,70 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
   if (insRecord != null) records.add(insRecord);
   if (delRecord != null) records.add(delRecord);
 
+  final line0 = fragment[0];
+  final line0Items = _fragmentLineItems(line0, insId);
+
   if (n == 1) {
-    final line0 = fragment[0];
     final bInsertPlan = planInsertItemsSplitInPlace(
       at.blockId,
       kind,
       bStrikeItems,
       c,
-      _fragmentLineItems(line0, insId),
+      line0Items,
       customEquals,
     );
 
-    final bItems = mergeAdjacentTextItems([
-      ...prefix,
-      ..._fragmentLineItems(line0, insId),
-      ...tailBundle,
-    ]);
-
     return ReplaceFragmentPlan(
-      writes: [bWriteEntry(bItems), ...extraWrites],
+      writes: [bWriteEntry(bInsertPlan.items), ...extraWrites],
       newBlocks: const [],
       records: records,
       endPosition:
           Position(blockId: at.blockId, offset: c + _fragmentLineLength(line0)),
       bInsertPlan: bInsertPlan,
       fragmentLength: n,
+      cut: c,
+      firstLineItems: line0Items,
+      steps: steps,
+      joinId: joinId,
     );
   }
 
-  final parentId = resolved.block.parentId;
-  if (parentId == null) {
+  // n > 1: line0 goes into B at `c` and B is split after it — B keeps its id,
+  // its type and prefix ⊕ line0, and ends with the NEW ¶ (keyed); each later
+  // line is a block split off below (a middle line takes its own type /
+  // attrs); the LAST one holds the last line ⊕ B's struck tail and B's
+  // original ¶ (B's type / attrs, as upstream's B). (Dart's split keeps the
+  // original id on the head.)
+  if (resolved.block.parentId == null) {
     throw StateError(
         'planReplaceWithSuggestedFragment: block "${at.blockId}" is a root');
   }
-
-  final oldNext = resolved.block.nextSiblingId;
-  final line0 = fragment[0];
-  final nbIds = <BlockId>[];
-  for (var i = 1; i < n; i++) nbIds.add(allocator.allocate());
-
-  final bInsertPlan = planReplaceBlockTailInPlace(
-    at.blockId,
-    kind,
-    resolved.block.inlineContent!.items.toList(),
-    c,
-    [..._fragmentLineItems(line0, insId), _buildSplitSuggestionEmbed(insId)],
-    customEquals,
-  );
-
-  final bItems = mergeAdjacentTextItems([
-    ...prefix,
-    ..._fragmentLineItems(line0, insId),
-    _buildSplitSuggestionEmbed(insId),
-  ]);
-
-  final newBlocks = <NewBlockSpec>[];
+  final newBlocks = <FragmentLineBlock>[];
   for (var i = 1; i < n; i++) {
+    final line = fragment[i];
     final isLast = i == n - 1;
-    final fragLine = fragment[i];
-    final nbId = nbIds[i - 1];
-    final prevSiblingId = i == 1 ? at.blockId : nbIds[i - 2];
-    final nextSiblingId = isLast ? oldNext : nbIds[i];
-
-    final lineItems = _fragmentLineItems(fragLine, insId);
-    final blockItems = mergeAdjacentTextItems(
-      isLast
-          ? [...lineItems, ...tailBundle]
-          : [...lineItems, _buildSplitSuggestionEmbed(insId)],
-    );
-
-    newBlocks.add(NewBlockSpec(
-      id: nbId,
-      kind: kind,
-      type: fragLine.type,
-      attrs: fragLine.attrs ?? const {},
-      items: blockItems,
-      parentId: parentId,
-      prevSiblingId: prevSiblingId,
-      nextSiblingId: nextSiblingId,
+    newBlocks.add(FragmentLineBlock(
+      id: allocator.allocate(),
+      type: isLast ? resolved.block.type : line.type,
+      attrs: isLast ? resolved.block.attrs : (line.attrs ?? const {}),
+      items: _fragmentLineItems(line, insId),
     ));
   }
 
-  final lastNbId = nbIds[n - 2];
-  final lastFragLine = fragment[n - 1];
-
   return ReplaceFragmentPlan(
-    writes: [bWriteEntry(bItems), ...extraWrites],
+    writes: [bWriteEntry(bStrikeItems), ...extraWrites],
     newBlocks: newBlocks,
     records: records,
-    endPosition:
-        Position(blockId: lastNbId, offset: _fragmentLineLength(lastFragLine)),
-    bInsertPlan: bInsertPlan,
+    endPosition: Position(
+        blockId: newBlocks.last.id,
+        offset: _fragmentLineLength(fragment[n - 1])),
+    bInsertPlan: null,
     fragmentLength: n,
+    cut: c,
+    firstLineItems: line0Items,
+    insertionId: insId,
+    steps: steps,
+    joinId: joinId,
   );
 }
 
@@ -334,114 +332,129 @@ ReplaceFragmentResult replaceWithSuggestedFragment(
     [Map<String, AttrEqualsFn>? customEquals]) {
   final plan = planReplaceWithSuggestedFragment(
       state, span, fragment, input, allocator, customEquals);
+  final startWrite = plan.writes[0];
+  final startBlockId = startWrite.blockId;
+  final kind = startWrite.kind;
 
-  final result = applyOperation(state, (doc) {
-    final firstWrite = plan.writes[0];
-    final startBlockId = firstWrite.blockId;
+  // n > 1: B's original ¶ (and a deletion step naming it) moves to the last
+  // new block, which the split leaves ending with it.
+  final steps = plan.newBlocks.isEmpty
+      ? plan.steps
+      : [
+          for (final m in plan.steps)
+            m.id == startBlockId
+                ? MarkDeletionStep(id: plan.newBlocks.last.id, remove: m.remove)
+                : m,
+        ];
 
+  final applied = applyOperation(state, (doc) {
+    // Surgical strike of every struck block (one deletion id).
     for (final w in plan.writes) {
-      final isStart = w.blockId == startBlockId;
-      if (isStart && plan.fragmentLength > 1) {
-        insertItemsInTx(doc, plan.bInsertPlan!);
-        continue;
-      }
-
-      final insertPlan = isStart ? plan.bInsertPlan : null;
-      _applySurgicalFragmentWrite(
-          doc, w, input.author, customEquals, insertPlan);
+      if (w.deletionId == null || w.rangeStart >= w.rangeEnd) continue;
+      applyDeletionStrikeInTx(
+        doc,
+        w.blockId,
+        w.kind,
+        w.rangeStart,
+        w.rangeEnd,
+        w.deletionId!,
+        input.author,
+        customEquals,
+        'replaceWithSuggestedFragment',
+      );
     }
 
-    if (plan.newBlocks.isNotEmpty) {
-      final firstNew = plan.newBlocks.first;
-      final lastNew = plan.newBlocks.last;
-      final kind = firstWrite.kind;
-
-      final targetMap = kind == ResolvedBlockKind.embed
-          ? doc.getEmbedContentMap(startBlockId.value)
-          : (kind == ResolvedBlockKind.template
-              ? doc.getTemplateContentMap(startBlockId.value)
-              : doc.getBlockMap(startBlockId.value));
-      if (targetMap != null) {
-        targetMap['nextSiblingId'] = firstNew.id.value;
+    if (plan.fragmentLength == 1) {
+      insertItemsInTx(doc, plan.bInsertPlan!);
+    } else if (plan.fragmentLength > 1) {
+      _insertItemsAtInTx(
+          doc, startBlockId, kind, plan.cut, plan.firstLineItems, customEquals);
+      var cur = startBlockId;
+      var cutAt = plan.cut + _itemsLength(plan.firstLineItems);
+      for (final nb in plan.newBlocks) {
+        _splitOffInTx(doc, cur, kind, cutAt, nb);
+        writeBreakTagInTx(doc, cur, insertionTagKey, plan.insertionId!);
+        _insertItemsAtInTx(doc, nb.id, kind, 0, nb.items, customEquals);
+        cur = nb.id;
+        cutAt = _itemsLength(nb.items);
       }
-
-      if (lastNew.nextSiblingId != null) {
-        final nextMap = kind == ResolvedBlockKind.embed
-            ? doc.getEmbedContentMap(lastNew.nextSiblingId!.value)
-            : (kind == ResolvedBlockKind.template
-                ? doc.getTemplateContentMap(lastNew.nextSiblingId!.value)
-                : doc.getBlockMap(lastNew.nextSiblingId!.value));
-        if (nextMap != null) {
-          nextMap['prevSiblingId'] = lastNew.id.value;
-        }
-      } else {
-        final parentMap = kind == ResolvedBlockKind.embed
-            ? doc.getEmbedContentMap(firstNew.parentId.value)
-            : (kind == ResolvedBlockKind.template
-                ? doc.getTemplateContentMap(firstNew.parentId.value)
-                : doc.getBlockMap(firstNew.parentId.value));
-        if (parentMap != null) {
-          parentMap['lastChildId'] = lastNew.id.value;
-        }
-      }
-
-      insertNewBlocksInTx(doc, plan.newBlocks);
     }
+
+    // The ¶s inside the struck span (after every offset write).
+    if (plan.joinId != null) applyMarkStepKeysInTx(doc, steps, plan.joinId!);
 
     for (final rec in plan.records) {
       writeSuggestionRecordInTx(doc, rec);
     }
   });
 
+  final result =
+      applyMarkStepRemovals(applied, steps, customEquals: customEquals);
   return ReplaceFragmentResult(result, plan.endPosition);
 }
 
-void _applySurgicalFragmentWrite(
+Map<String, dynamic>? _mapOf(TwDoc doc, BlockId id, ResolvedBlockKind kind) =>
+    switch (kind) {
+      ResolvedBlockKind.embed => doc.getEmbedContentMap(id.value),
+      ResolvedBlockKind.template => doc.getTemplateContentMap(id.value),
+      ResolvedBlockKind.main => doc.getBlockMap(id.value),
+    };
+
+/// Insert [items] at [offset] of text block [blockId]'s live content. MUST
+/// run inside a transaction.
+void _insertItemsAtInTx(
   TwDoc doc,
-  ResolveWrite w,
-  String author,
+  BlockId blockId,
+  ResolvedBlockKind kind,
+  int offset,
+  List<InlineItem> items,
   Map<String, AttrEqualsFn>? customEquals,
-  InsertItemsPlan? insertPlan,
 ) {
-  if (w.deletionId != null && w.rangeStart < w.rangeEnd) {
-    applyDeletionStrikeInTx(
-      doc,
-      w.blockId,
-      w.kind,
-      w.rangeStart,
-      w.rangeEnd,
-      w.deletionId!,
-      author,
-      customEquals,
-      'replaceWithSuggestedFragment',
-    );
+  if (items.isEmpty) return;
+  final map = _mapOf(doc, blockId, kind);
+  final content = map?[BlockFields.inlineContent];
+  if (map == null || content is! InlineContent) {
+    throw StateError(
+        'replaceWithSuggestedFragment: block "$blockId" not found or not a leaf');
   }
+  final (left, right) = splitInlineContentAtOffset(content, offset);
+  map[BlockFields.inlineContent] = InlineContent(mergeAdjacentTextItems(
+    [...left, ...items, ...right],
+    customEquals: customEquals,
+  ));
+  doc.markDirty(blockId.value);
+}
 
-  if (insertPlan != null) {
-    insertItemsInTx(doc, insertPlan);
+/// Split [blockId] at [offset] of its live content, the tail becoming [nb]
+/// (its id / type / attrs); the tail takes the block's ¶ and its keys. MUST
+/// run inside a transaction.
+void _splitOffInTx(
+  TwDoc doc,
+  BlockId blockId,
+  ResolvedBlockKind kind,
+  int offset,
+  FragmentLineBlock nb,
+) {
+  final map = _mapOf(doc, blockId, kind);
+  final parent = map?[BlockFields.parentId];
+  if (map == null || parent is! String) {
+    throw StateError(
+        'replaceWithSuggestedFragment: block "$blockId" has no parent');
   }
-
-  if (w.appendJoinEmbed) {
-    if (w.deletionId == null) {
-      throw StateError(
-          'applySurgicalFragmentWrite: appendJoinEmbed requires a deletionId');
-    }
-
-    final targetMap = w.kind == ResolvedBlockKind.embed
-        ? doc.getEmbedContentMap(w.blockId.value)
-        : (w.kind == ResolvedBlockKind.template
-            ? doc.getTemplateContentMap(w.blockId.value)
-            : doc.getBlockMap(w.blockId.value));
-
-    if (targetMap != null) {
-      final content = targetMap['inlineContent'];
-      if (content is InlineContent) {
-        final newItems = List<InlineItem>.from(content.items)
-          ..add(_buildJoinSuggestionEmbed(w.deletionId!));
-        targetMap['inlineContent'] = InlineContent(newItems);
-      }
-    }
-  }
+  final next = map[BlockFields.nextSiblingId];
+  splitBlockAtPositionInTx(
+    doc,
+    SplitBlockPlan(
+      blockId: blockId,
+      kind: kind,
+      parentId: BlockId(parent),
+      originalNextId: next is String ? BlockId(next) : null,
+      newBlockId: nb.id,
+      newType: nb.type,
+      newAttrs: nb.attrs,
+      offset: offset,
+    ),
+  );
 }
 
 ReplaceFragmentResult insertFragmentAsSuggestion(

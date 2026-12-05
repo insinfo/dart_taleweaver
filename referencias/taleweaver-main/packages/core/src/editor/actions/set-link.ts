@@ -1,7 +1,9 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
 import { isCollapsed } from "../../cursor/selection";
-import { applyAttrsOrSuggest } from "./suggestion-mode";
-import { rebuildTrees } from "./helpers";
+import { applyAttrsOrSuggest } from "./helpers/apply-attrs-or-suggest";
+import { storeTypingAttrs } from "../typing-attrs";
+import type { Edit } from "../edit";
+import type { ActionOf } from "../editor-action";
 
 /**
  * Set or clear a hyperlink on the current selection. Used by HL.4's
@@ -19,19 +21,21 @@ import { rebuildTrees } from "./helpers";
  * mutates state. Click handling (Cmd/Ctrl-click to open the URL)
  * lives in the DOM editor controller (HL.3).
  *
- * Mirrors the toggle-style.ts shape: collapsed selection short-
- * circuits to a no-op (no link can be applied to a single cursor
- * position); T7 state-equality short-circuit; the selection is
+ * Mirrors the toggle-style.ts shape: at a collapsed caret, REMOVING the
+ * link records it in the pending typing attrs (the next typed text is not
+ * linked) while setting a URL is a no-op (a link needs text); state-equality short-circuit; the selection is
  * preserved unchanged; dirtyIds threaded through to the
- * incremental render pipeline (per R-D.3).
+ * incremental render pipeline.
  */
-export function handleSetLink(
-  editor: EditorState,
-  url: string | null,
-  config: EditorConfig,
-): EditorState {
+export function handleSetLink(editor: Editor, { url }: ActionOf<"SET_LINK">): Edit | null {
   const { selection } = editor;
-  if (isCollapsed(selection)) return editor;
+  // Collapsed caret: removing the link stops the next typed text from being
+  // linked (typing attrs); a URL needs text to target, so setting one is a no-op.
+  if (isCollapsed(selection)) {
+    return url === null || url.length === 0
+      ? storeTypingAttrs(editor, { link: undefined })
+      : null;
+  }
 
   // Normalize empty string to a removal — UX rule: an empty URL
   // isn't a meaningful link. Per the HL.1 test note, the cascade
@@ -40,22 +44,13 @@ export function handleSetLink(
   const incoming = url !== null && url.length > 0
     ? { link: url }
     : { link: undefined };
-  const result = applyAttrsOrSuggest(editor.state, selection, incoming, config);
-  if (result.state === editor.state) return editor;
+  const result = applyAttrsOrSuggest(editor, selection, incoming);
+  if (result.document === editor.document) return null;
 
   // An attr-only edit shifts no offsets, so the selection is unchanged — it is
   // committed and rebuilt AS-IS, preserving both endpoints and the anchor/focus
   // DIRECTION (a backward drag-selection stays backward — Google-Docs parity).
   // Normalizing via spanStart/spanEnd would silently flip a backward selection
   // to forward, so a following Shift+Arrow would extend from the wrong end.
-  editor.history.commit(result, {
-    before: selection,
-    after: selection,
-  });
-  return rebuildTrees(
-    { ...editor, state: result.state, selection },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  return { change: result };
 }

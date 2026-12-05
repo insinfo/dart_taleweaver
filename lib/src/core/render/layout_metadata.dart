@@ -50,7 +50,21 @@ class ListMetadata {
   });
 }
 
+/// Tracked paragraph or section-break boundary mark drawn on a text block box.
+class BoundaryMarkMetadata {
+  final String kind;
+  final String? color;
+  final List<String> suggestionIds;
+
+  const BoundaryMarkMetadata({
+    required this.kind,
+    this.color,
+    this.suggestionIds = const [],
+  });
+}
+
 class LayoutBoxMetadata {
+  final BoundaryMarkMetadata? endMark;
   final ImageMetadata? image;
   final DrawingMetadata? drawing;
   final bool? horizontalLine;
@@ -84,10 +98,12 @@ class LayoutBoxMetadata {
 
   final String? refMode; // e.g. "page"
   final String? targetId;
+  final String? bookmarkId;
 
   final bool? replacedInline;
 
   const LayoutBoxMetadata({
+    this.endMark,
     this.image,
     this.drawing,
     this.horizontalLine,
@@ -116,6 +132,7 @@ class LayoutBoxMetadata {
     this.numberStyle,
     this.refMode,
     this.targetId,
+    this.bookmarkId,
     this.replacedInline,
   });
 }

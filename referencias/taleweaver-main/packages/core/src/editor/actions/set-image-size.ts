@@ -1,10 +1,10 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
 import { getBlock, mergeBlockAttrs } from "../../state";
-import type { BlockId } from "../../state";
-import { rebuildTrees } from "./helpers";
+import type { ActionOf } from "../editor-action";
 
 /**
- * `SET_IMAGE_SIZE` handler (#P11.4) — the engine half of image resize. Merges
+ * `SET_IMAGE_SIZE` handler — the engine half of image resize. Merges
  * `width`/`height` (pixels) onto the target `image` block's attrs, which
  * `imageComponent` already reads (an absent dimension means intrinsic "auto").
  *
@@ -24,39 +24,26 @@ import { rebuildTrees } from "./helpers";
  * One undo entry (`"command"` coalesce class).
  */
 export function handleSetImageSize(
-  editor: EditorState,
-  blockId: BlockId,
-  width: number,
-  height: number,
-  config: EditorConfig,
-): EditorState {
-  const block = getBlock(editor.state, blockId);
-  if (block === null || block.type !== "image") return editor;
+  editor: Editor,
+  { blockId, width, height }: ActionOf<"SET_IMAGE_SIZE">,
+): Edit | null {
+  const block = getBlock(editor.document, blockId);
+  if (block === null || block.type !== "image") return null;
   if (
     !Number.isFinite(width) ||
     !Number.isFinite(height) ||
     width <= 0 ||
     height <= 0
   ) {
-    return editor;
+    return null;
   }
 
   const result = mergeBlockAttrs(
-    editor.state,
+    editor.document,
     blockId,
     { width, height },
-    config.attrRegistry,
   );
-  if (result.state === editor.state) return editor;
+  if (result.document === editor.document) return null;
 
-  editor.history.commit(result, {
-    before: editor.selection,
-    after: editor.selection,
-  });
-  return rebuildTrees(
-    { ...editor, state: result.state },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  return { change: result };
 }

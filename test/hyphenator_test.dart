@@ -32,4 +32,14 @@ void main() {
     final h = LiangHyphenator({'en': set});
     expect(h.hyphenate('hy\u00adphen', 'en'), [3]);
   });
+
+  test('factory aliases mirror the reference createMock/createLiang', () {
+    final mock = createMockHyphenator(every: 2, language: 'en');
+    expect(mock.hyphenate('abcde', 'en'), [2, 4]);
+    expect(mock.hyphenate('abcde', 'de'), isEmpty);
+    final liang =
+        createLiangHyphenator({'en': const PatternSet(patterns: 'hy3ph')});
+    expect(liang.hyphenate('hyphen', 'en-GB'), [2]);
+    expect(createLiangHyphenator({}).hyphenate('hyphen', 'en'), isEmpty);
+  });
 }

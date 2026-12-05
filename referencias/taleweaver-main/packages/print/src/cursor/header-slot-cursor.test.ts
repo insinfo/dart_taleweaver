@@ -27,6 +27,7 @@ import { createDefaultComponentRegistry } from "@taleweaver/core";
 import { createDefaultAttrRegistry } from "@taleweaver/core";
 import { buildBlockFitMetas } from "../layout/build-fit-metas";
 import { measurePass, type PagePlan, type PagePlanEntry } from "../layout/measure-pass";
+import { flattenContents } from "../layout/group-children";
 import { IMPLICIT_SECTION_PLAN } from "../layout/section-plan";
 import { makeRootContext } from "../layout/layout-context";
 import { INITIAL_COMPUTED_STYLE } from "@taleweaver/core";
@@ -42,13 +43,13 @@ import type { ElementBox, RenderNode } from "@taleweaver/core";
 import type { TextShaper } from "@taleweaver/core";
 import type { PageConfig } from "../layout/page-config";
 import {
-  buildState,
+  buildDocument,
   buildBlock,
   inlineContent,
   text,
 } from "@taleweaver/core";
 import { createPosition, createSpan } from "@taleweaver/core";
-import type { State, BlockId } from "@taleweaver/core";
+import type { Document, BlockId } from "@taleweaver/core";
 
 function nth<T>(arr: readonly T[], i: number, what = "element"): T {
   const v = arr[i];
@@ -71,16 +72,26 @@ function pageConfig(): PageConfig {
   };
 }
 
-// The header/footer body is a SINGLE-PARAGRAPH root: the body root block IS the
-// content-bearing paragraph (no wrapping container). This matches the T8 body
-// shape — `blockId === root` — so the slot caret's `position.blockId` equals the
-// id `pageIndexOfTemplateBlock` maps (the slot ROOT). #323: per-page caret
-// instance is a follow-up; the slot caret resolves to the FIRST page.
+// The header/footer body is a `template-body` container root (a tree root is
+// always a container) holding ONE paragraph — the shape `insertTemplateBody`
+// creates. The plan tags the slot ROOT; a caret in the paragraph reaches the
+// slot's page through its root. #323: per-page caret instance is a follow-up;
+// the slot caret resolves to the FIRST page.
 const HEADER_ROOT = "hdr-root" as BlockId;
 const FOOTER_ROOT = "ftr-root" as BlockId;
+const HEADER_P = "hdr-p" as BlockId;
+const FOOTER_P = "ftr-p" as BlockId;
+
+/** A `template-body` root holding one paragraph of `content`. */
+function templateBody(root: BlockId, para: BlockId, content: string) {
+  return [
+    buildBlock({ id: root, type: "template-body", firstChildId: para, lastChildId: para }),
+    buildBlock({ id: para, type: "paragraph", parentId: root, inlineContent: inlineContent([text(content)]) }),
+  ];
+}
 
 interface Built {
-  state: State;
+  document: Document;
   virtual: VirtualLayoutTree;
   shaper: TextShaper;
 }
@@ -96,24 +107,10 @@ function buildDocWithHeader(opts: {
   headerText: string;
   footerText?: string;
 }): Built {
-  const templateBlocks = [
-    buildBlock({
-      id: HEADER_ROOT,
-      type: "paragraph",
-      inlineContent: inlineContent([text(opts.headerText)]),
-    }),
-  ];
-  if (opts.footerText !== undefined) {
-    templateBlocks.push(
-      buildBlock({
-        id: FOOTER_ROOT,
-        type: "paragraph",
-        inlineContent: inlineContent([text(opts.footerText)]),
-      }),
-    );
-  }
+  const templateBlocks = templateBody(HEADER_ROOT, HEADER_P, opts.headerText);
+  if (opts.footerText !== undefined) templateBlocks.push(...templateBody(FOOTER_ROOT, FOOTER_P, opts.footerText));
 
-  const state = buildState({
+  const document = buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -127,7 +124,7 @@ function buildDocWithHeader(opts: {
     templateContents: templateBlocks,
   });
 
-  const out = render(state, createDefaultComponentRegistry(), createDefaultAttrRegistry());
+  const out = render(document, createDefaultComponentRegistry(), createDefaultAttrRegistry());
   // Cascade the document root + each template body (the real pipeline cascades
   // every RenderOutput tree).
   const cascadedRoot = cascadePass(out.root);
@@ -143,7 +140,7 @@ function buildDocWithHeader(opts: {
   const shaper = createMockShaper(SHAPER_CHAR_W, SHAPER_LINE_H);
   const pcis = cfg.pageInlineSize - cfg.pageMargins.inlineStart - cfg.pageMargins.inlineEnd;
   const metas = buildBlockFitMetas(cascadedRoot, shaper, undefined, pcis);
-  const basePlan = measurePass(metas, cfg, IMPLICIT_SECTION_PLAN, cascadedRoot.children);
+  const basePlan = measurePass(metas, cfg, IMPLICIT_SECTION_PLAN, flattenContents(cascadedRoot.children));
   // Tag page 0 with header/footer ids (this is what the section plan does in
   // production; here we set it directly so the slot is materialized).
   const plan = planWithEntries(basePlan, (e) =>
@@ -160,7 +157,7 @@ function buildDocWithHeader(opts: {
   const virtual = makeVirtualLayoutTree(
     plan, cascadedRoot, ctx, shaper, cfg, undefined, cascadedTemplateContents,
   );
-  return { state, virtual, shaper };
+  return { document, virtual, shaper };
 }
 
 /** Rebuild a PagePlan from base entries, overriding per-entry fields. */
@@ -223,14 +220,14 @@ describe("C.2c T6 — header slot is single-page (precondition)", () => {
 
 describe("C.2c T6 — hit-test into the header band", () => {
   it("a click over the header text resolves to the header body block + a sensible offset", () => {
-    const { state, virtual, shaper } = buildDocWithHeader({
+    const { document, virtual, shaper } = buildDocWithHeader({
       bodyText: "body text here",
       headerText: "header",
     });
     const positioned = positionTreeForTest(virtual);
 
     // Find the header line's geometry to click on it precisely.
-    const hdrLines = getLineIndex(positioned).byBlock.get(HEADER_ROOT) ?? [];
+    const hdrLines = getLineIndex(positioned).byBlock.get(HEADER_P) ?? [];
     expect(hdrLines.length).toBe(1);
     const hdrLine = nth(hdrLines, 0, "header line");
     // The header is in the TOP margin band (y near 0, well above the body).
@@ -238,22 +235,22 @@ describe("C.2c T6 — hit-test into the header band", () => {
     const yInHeader = hdrLine.absoluteY + hdrLine.line.blockSize / 2;
 
     // Click at x=0 → offset 0 of the header.
-    const atStart = resolvePositionFromPixel(state, positioned, shaper, 0.1, yInHeader);
+    const atStart = resolvePositionFromPixel(document, positioned, shaper, 0.1, yInHeader);
     expect(atStart).not.toBeNull();
     if (atStart === null) return;
-    expect(atStart.blockId).toBe(HEADER_ROOT);
+    expect(atStart.blockId).toBe(HEADER_P);
     expect(atStart.offset).toBe(0);
 
     // Click at x=24 (3 chars * 8px) → offset 3 of the header.
-    const atMid = resolvePositionFromPixel(state, positioned, shaper, 24, yInHeader);
+    const atMid = resolvePositionFromPixel(document, positioned, shaper, 24, yInHeader);
     expect(atMid).not.toBeNull();
     if (atMid === null) return;
-    expect(atMid.blockId).toBe(HEADER_ROOT);
+    expect(atMid.blockId).toBe(HEADER_P);
     expect(atMid.offset).toBe(3);
   });
 
   it("body-content hit-test is unaffected (clicks below the header land in the body)", () => {
-    const { state, virtual, shaper } = buildDocWithHeader({
+    const { document, virtual, shaper } = buildDocWithHeader({
       bodyText: "body text here",
       headerText: "header",
     });
@@ -262,7 +259,7 @@ describe("C.2c T6 — hit-test into the header band", () => {
     expect(bodyLines.length).toBe(1);
     const bodyLine = nth(bodyLines, 0, "body line");
     const yInBody = bodyLine.absoluteY + bodyLine.line.blockSize / 2;
-    const got = resolvePositionFromPixel(state, positioned, shaper, 16, yInBody);
+    const got = resolvePositionFromPixel(document, positioned, shaper, 16, yInBody);
     expect(got).not.toBeNull();
     if (got === null) return;
     expect(got.blockId).toBe("p");
@@ -272,13 +269,13 @@ describe("C.2c T6 — hit-test into the header band", () => {
 
 describe("C.2c T6 — caret (position→pixel) into the header slot", () => {
   it("a slot caret resolves to a y in the top margin band, x at the offset", () => {
-    const { state, virtual, shaper } = buildDocWithHeader({
+    const { document, virtual, shaper } = buildDocWithHeader({
       bodyText: "body",
       headerText: "header",
     });
 
-    const pos = createPosition(HEADER_ROOT, 3);
-    const got = resolvePixelPosition(state, pos, virtual, shaper);
+    const pos = createPosition(HEADER_P, 3);
+    const got = resolvePixelPosition(document, pos, virtual, shaper);
     expect(got).not.toBeNull();
     if (got === null) return;
     // Header is in the top margin band: y < blockStart (40px).
@@ -289,29 +286,29 @@ describe("C.2c T6 — caret (position→pixel) into the header slot", () => {
   });
 
   it("oracle-equivalence: slot caret equals the materialized-tree path", () => {
-    const { state, virtual, shaper } = buildDocWithHeader({
+    const { document, virtual, shaper } = buildDocWithHeader({
       bodyText: "body",
       headerText: "header",
     });
     const positioned = positionTreeForTest(virtual);
     for (const offset of [0, 2, 6]) {
-      const pos = createPosition(HEADER_ROOT, offset);
-      const got = resolvePixelPosition(state, pos, virtual, shaper);
-      const oracle = resolvePixelPosition(state, pos, positioned, shaper);
+      const pos = createPosition(HEADER_P, offset);
+      const got = resolvePixelPosition(document, pos, virtual, shaper);
+      const oracle = resolvePixelPosition(document, pos, positioned, shaper);
       expect(got, `offset ${offset}`).toEqual(oracle);
     }
   });
 
   it("drives exactly one page for a slot-root caret (fast path, never the whole doc)", () => {
-    const { state, virtual, shaper } = buildDocWithHeader({
+    const { document, virtual, shaper } = buildDocWithHeader({
       bodyText: "body",
       headerText: "header",
     });
     // Fresh, unmaterialized tree: a slot caret must drive exactly ONE per-page
     // layoutBlock call (page 0 via the fast path), NOT the whole document.
     __resetGetPageDriverCountForTest();
-    const pos = createPosition(HEADER_ROOT, 2);
-    const got = resolvePixelPosition(state, pos, virtual, shaper);
+    const pos = createPosition(HEADER_P, 2);
+    const got = resolvePixelPosition(document, pos, virtual, shaper);
     expect(got).not.toBeNull();
     expect(__getGetPageDriverCountForTest()).toBe(1);
   });
@@ -319,7 +316,7 @@ describe("C.2c T6 — caret (position→pixel) into the header slot", () => {
 
 describe("C.2c T6 — selection-geometry into the header slot", () => {
   it("a span anchored+focused inside the header produces rects in the top band", () => {
-    const { state, virtual, shaper } = buildDocWithHeader({
+    const { document, virtual, shaper } = buildDocWithHeader({
       bodyText: "body",
       headerText: "header",
     });
@@ -327,10 +324,10 @@ describe("C.2c T6 — selection-geometry into the header slot", () => {
 
     // Select "head" (offset 0..4) within the header.
     const span = createSpan(
-      createPosition(HEADER_ROOT, 0),
-      createPosition(HEADER_ROOT, 4),
+      createPosition(HEADER_P, 0),
+      createPosition(HEADER_P, 4),
     );
-    const rects = computeSelectionRects(state, span, positioned, shaper);
+    const rects = computeSelectionRects(document, span, positioned, shaper);
     expect(rects.length).toBeGreaterThan(0);
     const rect = nth(rects, 0, "rect");
     // Rect in the top margin band.

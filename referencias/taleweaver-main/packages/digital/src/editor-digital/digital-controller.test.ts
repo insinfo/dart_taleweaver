@@ -1,13 +1,20 @@
-import { describe, it, expect } from "vitest";
+import { createEditor } from "@taleweaver/core";
+import { browserHtmlParser } from "./html-parser";
+import * as Y from "yjs";
+import { describe, it, expect, vi } from "vitest";
+import * as core from "@taleweaver/core";
 import {
   createDefaultComponentRegistry,
   createDefaultAttrRegistry,
   type ComponentRegistry,
   type AttrRegistry,
 } from "@taleweaver/core";
-import { asBlockId, createPosition, createSpan, getBlock } from "@taleweaver/core";
+import { asBlockId, createPosition, createSpan, getBlock, TALEWEAVER_CLIP_MIME } from "@taleweaver/core";
+
 import { createDigitalController, type DigitalController } from "./digital-controller";
 import { createDigitalSelectionBridge } from "./digital-selection-bridge";
+
+const TEST_RESOLVER = createDefaultComponentRegistry();
 
 function makeController(): {
   controller: DigitalController;
@@ -21,10 +28,8 @@ function makeController(): {
   document.body.appendChild(container);
   const controller = createDigitalController({
     container,
-    componentRegistry,
-    attrRegistry,
-    containerWidth: 800,
     doc: document,
+    editor: createEditor({ componentRegistry, attrRegistry, containerWidth: 800, htmlParser: browserHtmlParser }),
   });
   return { controller, container, componentRegistry, attrRegistry };
 }
@@ -82,12 +87,12 @@ describe("DigitalController — construct + dispatch (2e)", () => {
     controller.destroy();
   });
 
-  it("dispatch(INSERT_TEXT) updates editorState and the DOM", () => {
+  it("dispatch(INSERT_TEXT) updates the editor and the DOM", () => {
     const { controller, container } = makeController();
     controller.dispatch({ type: "INSERT_TEXT", text: "hello" });
     expect(container.textContent).toContain("hello");
     // editorState getter reflects the new state: the caret advanced to the end of "hello".
-    expect(controller.editorState.selection.focus.offset).toBe(5);
+    expect(controller.editor.selection.focus.offset).toBe(5);
     controller.destroy();
   });
 
@@ -134,9 +139,9 @@ describe("DigitalController — construct + dispatch (2e)", () => {
     // …and the caret must resolve INTO the new (second) blank line at offset 0 — verified through
     // the real selection bridge (the model selection round-trips to a DOM point inside that block).
     const secondId = leafIdAt(container, 1);
-    expect(controller.editorState.selection.focus).toEqual(createPosition(asBlockId(secondId), 0));
+    expect(controller.editor.selection.focus).toEqual(createPosition(asBlockId(secondId), 0));
     const bridge = createDigitalSelectionBridge(container, window);
-    bridge.positionToDom(controller.editorState.selection);
+    bridge.positionToDom(controller.editor.selection);
     const focusNode = window.getSelection()?.focusNode ?? null;
     // The DOM caret sits inside the second blank block (its element, or a node it contains).
     expect(focusNode !== null && blocks[1]?.contains(focusNode)).toBe(true);
@@ -187,7 +192,7 @@ describe("DigitalController — construct + dispatch (2e)", () => {
       type: "SET_SELECTION",
       selection: createSpan(createPosition(asBlockId(aId), 1), createPosition(asBlockId(cId), 0)),
     });
-    controller.dispatch({ type: "DELETE_RANGE", span: controller.editorState.selection });
+    controller.dispatch({ type: "DELETE_RANGE", span: controller.editor.selection });
 
     expect(leafTexts(container)).toEqual(["AC", "D"]);
     controller.destroy();
@@ -275,40 +280,31 @@ function makeClipboardEvent(
   return e;
 }
 
-describe("DigitalController — onChange notification", () => {
-  it("fires onChange with the new editorState after a programmatic dispatch", () => {
+describe("DigitalController — host subscription", () => {
+  it("a host subscribed to the editor hears a controller dispatch", () => {
     const componentRegistry = createDefaultComponentRegistry();
     const attrRegistry = createDefaultAttrRegistry();
     const container = document.createElement("div");
     document.body.appendChild(container);
-    const states: import("@taleweaver/core").EditorState[] = [];
-    const controller = createDigitalController({
-      container,
-      componentRegistry,
-      attrRegistry,
-      doc: document,
-      onChange: (s) => states.push(s),
-    });
+    const editor = createEditor({ componentRegistry, attrRegistry, containerWidth: 800, htmlParser: browserHtmlParser });
+    const actions: string[] = [];
+    editor.subscribe(({ action }) => actions.push(action.type));
+    const controller = createDigitalController({ container, doc: document, editor });
     controller.dispatch({ type: "INSERT_TEXT", text: "hi" });
-    // onChange fired, and the LAST state it received is the controller's current state.
-    expect(states.length).toBeGreaterThanOrEqual(1);
-    expect(states[states.length - 1]).toBe(controller.editorState);
+    expect(actions).toEqual(["INSERT_TEXT"]);
+    expect(controller.editor).toBe(editor);
     controller.destroy();
   });
 
-  it("fires onChange for an input-driven dispatch (cut → DELETE_RANGE)", () => {
+  it("a host subscribed to the editor hears an input-driven dispatch (cut → DELETE_RANGE)", () => {
     const componentRegistry = createDefaultComponentRegistry();
     const attrRegistry = createDefaultAttrRegistry();
     const container = document.createElement("div");
     document.body.appendChild(container);
     let calls = 0;
-    const controller = createDigitalController({
-      container,
-      componentRegistry,
-      attrRegistry,
-      doc: document,
-      onChange: () => calls++,
-    });
+    const editor = createEditor({ componentRegistry, attrRegistry, containerWidth: 800, htmlParser: browserHtmlParser });
+    editor.subscribe(() => calls++);
+    const controller = createDigitalController({ container, doc: document, editor });
     controller.dispatch({ type: "INSERT_TEXT", text: "hello" });
     const id = leafBlockId(container);
     controller.dispatch({
@@ -322,8 +318,54 @@ describe("DigitalController — onChange notification", () => {
     controller.destroy();
   });
 
-  it("omitting onChange is a no-op (dispatch does not throw)", () => {
-    const { controller } = makeController(); // makeController passes no onChange
+  it("a dispatch from a subscriber that runs before the controller's is rendered after it, each change in turn", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const editor = createEditor({ componentRegistry: createDefaultComponentRegistry(), attrRegistry: createDefaultAttrRegistry(), containerWidth: 800, htmlParser: browserHtmlParser });
+    editor.dispatch({ type: "INSERT_TEXT", text: "ab" });
+    editor.dispatch({ type: "SPLIT_NODE" });
+    editor.dispatch({ type: "INSERT_TEXT", text: "cd" });
+    let first: core.Position | null = null;
+    editor.subscribe(({ action }) => {
+      // Typing in the second paragraph deletes the first paragraph's "a" — a different block.
+      if (action.type === "INSERT_TEXT" && first !== null) {
+        const from = first;
+        first = null;
+        editor.dispatch({ type: "DELETE_RANGE", span: createSpan(from, createPosition(from.blockId, 1)) });
+      }
+    });
+    const controller = createDigitalController({ container, doc: document, editor });
+    first = createPosition(asBlockId(leafIdAt(container, 0)), 0);
+    controller.dispatch({ type: "INSERT_TEXT", text: "X" });
+    expect(leafTexts(container)).toEqual(["b", "cdX"]);
+    controller.destroy();
+  });
+
+  it("setEditor rebuilds the view in full: the handed-over editor's dirty set says nothing about what was shown", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const config = { componentRegistry: createDefaultComponentRegistry(), attrRegistry: createDefaultAttrRegistry(), containerWidth: 800, htmlParser: browserHtmlParser };
+    const first = createEditor(config);
+    first.dispatch({ type: "INSERT_TEXT", text: "ab" });
+    first.dispatch({ type: "SPLIT_NODE" });
+    first.dispatch({ type: "INSERT_TEXT", text: "cd" });
+    const controller = createDigitalController({ container, doc: document, editor: first });
+    // Another editor over a copy of the Y.Doc (same block ids): it edits the first
+    // paragraph, then the second — its last dirty set names only the second.
+    const docB = new Y.Doc();
+    Y.applyUpdate(docB, Y.encodeStateAsUpdate(core.getYDoc(first.document)));
+    const second = createEditor(config, { document: core.createDocument({ resolver: config.componentRegistry, rootId: first.document.rootId, doc: docB }) });
+    second.dispatch({ type: "MOVE_DOCUMENT_BOUNDARY", boundary: "start" });
+    second.dispatch({ type: "INSERT_TEXT", text: "X" });
+    second.dispatch({ type: "MOVE_DOCUMENT_BOUNDARY", boundary: "end" });
+    second.dispatch({ type: "INSERT_TEXT", text: "Y" });
+    controller.setEditor(second);
+    expect(leafTexts(container)).toEqual(["Xab", "cdY"]);
+    controller.destroy();
+  });
+
+  it("with no host subscriber, dispatch does not throw", () => {
+    const { controller } = makeController();
     expect(() => controller.dispatch({ type: "INSERT_TEXT", text: "x" })).not.toThrow();
     controller.destroy();
   });
@@ -333,14 +375,14 @@ describe("DigitalController — selectionchange idempotency guard (F2)", () => {
   it("does not re-dispatch when the DOM selection equals the current editor selection", () => {
     const { controller, container } = makeController();
     controller.dispatch({ type: "INSERT_TEXT", text: "abc" });
-    const before = controller.editorState;
+    const beforeDispatch = vi.spyOn(controller.editor, "dispatch");
     // Mirror the editor's collapsed caret (offset 3) into the live DOM via the bridge
     // (which resolves a mappable DOM point through the run-wrapper), then fire selectionchange.
     const bridge = createDigitalSelectionBridge(container, window);
-    bridge.positionToDom(controller.editorState.selection);
+    bridge.positionToDom(controller.editor.selection);
     document.dispatchEvent(new Event("selectionchange"));
     // ref-equality: a guarded no-op leaves the SAME editorState object.
-    expect(controller.editorState).toBe(before);
+    expect(beforeDispatch).not.toHaveBeenCalled();
     controller.destroy();
   });
 
@@ -351,14 +393,14 @@ describe("DigitalController — selectionchange idempotency guard (F2)", () => {
     const id = leafBlockId(container);
     const fwd = createSpan(createPosition(asBlockId(id), 0), createPosition(asBlockId(id), 3));
     controller.dispatch({ type: "SET_SELECTION", selection: fwd });
-    const before = controller.editorState;
+    const beforeDispatch = vi.spyOn(controller.editor, "dispatch");
     // Now mirror the REVERSED span into the DOM (anchor 3 → focus 0) and fire selectionchange.
     const reversed = createSpan(createPosition(asBlockId(id), 3), createPosition(asBlockId(id), 0));
     const bridge = createDigitalSelectionBridge(container, window);
     bridge.positionToDom(reversed);
     document.dispatchEvent(new Event("selectionchange"));
     // selectionsEqual treats the flipped span as equal → no re-dispatch.
-    expect(controller.editorState).toBe(before);
+    expect(beforeDispatch).not.toHaveBeenCalled();
     controller.destroy();
   });
 });
@@ -388,13 +430,13 @@ describe("DigitalController — input correctness (audit Slice A)", () => {
     const { data } = makeClipboardData({ "text/plain": "PASTEME" });
     // The browser fires `paste` (ClipboardEvent) AND a follow-on `beforeinput(insertFromPaste)`.
     container.dispatchEvent(makeClipboardEvent("paste", data));
-    const afterPaste = controller.editorState;
+    const afterPasteDispatch = vi.spyOn(controller.editor, "dispatch");
     const bi = makeBeforeInput("insertFromPaste", { dataTransfer: data });
     container.dispatchEvent(bi);
     // The paste handler is the single source: beforeinput suppresses native mutation (preventDefault)
     // but does not dispatch a second PASTE.
     expect(bi.defaultPrevented).toBe(true);
-    expect(controller.editorState).toBe(afterPaste);
+    expect(afterPasteDispatch).not.toHaveBeenCalled();
     expect(container.textContent?.match(/PASTEME/g)?.length ?? 0).toBe(1);
     controller.destroy();
   });
@@ -402,43 +444,64 @@ describe("DigitalController — input correctness (audit Slice A)", () => {
   it("unrecognized inputType falls through to native handling — no preventDefault, no dispatch (C2)", () => {
     const { controller, container } = makeController();
     controller.dispatch({ type: "INSERT_TEXT", text: "abc" });
-    const before = controller.editorState;
+    const beforeDispatch = vi.spyOn(controller.editor, "dispatch");
     // `insertTranspose` maps to null; the controller must NOT cancel the browser's default.
     const bi = makeBeforeInput("insertTranspose");
     container.dispatchEvent(bi);
     expect(bi.defaultPrevented).toBe(false);
-    expect(controller.editorState).toBe(before);
+    expect(beforeDispatch).not.toHaveBeenCalled();
     controller.destroy();
   });
 
   it("a recognized inputType still preventDefaults and dispatches (C2 regression guard)", () => {
     const { controller, container } = makeController();
-    const before = controller.editorState;
+    const before = controller.editor.document;
     const bi = makeBeforeInput("insertText", { data: "z" });
     container.dispatchEvent(bi);
     expect(bi.defaultPrevented).toBe(true);
-    expect(controller.editorState).not.toBe(before);
+    expect(controller.editor.document).not.toBe(before);
     expect(container.textContent).toContain("z");
+    controller.destroy();
+  });
+
+  it("Shift+Enter (beforeinput insertLineBreak) is a soft break inside the paragraph; Enter splits", () => {
+    const { controller, container } = makeController();
+    controller.dispatch({ type: "INSERT_TEXT", text: "ab" });
+    const block = controller.editor.selection.focus.blockId;
+    container.dispatchEvent(makeBeforeInput("insertLineBreak"));
+    // A break ending the paragraph gets a filler <br> so its (empty) next line shows; the
+    // caret at (block, 3) sits between the two.
+    const el = container.querySelector(`[data-block-id="${block}"]`);
+    const kids = Array.from(el?.childNodes ?? []).map((n) => (n instanceof HTMLElement ? `${n.tagName}${n.hasAttribute("data-tw-empty-line") ? ":filler" : ""}` : "#text"));
+    expect(kids).toEqual(["SPAN", "BR", "BR:filler"]);
+    const sel = window.getSelection();
+    expect(sel?.focusNode).toBe(el);
+    expect(sel?.focusOffset).toBe(2);
+    controller.dispatch({ type: "INSERT_TEXT", text: "c" });
+    expect(controller.editor.selection.focus).toEqual(createPosition(block, 4)); // ab + break + c: one paragraph
+    expect(container.querySelectorAll("[data-block-id] br:not([data-tw-empty-line])")).toHaveLength(1);
+    container.dispatchEvent(makeBeforeInput("insertParagraph"));
+    expect(controller.editor.selection.focus.offset).toBe(0); // Enter: a new paragraph
     controller.destroy();
   });
 
   it("compositionend with null data dispatches nothing (D1)", () => {
     const { controller, container } = makeController();
     controller.dispatch({ type: "INSERT_TEXT", text: "abc" });
-    const before = controller.editorState;
+    const beforeDispatch = vi.spyOn(controller.editor, "dispatch");
     const e = new CompositionEvent("compositionend", { bubbles: true });
     Object.defineProperty(e, "data", { value: null, configurable: true });
     container.dispatchEvent(e);
-    expect(controller.editorState).toBe(before);
+    expect(beforeDispatch).not.toHaveBeenCalled();
     controller.destroy();
   });
 
   it("compositionend with committed text dispatches INSERT_TEXT (D1 regression guard)", () => {
     const { controller, container } = makeController();
-    const before = controller.editorState;
+    const before = controller.editor.document;
     const e = new CompositionEvent("compositionend", { data: "あ", bubbles: true });
     container.dispatchEvent(e);
-    expect(controller.editorState).not.toBe(before);
+    expect(controller.editor.document).not.toBe(before);
     expect(container.textContent).toContain("あ");
     controller.destroy();
   });
@@ -449,31 +512,31 @@ describe("DigitalController — Tab routing is context-sensitive (audit I5)", ()
     const { controller, container } = makeController();
     controller.dispatch({ type: "INSERT_TEXT", text: "item" }); // caret at offset 4
     controller.dispatch({ type: "TOGGLE_LIST", listType: "unordered" });
-    const focusId = controller.editorState.selection.focus.blockId;
-    expect(getBlock(controller.editorState.state, focusId)?.type).toBe("list-item");
+    const focusId = controller.editor.selection.focus.blockId;
+    expect(getBlock(controller.editor.document, focusId)?.type).toBe("list-item");
     // A fresh top-level list-item carries no `listLevel` attr (level 0).
-    expect(getBlock(controller.editorState.state, focusId)?.attrs.listLevel).toBeUndefined();
-    const offsetBefore = controller.editorState.selection.focus.offset;
+    expect(getBlock(controller.editor.document, focusId)?.attrs.listLevel).toBeUndefined();
+    const offsetBefore = controller.editor.selection.focus.offset;
 
     const e = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
     container.dispatchEvent(e);
     // LIST_INDENT (not INSERT_TAB) was dispatched: the list nests to level 1 and the caret offset
     // is unchanged. INSERT_TAB would instead leave listLevel undefined and advance the caret by 1.
     expect(e.defaultPrevented).toBe(true);
-    expect(getBlock(controller.editorState.state, focusId)?.attrs.listLevel).toBe(1);
-    expect(controller.editorState.selection.focus.offset).toBe(offsetBefore);
+    expect(getBlock(controller.editor.document, focusId)?.attrs.listLevel).toBe(1);
+    expect(controller.editor.selection.focus.offset).toBe(offsetBefore);
     controller.destroy();
   });
 
   it("Tab in a plain paragraph inserts a tab (INSERT_TAB) — caret offset advances by 1", () => {
     const { controller, container } = makeController();
     controller.dispatch({ type: "INSERT_TEXT", text: "ab" }); // caret at offset 2
-    const offsetBefore = controller.editorState.selection.focus.offset;
+    const offsetBefore = controller.editor.selection.focus.offset;
 
     const e = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
     container.dispatchEvent(e);
     expect(e.defaultPrevented).toBe(true);
-    expect(controller.editorState.selection.focus.offset).toBe(offsetBefore + 1);
+    expect(controller.editor.selection.focus.offset).toBe(offsetBefore + 1);
     controller.destroy();
   });
 });
@@ -505,6 +568,769 @@ describe("DigitalController — copy/cut (F5)", () => {
     expect(store.get("text/plain")).toBe("hello");
     // ...and the selection was deleted from the document.
     expect(container.textContent).not.toContain("hello");
+    controller.destroy();
+  });
+
+  it("copy writes text/html and the lossless clip (rich clipboard — T12)", () => {
+    const { controller, container } = makeController();
+    controller.dispatch({ type: "INSERT_TEXT", text: "hello" });
+    const id = leafBlockId(container);
+    const span = createSpan(createPosition(asBlockId(id), 0), createPosition(asBlockId(id), 5));
+    controller.dispatch({ type: "SET_SELECTION", selection: span });
+
+    const { data, store } = makeClipboardData();
+    container.dispatchEvent(makeClipboardEvent("copy", data));
+
+    // text/plain survives unchanged
+    expect(store.get("text/plain")).toBe("hello");
+    // text/html must be a non-empty HTML string
+    const html = store.get("text/html") ?? "";
+    expect(html.length).toBeGreaterThan(0);
+    expect(html).toContain("<");
+    // lossless clip must be a non-empty base64 string
+    const clip = store.get(TALEWEAVER_CLIP_MIME) ?? "";
+    expect(clip.length).toBeGreaterThan(0);
+    controller.destroy();
+  });
+
+  it("cut writes all three clipboard flavors then dispatches DELETE_RANGE (T12)", () => {
+    const { controller, container } = makeController();
+    controller.dispatch({ type: "INSERT_TEXT", text: "hello" });
+    const id = leafBlockId(container);
+    const span = createSpan(createPosition(asBlockId(id), 0), createPosition(asBlockId(id), 5));
+    controller.dispatch({ type: "SET_SELECTION", selection: span });
+
+    const { data, store } = makeClipboardData();
+    container.dispatchEvent(makeClipboardEvent("cut", data));
+
+    expect(store.get("text/plain")).toBe("hello");
+    const html = store.get("text/html") ?? "";
+    expect(html.length).toBeGreaterThan(0);
+    const clip = store.get(TALEWEAVER_CLIP_MIME) ?? "";
+    expect(clip.length).toBeGreaterThan(0);
+    // Cut must also delete the selection
+    expect(container.textContent).not.toContain("hello");
+    controller.destroy();
+  });
+});
+
+describe("DigitalController — paste rich clipboard (T12)", () => {
+  it("paste dispatches PASTE carrying text, html, and clip when all three flavors are present", () => {
+    const { controller, container } = makeController();
+    // Insert some text first so there is state to paste into
+    controller.dispatch({ type: "INSERT_TEXT", text: "before" });
+
+    // Spy from here on, so earlier dispatches (INSERT_TEXT above) don't interfere.
+    const dispatched = vi.spyOn(controller.editor, "dispatch");
+
+    // Provide all three clipboard flavors
+    const { data } = makeClipboardData({
+      "text/plain": "plain text",
+      "text/html": "<p>html text</p>",
+      [TALEWEAVER_CLIP_MIME]: "SOME_CLIP_DATA",
+    });
+    container.dispatchEvent(makeClipboardEvent("paste", data));
+
+    // The editor must have been dispatched the exact PASTE payload — proving all
+    // three flavors were forwarded, not silently dropped.
+    const calls = dispatched.mock.calls;
+    const pasteCall = calls.find(([action]) => action.type === "PASTE");
+    expect(pasteCall).toBeDefined();
+    const pasteAction = pasteCall![0];
+    expect(pasteAction).toMatchObject({
+      type: "PASTE",
+      text: "plain text",
+      html: "<p>html text</p>",
+      clip: "SOME_CLIP_DATA",
+    });
+    // Absent flavors must NOT be present as keys.
+    expect("extra" in pasteAction).toBe(false);
+    controller.destroy();
+  });
+
+  it("paste dispatches PASTE with only text when html and clip are absent (T12 — partial flavors)", () => {
+    const { controller, container } = makeController();
+    controller.dispatch({ type: "INSERT_TEXT", text: "start" });
+
+    const { data } = makeClipboardData({ "text/plain": "world" });
+    const before = controller.editor.document;
+    container.dispatchEvent(makeClipboardEvent("paste", data));
+    expect(controller.editor.document).not.toBe(before);
+    // The pasted text appears in the document
+    expect(container.textContent).toContain("world");
+    controller.destroy();
+  });
+
+  it("paste with only html and clip (no text/plain) still dispatches PASTE (T12 — non-empty subset)", () => {
+    const { controller, container } = makeController();
+    controller.dispatch({ type: "INSERT_TEXT", text: "base" });
+
+    // html only — clip is a realistic base64; we don't need it to decode
+    // successfully here; we just need the dispatch to happen with html set.
+    const { data } = makeClipboardData({
+      "text/html": "<p>rich</p>",
+    });
+    const before = controller.editor.document;
+    container.dispatchEvent(makeClipboardEvent("paste", data));
+    // Document changes (html paste decoded by htmlParser + core)
+    expect(controller.editor.document).not.toBe(before);
+    controller.destroy();
+  });
+});
+
+describe("DigitalController — paste-without-formatting (T13)", () => {
+  it("Cmd/Ctrl+Shift+V dispatches PASTE with text only (no html/clip)", async () => {
+    const { controller, container } = makeController();
+    controller.dispatch({ type: "INSERT_TEXT", text: "before" });
+
+    // Spy from here on, so earlier dispatches don't interfere
+    const dispatched = vi.spyOn(controller.editor, "dispatch");
+
+    // Stub navigator.clipboard.readText to resolve with "hello"
+    const readText = vi.fn().mockResolvedValue("hello");
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText },
+      configurable: true,
+    });
+
+    container.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "v",
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+    // Flush the microtask queue so the readText promise resolves
+    await Promise.resolve();
+
+    const calls = dispatched.mock.calls;
+    const pasteCall = calls.find(([action]) => action.type === "PASTE");
+    expect(pasteCall).toBeDefined();
+    const pasteAction = pasteCall![0];
+    expect(pasteAction).toMatchObject({ type: "PASTE", text: "hello" });
+    // Must NOT carry html or clip keys
+    expect("html" in pasteAction).toBe(false);
+    expect("clip" in pasteAction).toBe(false);
+
+    controller.destroy();
+  });
+
+  it("is a graceful no-op when readText rejects (permission denied)", async () => {
+    const { controller, container } = makeController();
+    const dispatched = vi.spyOn(controller.editor, "dispatch");
+
+    const readText = vi.fn().mockRejectedValue(new DOMException("NotAllowedError"));
+    Object.defineProperty(navigator, "clipboard", {
+      value: { readText },
+      configurable: true,
+    });
+
+    container.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "V",
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    // Flush the readText().catch() microtask before asserting no dispatch.
+    await Promise.resolve();
+
+    const calls = dispatched.mock.calls;
+    expect(calls.find(([action]) => action.type === "PASTE")).toBeUndefined();
+
+    controller.destroy();
+  });
+});
+
+describe("DigitalController — inline marks + typing attributes", () => {
+  function makeMarkController(): { controller: DigitalController; container: HTMLElement; id: ReturnType<typeof asBlockId> } {
+    const attrRegistry = createDefaultAttrRegistry();
+    core.registerMark(attrRegistry, "mention", {
+      atomic: true,
+      toStyle: () => ({ backgroundColor: "#e8f0fe" }),
+      toDom: (value) => ({
+        class: "mention",
+        attributes: { "data-ref": String((value as { ref?: unknown }).ref), onclick: "x", "data-tw-x": "y" },
+      }),
+    });
+    core.registerMark(attrRegistry, "secret", { copy: "drop" });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const controller = createDigitalController({
+      container,
+      doc: document,
+      editor: createEditor({ componentRegistry: createDefaultComponentRegistry(), attrRegistry, containerWidth: 800, htmlParser: browserHtmlParser }),
+    });
+    controller.dispatch({ type: "INSERT_TEXT", text: "Hi Anna and Bob" });
+    const id = asBlockId(leafBlockId(container));
+    controller.dispatch({
+      type: "SET_MARK",
+      key: "mention",
+      value: { ref: "a" },
+      span: createSpan(createPosition(id, 3), createPosition(id, 7)),
+    });
+    return { controller, container, id };
+  }
+
+  const caretAt = (id: ReturnType<typeof asBlockId>, o: number) => createSpan(createPosition(id, o), createPosition(id, o));
+
+  it("typing (beforeinput) and an IME commit inside a bold word are bold", () => {
+    const { controller, container, id } = makeMarkController();
+    controller.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(id, 12), createPosition(id, 15)) });
+    controller.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    controller.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 13) });
+    container.dispatchEvent(makeBeforeInput("insertText", { data: "X" }));
+    container.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    container.dispatchEvent(new CompositionEvent("compositionend", { data: "日", bubbles: true }));
+    const items = getBlock(controller.editor.document, id)?.inlineContent?.items ?? [];
+    const last = items[items.length - 1];
+    expect(last?.kind === "text" ? [last.text, last.attrs] : null).toEqual(["BX日ob", { bold: true }]);
+    expect(leafBlock(container).querySelector("strong")?.textContent).toBe("BX日ob");
+    controller.destroy();
+  });
+
+  it("renders the mark's toDom class / attributes on the run (reserved / handler names filtered)", () => {
+    const { controller, container } = makeMarkController();
+    const el = leafBlock(container).querySelector(".mention");
+    expect(el?.textContent).toBe("Anna");
+    expect(el?.getAttribute("data-ref")).toBe("a");
+    expect(el?.hasAttribute("onclick")).toBe(false);
+    expect(el?.hasAttribute("data-tw-x")).toBe(false);
+    controller.destroy();
+  });
+
+  it("a DOM caret placed inside the mention (selectionchange) snaps to its nearest edge, in the model and the DOM", () => {
+    const { controller, container, id } = makeMarkController();
+    const bridge = createDigitalSelectionBridge(container, window);
+    bridge.positionToDom(caretAt(id, 4));
+    document.dispatchEvent(new Event("selectionchange"));
+    expect(controller.editor.selection.focus.offset).toBe(3);
+    expect(bridge.readDomSelection()?.focus.offset).toBe(3);
+    controller.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 7) });
+    container.dispatchEvent(makeBeforeInput("deleteContentBackward"));
+    expect(leafBlock(container).textContent).toBe("Hi  and Bob");
+    controller.destroy();
+  });
+
+  // The DOM selection the browser produces (drag / double-click / Shift+Arrow / Arrow),
+  // delivered through selectionchange exactly as a real gesture would be.
+  function domSelect(container: HTMLElement, id: ReturnType<typeof asBlockId>, a: number, f: number): void {
+    createDigitalSelectionBridge(container, window).positionToDom(createSpan(createPosition(id, a), createPosition(id, f)));
+    document.dispatchEvent(new Event("selectionchange"));
+  }
+  const offsets = (c: DigitalController) => [c.editor.selection.anchor.offset, c.editor.selection.focus.offset];
+
+  it.each([
+    [4, 13, [3, 13]],
+    [6, 13, [3, 13]],
+    [4, 1, [7, 1]],
+    [6, 1, [7, 1]],
+  ])("a drag from %i (inside the mention) to %i selects the whole mention", (from, to, expected) => {
+    const { controller, container, id } = makeMarkController();
+    domSelect(container, id, from, from); // mousedown
+    domSelect(container, id, from, to); // drag
+    expect(offsets(controller)).toEqual(expected);
+    controller.destroy();
+  });
+
+  it("double-click (native word selection) inside the mention selects all of it", () => {
+    const { controller, container, id } = makeMarkController();
+    controller.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 1) });
+    domSelect(container, id, 4, 6); // a partial word inside the mention
+    expect(offsets(controller)).toEqual([3, 7]);
+    controller.destroy();
+  });
+
+  it("Shift+Arrow and Arrow from an edge cross the mention as one unit; forward Delete removes it", () => {
+    const { controller, container, id } = makeMarkController();
+    controller.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 3) });
+    domSelect(container, id, 3, 4); // Shift+ArrowRight
+    expect(offsets(controller)).toEqual([3, 7]);
+    controller.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 7) });
+    domSelect(container, id, 6, 6); // ArrowLeft from the end
+    expect(offsets(controller)).toEqual([3, 3]);
+    container.dispatchEvent(makeBeforeInput("deleteContentForward"));
+    expect(leafBlock(container).textContent).toBe("Hi  and Bob");
+    controller.destroy();
+  });
+
+  it("Ctrl+B (the non-Mac primary modifier alone) at a collapsed caret bolds the next typed text", () => {
+    const { controller, container, id } = makeMarkController();
+    controller.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 15) });
+    container.dispatchEvent(new KeyboardEvent("keydown", { key: "b", ctrlKey: true, bubbles: true, cancelable: true }));
+    container.dispatchEvent(makeBeforeInput("insertText", { data: "!" }));
+    const items = getBlock(controller.editor.document, id)?.inlineContent?.items ?? [];
+    expect(items.at(-1)?.attrs).toEqual({ bold: true });
+    controller.destroy();
+  });
+
+  it("copy strips copy:\"drop\" marks from the clip and keeps the others", () => {
+    const { controller, container, id } = makeMarkController();
+    controller.dispatch({ type: "SET_MARK", key: "secret", value: true, span: createSpan(createPosition(id, 0), createPosition(id, 15)) });
+    controller.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(id, 0), createPosition(id, 15)) });
+    const { data, store } = makeClipboardData();
+    container.dispatchEvent(makeClipboardEvent("copy", data));
+    const frag = core.decodeFragmentClip(store.get(TALEWEAVER_CLIP_MIME) ?? "", TEST_RESOLVER, createDefaultAttrRegistry());
+    if (frag === null) throw new Error("no clip");
+    expect(core.getMarkRanges(frag, "mention").map((r) => r.value)).toEqual([{ ref: "a" }]);
+    expect(core.getMarkRanges(frag, "secret")).toEqual([]);
+    controller.destroy();
+  });
+});
+
+describe("DigitalController — host extensions", () => {
+  const insertMention: core.Command = (editor, dispatch) => {
+    if (dispatch === undefined) return true;
+    const at = editor.selection.focus;
+    dispatch(core.replaceRangeWithMarkedText({ from: at, to: at }, "Anna", { key: "mention", value: { ref: "p1" } }, " "));
+    return true;
+  };
+  const pickTrigger: core.Command = (editor, dispatch) => {
+    const t = editor.activeTrigger;
+    if (t === undefined) return false;
+    dispatch?.(core.replaceRangeWithMarkedText(t, "Anna", { key: "mention", value: { ref: "p1" } }, " "));
+    return true;
+  };
+  const extensions: core.EditorExtensions = {
+    commands: { insertMention },
+    keymap: { "Mod-Shift-m": "insertMention", "Mod-b": null, Enter: pickTrigger },
+    inputRules: [{ pattern: /--$/, replace: "—" }],
+    triggers: [{ id: "mention", text: "@" }],
+  };
+
+  function mountExt(): { controller: DigitalController; container: HTMLElement } {
+    const attrRegistry = createDefaultAttrRegistry();
+    core.registerMark(attrRegistry, "mention", { atomic: true });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const controller = createDigitalController({
+      container,
+      doc: document,
+      editor: createEditor({ componentRegistry: createDefaultComponentRegistry(), attrRegistry, containerWidth: 800, extensions, htmlParser: browserHtmlParser }),
+    });
+    return { controller, container };
+  }
+  const typeKeys = (container: HTMLElement, text: string) => {
+    for (const ch of text) container.dispatchEvent(makeBeforeInput("insertText", { data: ch }));
+  };
+  const keydown = (container: HTMLElement, key: string, init: KeyboardEventInit = {}) => {
+    const e = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+    container.dispatchEvent(e);
+    return e;
+  };
+  const text = (c: DigitalController) =>
+    (getBlock(c.editor.document, c.editor.selection.focus.blockId)?.inlineContent?.items ?? [])
+      .map((i) => (i.kind === "text" ? i.text : ""))
+      .join("");
+
+  it("a host binding (Mod = Ctrl off-Mac) runs its command as one undo step; Mod-b unbound; runCommand", () => {
+    const { controller, container } = mountExt();
+    typeKeys(container, "Hi ");
+    expect(keydown(container, "M", { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
+    expect(text(controller)).toBe("Hi Anna ");
+    expect(leafBlock(container).textContent).toBe("Hi Anna ");
+    keydown(container, "z", { ctrlKey: true });
+    expect(text(controller)).toBe("Hi ");
+    expect(keydown(container, "b", { ctrlKey: true }).defaultPrevented).toBe(true);
+    typeKeys(container, "x");
+    const items = getBlock(controller.editor.document, controller.editor.selection.focus.blockId)?.inlineContent?.items ?? [];
+    expect(items.every((i) => i.attrs.bold === undefined)).toBe(true);
+    expect(controller.runCommand("insertMention")).toBe(true);
+    expect(text(controller)).toBe("Hi xAnna ");
+    controller.destroy();
+  });
+
+  it("typing -- autoformats; Ctrl+Z reverts only the autoformat", () => {
+    const { controller, container } = mountExt();
+    typeKeys(container, "a--");
+    expect(text(controller)).toBe("a—");
+    keydown(container, "z", { ctrlKey: true });
+    expect(text(controller)).toBe("a--");
+    controller.destroy();
+  });
+
+  it("@ opens a trigger tracking the query; Escape ends it; Enter picks through the keymap", () => {
+    const { controller, container } = mountExt();
+    typeKeys(container, "Hi @an");
+    expect(controller.editor.activeTrigger).toMatchObject({ id: "mention", query: "an" });
+    keydown(container, "Escape");
+    expect(controller.editor.activeTrigger).toBeUndefined();
+    typeKeys(container, " @a");
+    expect(keydown(container, "Enter").defaultPrevented).toBe(true);
+    expect(text(controller)).toBe("Hi @an Anna ");
+    expect(controller.editor.activeTrigger).toBeUndefined();
+    controller.destroy();
+  });
+
+  it("while composing, keys go to the IME and nothing triggers; the commit does", () => {
+    const { controller, container } = mountExt();
+    container.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    container.dispatchEvent(makeBeforeInput("insertCompositionText", { data: "@" }));
+    expect(keydown(container, "Enter", { isComposing: true }).defaultPrevented).toBe(false);
+    expect(controller.editor.activeTrigger).toBeUndefined();
+    container.dispatchEvent(new CompositionEvent("compositionend", { data: "@あ", bubbles: true }));
+    expect(controller.editor.activeTrigger).toMatchObject({ query: "あ" });
+    controller.destroy();
+  });
+});
+
+describe("DigitalController — keyboard edge cases (host extensions)", () => {
+  const insertMention: core.Command = (editor, dispatch) => {
+    if (dispatch === undefined) return true;
+    const at = editor.selection.focus;
+    dispatch(core.replaceRangeWithMarkedText({ from: at, to: at }, "Anna", { key: "mention", value: { ref: "p1" } }, " "));
+    return true;
+  };
+  const extensions: core.EditorExtensions = { keymap: { "Mod-Shift-m": insertMention }, triggers: [{ id: "mention", text: "@" }] };
+  function mount(ext: core.EditorExtensions = extensions): { controller: DigitalController; container: HTMLElement } {
+    const attrRegistry = createDefaultAttrRegistry();
+    core.registerMark(attrRegistry, "mention", { atomic: true });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const controller = createDigitalController({
+      container,
+      doc: document,
+      editor: createEditor({ componentRegistry: createDefaultComponentRegistry(), attrRegistry, containerWidth: 800, extensions: ext, htmlParser: browserHtmlParser }),
+    });
+    return { controller, container };
+  }
+  const keydown = (container: HTMLElement, key: string, init: KeyboardEventInit = {}) => {
+    const e = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+    container.dispatchEvent(e);
+    return e;
+  };
+  const typeKeys = (container: HTMLElement, text: string) => {
+    for (const ch of text) container.dispatchEvent(makeBeforeInput("insertText", { data: ch }));
+  };
+  const text = (c: DigitalController) =>
+    (getBlock(c.editor.document, c.editor.selection.focus.blockId)?.inlineContent?.items ?? [])
+      .map((i) => (i.kind === "text" ? i.text : ""))
+      .join("");
+
+  it("a malformed keymap fails when the controller is created", () => {
+    expect(() => mount({ keymap: { "Hyper-x": null } })).toThrow(/unknown modifier/);
+  });
+
+  it("Escape is claimed only when it dismisses something (a trigger); otherwise it propagates", () => {
+    const { controller, container } = mount();
+    typeKeys(container, "Hi ");
+    expect(keydown(container, "Escape").defaultPrevented).toBe(false);
+    typeKeys(container, "@a");
+    expect(keydown(container, "Escape", { shiftKey: true }).defaultPrevented).toBe(true);
+    expect(controller.editor.activeTrigger).toBeUndefined();
+    controller.destroy();
+  });
+
+  it("on an Apple platform Cmd is Mod (Ctrl is not)", () => {
+    Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)", configurable: true });
+    try {
+      const { controller, container } = mount();
+      keydown(container, "M", { ctrlKey: true, shiftKey: true });
+      expect(text(controller)).toBe("");
+      keydown(container, "M", { metaKey: true, shiftKey: true });
+      expect(text(controller)).toBe("Anna ");
+      controller.destroy();
+    } finally {
+      Reflect.deleteProperty(navigator, "userAgent"); // back to jsdom's prototype getter
+    }
+  });
+
+  it("AltGr (Ctrl+Alt) producing @ is not swallowed and its input opens the trigger; a dead key too", () => {
+    const { controller, container } = mount();
+    expect(keydown(container, "@", { ctrlKey: true, altKey: true, code: "KeyQ" }).defaultPrevented).toBe(false);
+    typeKeys(container, "@");
+    expect(controller.editor.activeTrigger).toMatchObject({ query: "" });
+    keydown(container, "Escape");
+    expect(keydown(container, "Dead", { code: "BracketLeft" }).defaultPrevented).toBe(false);
+    typeKeys(container, " @é");
+    expect(controller.editor.activeTrigger).toMatchObject({ query: "é" });
+    controller.destroy();
+  });
+
+  it("AltGr text (Polish AltGr+L = Ctrl+Alt, key ł) is typed, not taken by a Mod-Alt-l binding", () => {
+    let ran = 0;
+    const { controller, container } = mount({ keymap: { "Mod-Alt-l": () => (ran++, true) } });
+    expect(keydown(container, "ł", { ctrlKey: true, altKey: true, code: "KeyL", modifierAltGraph: true }).defaultPrevented).toBe(false);
+    typeKeys(container, "ł");
+    expect(text(controller)).toBe("ł");
+    keydown(container, "l", { ctrlKey: true, altKey: true, code: "KeyL" }); // a real Ctrl+Alt+L
+    expect(ran).toBe(1);
+    controller.destroy();
+  });
+
+  it("an auto-repeating host binding re-runs its command", () => {
+    const { controller, container } = mount();
+    keydown(container, "M", { ctrlKey: true, shiftKey: true });
+    keydown(container, "M", { ctrlKey: true, shiftKey: true, repeat: true });
+    expect(text(controller)).toBe("Anna Anna ");
+    controller.destroy();
+  });
+});
+
+describe("DigitalController — anchors, versions and collaboration", () => {
+  function mountWith(initialDocument?: core.Document): { controller: DigitalController; container: HTMLElement } {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const controller = createDigitalController({
+      container,
+      doc: document,
+      editor: createEditor({ componentRegistry: createDefaultComponentRegistry(), attrRegistry: createDefaultAttrRegistry(), containerWidth: 800, htmlParser: browserHtmlParser }, { ...(initialDocument !== undefined ? { document: initialDocument } : {}) }),
+    });
+    return { controller, container };
+  }
+  const typeKeys = (container: HTMLElement, text: string) => {
+    for (const ch of text) container.dispatchEvent(makeBeforeInput("insertText", { data: ch }));
+  };
+  const caretAt = (id: core.BlockId, o: number) => createSpan(createPosition(id, o), createPosition(id, o));
+
+  it("an anchor follows typing, undo and redo; mapPosition maps from an older version", () => {
+    const { controller, container } = mountWith();
+    typeKeys(container, "hello world");
+    const id = asBlockId(leafBlockId(container));
+    const v0 = controller.version;
+    const anchor = controller.createAnchor(createPosition(id, 6), createPosition(id, 11));
+    if (anchor === null) throw new Error("no anchor");
+    controller.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 0) });
+    typeKeys(container, ">> ");
+    expect([anchor.from.offset, anchor.to.offset]).toEqual([9, 14]);
+    expect(controller.mapPosition(createPosition(id, 6), v0)).toEqual({ position: createPosition(id, 9), deleted: false });
+    container.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }));
+    expect([anchor.from.offset, anchor.to.offset]).toEqual([6, 11]);
+    // An anchor created against the old version lands at its mapped place.
+    typeKeys(container, "!!");
+    const late = controller.createAnchor(createPosition(id, 6), createPosition(id, 11), { basedOn: v0 });
+    expect(late === null ? null : [late.from.offset, late.to.offset, late.changed]).toEqual([8, 13, false]);
+    controller.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(id, 8), createPosition(id, 13)) });
+    controller.dispatch({ type: "DELETE_BACKWARD" });
+    expect(late?.deleted).toBe(true);
+    controller.destroy();
+  });
+
+  it("a peer's update (separate Y.Doc, Y.applyUpdate) is applied: DOM, selection rebased, anchors moved", () => {
+    const cfg = { componentRegistry: createDefaultComponentRegistry(), attrRegistry: createDefaultAttrRegistry(), containerWidth: 800 };
+    let peerA = core.createEditor(cfg);
+    peerA.dispatch({ type: "INSERT_TEXT", text: "hello world" });
+    const docA = core.getYDoc(peerA.document);
+    const docB = new Y.Doc();
+    Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
+    const { controller, container } = mountWith(core.createDocument({ resolver: TEST_RESOLVER, rootId: peerA.document.rootId, doc: docB }));
+    docA.on("update", (u: Uint8Array) => Y.applyUpdate(docB, u, "provider"));
+    const id = peerA.selection.focus.blockId;
+    controller.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 5) });
+    const anchor = controller.createAnchor(createPosition(id, 6), createPosition(id, 11));
+    peerA.dispatch({ type: "SET_SELECTION", selection: caretAt(id, 0) });
+    peerA.dispatch({ type: "INSERT_TEXT", text: "Oh, " });
+    expect(leafBlock(container).textContent).toBe("Oh, hello world");
+    expect(controller.editor.selection.focus).toEqual(createPosition(id, 9));
+    expect(anchor === null ? null : [anchor.from.offset, anchor.to.offset]).toEqual([10, 15]);
+    // The local user keeps typing at the rebased caret; undo stays local.
+    typeKeys(container, "_");
+    expect(leafBlock(container).textContent).toBe("Oh, hello_ world");
+    container.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }));
+    expect(leafBlock(container).textContent).toBe("Oh, hello world");
+    controller.destroy();
+  });
+});
+
+describe("DigitalController — remote changes: lifetime, ownership, IME", () => {
+  const cfg = { componentRegistry: createDefaultComponentRegistry(), attrRegistry: createDefaultAttrRegistry(), containerWidth: 800 };
+  function peerPair() {
+    let peerA = core.createEditor(cfg);
+    peerA.dispatch({ type: "INSERT_TEXT", text: "hello world" });
+    const docA = core.getYDoc(peerA.document);
+    const docB = new Y.Doc();
+    Y.applyUpdate(docB, Y.encodeStateAsUpdate(docA));
+    docA.on("update", (u: Uint8Array) => Y.applyUpdate(docB, u, "provider"));
+    const documentB = core.createDocument({ resolver: TEST_RESOLVER, rootId: peerA.document.rootId, doc: docB });
+    return {
+      documentB,
+      type: (t: string) => {
+        peerA.dispatch({ type: "INSERT_TEXT", text: t });
+      },
+    };
+  }
+  function mountOn(document: core.Document, remoteChanges?: "observe" | "ignore") {
+    const container = globalThis.document.createElement("div");
+    globalThis.document.body.appendChild(container);
+    const seen: core.EditorAction[] = [];
+    const editor = createEditor({ componentRegistry: createDefaultComponentRegistry(), attrRegistry: createDefaultAttrRegistry(), containerWidth: 800, htmlParser: browserHtmlParser }, { document: document });
+    editor.subscribe(({ action }) => seen.push(action));
+    const controller = createDigitalController({
+      container,
+      doc: globalThis.document,
+      ...(remoteChanges !== undefined ? { remoteChanges } : {}),
+      editor,
+    });
+    return { controller, container, foreign: () => seen.filter((a) => a.type === "APPLY_FOREIGN_CHANGE").length };
+  }
+
+  it("local edits dispatch no foreign change; after destroy() a peer update is ignored", () => {
+    const pair = peerPair();
+    const m = mountOn(pair.documentB);
+    m.container.dispatchEvent(makeBeforeInput("insertText", { data: "!" }));
+    expect(m.foreign()).toBe(0);
+    pair.type("A");
+    expect(m.foreign()).toBe(1);
+    m.controller.destroy();
+    pair.type("B");
+    expect(m.foreign()).toBe(1);
+  });
+
+  it("with two controllers on one document, only the observing one applies peer changes", () => {
+    const pair = peerPair();
+    const owner = mountOn(pair.documentB);
+    const other = mountOn(pair.documentB, "ignore");
+    pair.type("A");
+    expect(owner.foreign()).toBe(1);
+    expect(other.foreign()).toBe(0);
+    owner.controller.destroy();
+    other.controller.destroy();
+  });
+
+  it("a peer change during IME composition never writes the DOM selection; compositionend re-projects it", () => {
+    const pair = peerPair();
+    const m = mountOn(pair.documentB);
+    m.container.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    const sel = window.getSelection();
+    if (sel === null) throw new Error("no selection");
+    const writes = [vi.spyOn(sel, "setBaseAndExtent"), vi.spyOn(sel, "collapse"), vi.spyOn(sel, "addRange")];
+    pair.type("A");
+    expect(m.foreign()).toBe(1);
+    expect(writes.every((w) => w.mock.calls.length === 0)).toBe(true);
+    const cancelled = new CompositionEvent("compositionend", { bubbles: true });
+    Object.defineProperty(cancelled, "data", { value: null, configurable: true });
+    m.container.dispatchEvent(cancelled);
+    expect(writes.some((w) => w.mock.calls.length > 0)).toBe(true);
+    writes.forEach((w) => w.mockRestore());
+    m.controller.destroy();
+  });
+});
+
+describe("DigitalController — host proposals (suggestion groups)", async () => {
+  function mountWithText(text: string) {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const controller = createDigitalController({
+      container,
+      doc: document,
+      editor: createEditor({ componentRegistry: createDefaultComponentRegistry(), attrRegistry: createDefaultAttrRegistry(), containerWidth: 800, htmlParser: browserHtmlParser }),
+    });
+    controller.dispatch({ type: "INSERT_TEXT", text });
+    return { controller, container, id: asBlockId(leafBlockId(container)) };
+  }
+  const ctrlZ = (container: HTMLElement) =>
+    container.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }));
+
+  const ctrlShiftZ = (container: HTMLElement) =>
+    container.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+  const styledText = (container: HTMLElement): string =>
+    Array.from(leafBlock(container).querySelectorAll(".by-assistant")).map((el) => el.textContent).join("|");
+
+  it("propose() lands one group without moving the caret, with live per-source styling through accept / reject / undo / redo", async () => {
+    const { controller, container, id } = mountWithText("The  quick fox");
+    controller.setSuggestionStyles((g) => (g.metadata?.source === "assistant" ? { class: "by-assistant" } : null));
+    const groupId = core.newSuggestionGroupId();
+    const result = await controller.propose({
+      groupId,
+      author: "assistant",
+      metadata: { source: "assistant" },
+      edits: [
+        { kind: "replace", from: createPosition(id, 3), to: createPosition(id, 4), text: "" },
+        { kind: "replace", from: createPosition(id, 5), to: createPosition(id, 10), text: "swift" },
+      ],
+    });
+    expect(result).toEqual({ ok: true });
+    expect(controller.editor.lastProposal).toMatchObject({ groupId, outcome: "applied" });
+    // The caret stays after "fox" — only rebased past the 5 inserted (pending) characters.
+    expect(controller.editor.selection.focus).toEqual(createPosition(id, 19));
+    expect(core.getSuggestionGroups(controller.editor.document).map((g) => g.id)).toEqual([groupId]);
+    // Built-in suggestion visuals: inserted text underlined, deleted struck; host styling on top.
+    expect(leafBlock(container).querySelector("u")?.textContent).toBe("swift");
+    expect(leafBlock(container).querySelectorAll("s").length).toBeGreaterThan(0);
+    const styled = styledText(container);
+    expect(styled.replaceAll("|", "")).toBe(" swiftquick");
+    controller.dispatch({ type: "ACCEPT_SUGGESTION_GROUP", groupId });
+    expect(leafBlock(container).textContent).toBe("The swift fox");
+    expect(styledText(container)).toBe("");
+    ctrlZ(container);
+    expect(core.getSuggestionGroups(controller.editor.document).map((g) => g.id)).toEqual([groupId]);
+    expect(styledText(container)).toBe(styled);
+    ctrlShiftZ(container);
+    expect(leafBlock(container).textContent).toBe("The swift fox");
+    ctrlZ(container);
+    controller.dispatch({ type: "REJECT_SUGGESTION_GROUP", groupId });
+    expect(leafBlock(container).textContent).toBe("The  quick fox");
+    expect(styledText(container)).toBe("");
+    ctrlZ(container);
+    expect(core.getSuggestionGroups(controller.editor.document).map((g) => g.id)).toEqual([groupId]);
+    expect(styledText(container)).toBe(styled);
+    ctrlShiftZ(container);
+    expect(leafBlock(container).textContent).toBe("The  quick fox");
+    expect(core.getSuggestions(controller.editor.document)).toHaveLength(0);
+    controller.setSuggestionStyles(null);
+    controller.destroy();
+  });
+
+  it("a proposal inside the just-typed run is NOT in the user's undo stack: Ctrl+Z undoes the typing, the proposal stays", async () => {
+    const { controller, container, id } = mountWithText("jumps over");
+    controller.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(id, 0), createPosition(id, 0)) });
+    controller.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(id, 10), createPosition(id, 10)) });
+    container.dispatchEvent(makeBeforeInput("insertText", { data: "!" }));
+    const groupId = core.newSuggestionGroupId();
+    const result = await controller.propose({
+      groupId,
+      author: "assistant",
+      edits: [{ kind: "replace", from: createPosition(id, 5), to: createPosition(id, 5), text: " high" }],
+    });
+    expect(result).toEqual({ ok: true });
+    expect(leafBlock(container).textContent).toBe("jumps high over!");
+    ctrlZ(container); // the user's own last edit: the typed "!"
+    expect(leafBlock(container).textContent).toBe("jumps high over");
+    expect(core.getSuggestionGroups(controller.editor.document).map((g) => g.id)).toEqual([groupId]);
+    ctrlShiftZ(container);
+    expect(leafBlock(container).textContent).toBe("jumps high over!");
+    expect(core.getSuggestionGroups(controller.editor.document).map((g) => g.id)).toEqual([groupId]);
+    controller.destroy();
+  });
+
+  it("propose() after destroy is rejected without touching the document", async () => {
+    const { controller, id } = mountWithText("abc");
+    const before = controller.editor.document;
+    controller.destroy();
+    const result = await controller.propose({
+      groupId: core.newSuggestionGroupId(),
+      author: "a",
+      edits: [{ kind: "replace", from: createPosition(id, 0), to: createPosition(id, 1), text: "x" }],
+    });
+    expect(result).toEqual({ ok: false, reason: "rejected", problem: { kind: "invalid", message: "controller destroyed" } });
+    expect(controller.editor.document).toBe(before);
+  });
+
+  it("a proposal based on an older version lands mapped; one whose range was edited is stale; overlaps are rejected", async () => {
+    const { controller, container, id } = mountWithText("hello world");
+    const v0 = controller.version;
+    const proposal = (from: number, to: number, text: string): core.Proposal => ({
+      groupId: core.newSuggestionGroupId(),
+      author: "assistant",
+      edits: [{ kind: "replace", from: createPosition(id, from), to: createPosition(id, to), text }],
+    });
+    controller.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(id, 0), createPosition(id, 0)) });
+    container.dispatchEvent(makeBeforeInput("insertText", { data: ">" }));
+    expect(await controller.propose(proposal(6, 11, "there"), { basedOn: v0 })).toEqual({ ok: true }); // edit BEFORE the range
+    controller.dispatch({ type: "ACCEPT_ALL_SUGGESTIONS" });
+    expect(leafBlock(container).textContent).toBe(">hello there");
+    const v1 = controller.version;
+    controller.dispatch({ type: "SET_SELECTION", selection: createSpan(createPosition(id, 3), createPosition(id, 3)) });
+    container.dispatchEvent(makeBeforeInput("insertText", { data: "Z" }));
+    expect(await controller.propose(proposal(1, 6, "howdy"), { basedOn: v1 })).toEqual({ ok: false, reason: "stale" });
+    expect((await controller.propose(proposal(1, 4, "x"))).ok).toBe(true);
+    const clash = await controller.propose(proposal(2, 3, "y"));
+    expect(clash.ok === false && clash.reason === "rejected" ? clash.problem.kind : null).toBe("conflict");
     controller.destroy();
   });
 });

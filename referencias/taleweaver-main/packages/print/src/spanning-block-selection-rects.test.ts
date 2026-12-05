@@ -1,12 +1,14 @@
 // packages/print/src/spanning-block-selection-rects.test.ts
 //
-// VL bridge removal, Slice 3 (Bucket A). The controller's three spanning-block
-// fallbacks — selection rects, find-match highlight, comment highlight — used to
-// route through a whole-tree-positioning bridge (`computeSelectionRects` over the
-// fully-positioned tree). They now union `computeSelectionRectsForPage` over the
-// pages a spanning block covers (`selectionRectsAcrossPages` in the controller).
+// VL bridge removal, Slice 3 (Bucket A). The controller's spanning-block
+// selection fallback used to route through a whole-tree-positioning bridge
+// (`computeSelectionRects` over the fully-positioned tree). It now unions
+// `computeSelectionRectsForPage` over the pages a spanning block covers
+// (`computeSelectionRectsAcrossPages`, which the controller calls). (Find / comment / suggestion
+// highlights are decorations now: they resolve per painted page through
+// `computeSelectionRectsForPageRange`, using the same per-page geometry.)
 //
-// These tests prove that per-page union (the exact logic the helper runs) on a
+// These tests prove that per-page union on a
 // REAL paragraph taller than a page:
 //   1. equals `computeSelectionRects` over the materialized tree (no behavior
 //      change) — order-insensitive equivalence;
@@ -14,9 +16,6 @@
 //      PAGE-LOCAL y + its `pageIndex` (page-1 rects carry pageIndex 1 with a
 //      page-local y, not a doc-absolute y stacked under page-0 — the controller
 //      adds the slot offset at paint time).
-// The span shape is feature-agnostic: a selection span, a find-match span, and a
-// comment-range span over the same boundary block all feed the identical
-// `selectionRectsAcrossPages` union — so this property covers all three sites.
 //
 // Real core (no `@taleweaver/core` mock): we need genuine multi-page geometry,
 // which the mock-based editor-controller.test.ts (resolvePixelPosition stubbed to
@@ -25,8 +24,9 @@
 // Spec: docs/superpowers/specs/2026-06-09-vl-bridge-removal-design.md §Bucket A.
 
 import { describe, it, expect } from "vitest";
-import { createInitialEditorState, reduceEditor, createDefaultComponentRegistry, createDefaultAttrRegistry, createMockMeasurer, createSpan, createPosition, spanStart, spanEnd, INITIAL_COMPUTED_STYLE, getBlock, inlineContentLength, render, cascadePass, type EditorState, type EditorConfig, type State, type Span, type TextShaper, type TextMeasurer, type BlockId, type PageConfig } from "@taleweaver/core";
-import { resolvePixelPosition, computeSelectionRects, computeSelectionRectsForPage, createBlockBox, computeUsedStyle, layoutTree, type LayoutBox, type VirtualLayoutTree, type SelectionRect } from "./index";
+import { createEditor, type Editor, type EditorConfig, type Document, type TextShaper, type TextMeasurer, type BlockId, type PageConfig, createDefaultComponentRegistry, createDefaultAttrRegistry, createMockMeasurer, createSpan, createPosition, INITIAL_COMPUTED_STYLE, getBlock, inlineContentLength, render, cascadePass } from "@taleweaver/core";
+import { computeSelectionRects, computeSelectionRectsAcrossPages, createBlockBox, computeUsedStyle, layoutTree, type LayoutBox, type VirtualLayoutTree, type SelectionRect } from "./index";
+import { finalSection } from "./test-utils/final-section"; // body blocks live in the final section
 
 /**
  * TEST-ONLY oracle: assemble a `VirtualLayoutTree`'s pages into one positioned
@@ -77,7 +77,7 @@ function makeConfig(): EditorConfig {
   };
 }
 
-// Phase 0b: core's `EditorState` is geometry-free — the layout tree lives in the
+// Phase 0b: core's `Editor` is geometry-free — the layout tree lives in the
 // backend driver. Build it via core's render → cascade → layout pipeline (exactly
 // what the driver does) so this test exercises the migrated per-page union path
 // against a real `VirtualLayoutTree`. The measurer is a print-mechanics input the
@@ -85,10 +85,10 @@ function makeConfig(): EditorConfig {
 const MEASURER: TextMeasurer = createMockMeasurer(CHAR_W, LINE_H);
 
 function buildVirtualTree(
-  state: State,
+  document: Document,
   config: EditorConfig,
 ): LayoutBox | VirtualLayoutTree {
-  const rendered = render(state, config.componentRegistry, config.attrRegistry);
+  const rendered = render(document, config.componentRegistry, config.attrRegistry);
   const cascaded = cascadePass(rendered.root);
   return layoutTree(cascaded, config.containerWidth, MEASURER, config.pageConfig);
 }
@@ -101,24 +101,24 @@ function buildVirtualTree(
  * id, and the measurer.
  */
 function buildSpanningEditor(): {
-  editor: EditorState;
+  editor: Editor;
   tree: LayoutBox | VirtualLayoutTree;
   measurer: TextShaper | TextMeasurer;
   blockId: BlockId;
 } {
   const config = makeConfig();
-  let editor = createInitialEditorState(config);
+  let editor = createEditor(config);
   // ~120 words * 5 chars ≈ 600 chars; 40 chars/line ÷ 6 lines/page → ~2.5 pages.
   const words = Array.from({ length: 120 }, () => "xxxx");
-  editor = reduceEditor(editor, { type: "INSERT_TEXT", text: words.join(" ") }, config);
+  editor.dispatch({ type: "INSERT_TEXT", text: words.join(" ") });
 
   // The seeded body paragraph is the document root's first child.
-  const root = getBlock(editor.state, editor.state.rootId);
+  const root = finalSection(editor.document);
   const blockId = root?.firstChildId;
   if (blockId === undefined || blockId === null) {
     throw new Error("expected a seeded body paragraph");
   }
-  const tree = buildVirtualTree(editor.state, config);
+  const tree = buildVirtualTree(editor.document, config);
   return { editor, tree, measurer: MEASURER, blockId };
 }
 
@@ -127,30 +127,6 @@ function asVirtual(tree: LayoutBox | VirtualLayoutTree): VirtualLayoutTree {
     throw new Error("expected a paginated VirtualLayoutTree fixture");
   }
   return tree;
-}
-
-/**
- * The exact per-page union the controller's `selectionRectsAcrossPages` runs:
- * resolve the span's start/end once against the virtual tree, then concat
- * `computeSelectionRectsForPage` over the covered page range. Mirrors the
- * controller helper so this test exercises the migrated path's geometry.
- */
-function selectionRectsAcrossPages(
-  state: State,
-  span: Span,
-  tree: VirtualLayoutTree,
-  measurer: TextShaper | TextMeasurer,
-): SelectionRect[] {
-  const startPos = resolvePixelPosition(state, spanStart(state, span), tree, measurer);
-  const endPos = resolvePixelPosition(state, spanEnd(state, span), tree, measurer);
-  if (startPos === null || endPos === null) return [];
-  const rects: SelectionRect[] = [];
-  for (let p = startPos.pageIndex; p <= endPos.pageIndex; p++) {
-    rects.push(
-      ...computeSelectionRectsForPage(state, span, tree.getPage(p), p, startPos, endPos, measurer),
-    );
-  }
-  return rects;
 }
 
 // Order-insensitive rect key (pages may emit in a different order than a single
@@ -179,7 +155,7 @@ describe("spanning-block selection rects: per-page union (VL Slice 3)", () => {
     // whole-tree-positioning bridge; see VL bridge removal spec §testing).
     const positioned = assembleAllPages(virtual);
 
-    const blk = getBlock(editor.state, blockId);
+    const blk = getBlock(editor.document, blockId);
     const total = blk?.inlineContent ? inlineContentLength(blk.inlineContent) : 0;
     expect(total).toBeGreaterThan(0);
 
@@ -190,8 +166,8 @@ describe("spanning-block selection rects: per-page union (VL Slice 3)", () => {
       createPosition(blockId, total),
     );
 
-    const perPage = selectionRectsAcrossPages(editor.state, span, virtual, measurer);
-    const oracle = computeSelectionRects(editor.state, span, positioned, measurer);
+    const perPage = computeSelectionRectsAcrossPages(editor.document, span, virtual, measurer);
+    const oracle = computeSelectionRects(editor.document, span, positioned, measurer);
 
     expect(perPage.length).toBe(oracle.length);
     expect(sortedKeys(perPage)).toEqual(sortedKeys(oracle));
@@ -201,14 +177,14 @@ describe("spanning-block selection rects: per-page union (VL Slice 3)", () => {
     const { editor, tree, measurer, blockId } = buildSpanningEditor();
     const virtual = asVirtual(tree);
 
-    const blk = getBlock(editor.state, blockId);
+    const blk = getBlock(editor.document, blockId);
     const total = blk?.inlineContent ? inlineContentLength(blk.inlineContent) : 0;
     const span = createSpan(
       createPosition(blockId, 0),
       createPosition(blockId, total),
     );
 
-    const rects = selectionRectsAcrossPages(editor.state, span, virtual, measurer);
+    const rects = computeSelectionRectsAcrossPages(editor.document, span, virtual, measurer);
     expect(rects.length).toBeGreaterThan(0);
 
     const pages = new Set(rects.map((r) => r.pageIndex));
@@ -238,7 +214,7 @@ describe("spanning-block selection rects: per-page union (VL Slice 3)", () => {
     // whole-tree-positioning bridge; see VL bridge removal spec §testing).
     const positioned = assembleAllPages(virtual);
 
-    const blk = getBlock(editor.state, blockId);
+    const blk = getBlock(editor.document, blockId);
     const total = blk?.inlineContent ? inlineContentLength(blk.inlineContent) : 0;
 
     // End the span partway in (past the first page's lines), keeping a real
@@ -248,8 +224,8 @@ describe("spanning-block selection rects: per-page union (VL Slice 3)", () => {
       createPosition(blockId, Math.min(total, 320)),
     );
 
-    const perPage = selectionRectsAcrossPages(editor.state, span, virtual, measurer);
-    const oracle = computeSelectionRects(editor.state, span, positioned, measurer);
+    const perPage = computeSelectionRectsAcrossPages(editor.document, span, virtual, measurer);
+    const oracle = computeSelectionRects(editor.document, span, positioned, measurer);
 
     expect(sortedKeys(perPage)).toEqual(sortedKeys(oracle));
     expect(new Set(perPage.map((r) => r.pageIndex)).size).toBeGreaterThanOrEqual(2);

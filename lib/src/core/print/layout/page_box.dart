@@ -3,6 +3,15 @@ library;
 import '../../styles/writing_mode.dart';
 import 'layout_box.dart';
 
+/// A page of a paginated layout (port of TS `PageBox`).
+///
+/// The box is the WHOLE sheet (`inlineSize × blockSize` = page size) placed at
+/// its document-strip `blockOffset`. [children] and the named slots carry
+/// PAGE-RELATIVE coordinates from the sheet's top-left corner: body content
+/// starts at `(margins.left, effectiveTopInset)`, the header slot at
+/// `(margins.left, 0)`, the footer slot at
+/// `(margins.left, blockSize − effectiveBottomInset)`. Painters and cursor
+/// geometry therefore accumulate `page.x/page.y + child.x/child.y`.
 class PageBox extends LayoutBox {
   final List<LayoutBox> children;
 

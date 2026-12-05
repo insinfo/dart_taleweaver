@@ -13,4 +13,6 @@ abstract final class BlockFields {
   static const String firstChildId = 'firstChildId';
   static const String lastChildId = 'lastChildId';
   static const String inlineContent = 'inlineContent';
+  static const String breakSuggestion = 'breakSuggestion';
+  static const String markAttrs = 'markAttrs';
 }

@@ -9,6 +9,7 @@ import '../attrs.dart';
 import '../block.dart';
 import '../block_id.dart';
 import '../block_kinds.dart';
+import '../break_tags.dart';
 import '../build_state_from_blocks.dart';
 import '../comments.dart';
 import '../inline_content.dart';
@@ -151,6 +152,17 @@ Map<String, dynamic> _encodeNode(
   if (block.attrs.isNotEmpty) {
     node['attrs'] = Map<String, dynamic>.of(block.attrs);
   }
+  if (block.markAttrs != null && block.markAttrs!.isNotEmpty) {
+    node['markAttrs'] = Map<String, dynamic>.of(block.markAttrs!);
+  }
+  if (block.breakSuggestion != null && !block.breakSuggestion!.isEmpty) {
+    node['breakSuggestion'] = {
+      if (block.breakSuggestion!.insertionId != null)
+        'insertionId': block.breakSuggestion!.insertionId!.value,
+      if (block.breakSuggestion!.deletionId != null)
+        'deletionId': block.breakSuggestion!.deletionId!.value,
+    };
+  }
 
   switch (kind) {
     case Kind.container:
@@ -262,9 +274,13 @@ Map<String, dynamic>? _encodeSuggestions(State state) {
       'kind': s.kind,
       'author': s.author,
       'createdAt': s.createdAt,
+      if (s.order != null) 'order': s.order,
+      if (s.groupId != null) 'groupId': s.groupId,
+      if (s.metadata != null) 'metadata': Map<String, dynamic>.of(s.metadata!),
     };
-    if (s.proposedAttrs != null)
+    if (s.proposedAttrs != null) {
       bare['proposedAttrs'] = Map<String, dynamic>.of(s.proposedAttrs!);
+    }
     out[s.id.value] = bare;
   }
   return out;
@@ -348,7 +364,11 @@ _FlattenedRef _flattenNode(
 
   final id =
       map['id'] is String ? BlockId(map['id'] as String) : allocator.allocate();
-  final attrs = _decodeAttrs(map['attrs']);
+  final attrs = normalizeLegacyAttrs(_decodeAttrs(map['attrs']));
+  final markAttrs = map['markAttrs'] is Map
+      ? normalizeLegacyAttrs(_decodeAttrs(map['markAttrs']))
+      : null;
+  final breakSuggestion = breakSuggestionFromMap(map);
   final kind = _resolveKind(resolver, type);
   final inlineContent = _decodeInlineContent(kind, map['content']);
 
@@ -363,6 +383,8 @@ _FlattenedRef _flattenNode(
     firstChildId: null,
     lastChildId: null,
     inlineContent: inlineContent,
+    breakSuggestion: breakSuggestion,
+    markAttrs: markAttrs != null && markAttrs.isNotEmpty ? markAttrs : null,
   ));
 
   BlockId? firstChildId;
@@ -380,16 +402,9 @@ _FlattenedRef _flattenNode(
       final prev = i > 0 ? childRefs[i - 1] : null;
       final next = i < childRefs.length - 1 ? childRefs[i + 1] : null;
 
-      out[ref.index] = Block(
-        id: slot.id,
-        type: slot.type,
-        attrs: slot.attrs,
-        parentId: slot.parentId,
-        prevSiblingId: prev?.id,
-        nextSiblingId: next?.id,
-        firstChildId: slot.firstChildId,
-        lastChildId: slot.lastChildId,
-        inlineContent: slot.inlineContent,
+      out[ref.index] = slot.copyWith(
+        prevSiblingId: () => prev?.id,
+        nextSiblingId: () => next?.id,
       );
     }
 
@@ -401,20 +416,26 @@ _FlattenedRef _flattenNode(
 
   if (firstChildId != null || lastChildId != null) {
     final slot = out[selfIndex];
-    out[selfIndex] = Block(
-      id: slot.id,
-      type: slot.type,
-      attrs: slot.attrs,
-      parentId: slot.parentId,
-      prevSiblingId: slot.prevSiblingId,
-      nextSiblingId: slot.nextSiblingId,
-      firstChildId: firstChildId,
-      lastChildId: lastChildId,
-      inlineContent: slot.inlineContent,
+    out[selfIndex] = slot.copyWith(
+      firstChildId: () => firstChildId,
+      lastChildId: () => lastChildId,
     );
   }
 
   return _FlattenedRef(id, selfIndex);
+}
+
+/// Normalize legacy physical attr values to logical equivalents on decode.
+ReadonlyAttrs normalizeLegacyAttrs(ReadonlyAttrs attrs) {
+  if (attrs.isEmpty) return attrs;
+  Map<String, dynamic>? out;
+  final align = attrs['textAlign'];
+  if (align == 'left') {
+    (out ??= Map<String, dynamic>.of(attrs))['textAlign'] = 'start';
+  } else if (align == 'right') {
+    (out ??= Map<String, dynamic>.of(attrs))['textAlign'] = 'end';
+  }
+  return out == null ? attrs : Map<String, dynamic>.unmodifiable(out);
 }
 
 InlineContent? _decodeInlineContent(Kind kind, dynamic rawContent) {
@@ -561,8 +582,15 @@ List<SuggestionRecord>? _decodeSuggestions(dynamic raw) {
       kind: kind,
       author: recMap['author'] as String,
       createdAt: (recMap['createdAt'] as num).toInt(),
+      order: isValidSuggestionOrder(recMap['order'])
+          ? recMap['order'] as int
+          : null,
       proposedAttrs: recMap['proposedAttrs'] != null
           ? _decodeProposedAttrs(recMap['proposedAttrs'])
+          : null,
+      groupId: recMap['groupId'] is String ? recMap['groupId'] as String : null,
+      metadata: recMap['metadata'] is Map
+          ? Map<String, dynamic>.from(recMap['metadata'] as Map)
           : null,
     ));
   }

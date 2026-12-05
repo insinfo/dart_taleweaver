@@ -96,4 +96,28 @@ void main() {
     ));
     expect(action, isA<DeleteRangeAction>());
   });
+
+  test('Ctrl/Cmd+Shift+V is recognized as paste-without-formatting', () {
+    expect(
+      isPasteWithoutFormattingKey(key: 'v', ctrl: true, shift: true),
+      isTrue,
+    );
+    expect(
+      isPasteWithoutFormattingKey(key: 'V', meta: true, shift: true),
+      isTrue,
+    );
+    expect(
+      isPasteWithoutFormattingKey(key: 'v', ctrl: true, shift: false),
+      isFalse,
+    );
+    expect(
+      isPasteWithoutFormattingKey(
+          key: 'v', meta: false, ctrl: false, shift: true),
+      isFalse,
+    );
+    // mapDigitalKey leaves both plain paste and paste-without-formatting to the host.
+    expect(mapDigitalKey(key: 'v', ctrl: true), isNull);
+    expect(mapDigitalKey(key: 'v', ctrl: true, shift: true), isNull);
+    expect(mapDigitalKey(key: 'V', meta: true, mac: true, shift: true), isNull);
+  });
 }

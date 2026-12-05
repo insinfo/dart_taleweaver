@@ -7,7 +7,9 @@ import '../attrs.dart';
 import '../block_id.dart';
 import '../block_position.dart';
 import '../block_schema.dart';
+import '../embed_markers.dart';
 import '../inline_content.dart';
+import '../mark_attrs.dart';
 import '../span_iteration.dart';
 import '../state.dart';
 import '../tw_doc.dart';
@@ -62,26 +64,38 @@ void applyAttrsToRangeInTx(
   ReadonlyAttrs attrs, {
   Map<String, AttrEqualsFn>? customEquals,
 }) {
+  final last = plan.segments.isEmpty ? null : plan.segments.last;
   for (final seg in plan.segments) {
-    if (seg.rangeStart >= seg.rangeEnd) continue;
+    final len = seg.block.inlineContent == null
+        ? -1
+        : inlineContentLength(seg.block.inlineContent!);
+    final coversMark =
+        seg.rangeEnd == len && (seg != last || seg.rangeStart < seg.rangeEnd);
 
-    final map = _getMap(doc, seg.block.id, plan.kind);
-    if (map == null) continue;
+    if (seg.rangeStart < seg.rangeEnd) {
+      final map = _getMap(doc, seg.block.id, plan.kind);
+      if (map != null) {
+        final content = map[BlockFields.inlineContent] as InlineContent?;
+        if (content != null) {
+          final newItems = _applyAttrsToBlockRange(
+            content.items,
+            seg.rangeStart,
+            seg.rangeEnd,
+            attrs,
+            customEquals,
+          );
+          final merged =
+              mergeAdjacentTextItems(newItems, customEquals: customEquals);
 
-    final content = map[BlockFields.inlineContent] as InlineContent?;
-    if (content == null) continue;
+          map[BlockFields.inlineContent] = InlineContent(merged);
+          doc.markDirty(seg.block.id.value);
+        }
+      }
+    }
 
-    final newItems = _applyAttrsToBlockRange(
-      content.items,
-      seg.rangeStart,
-      seg.rangeEnd,
-      attrs,
-      customEquals,
-    );
-    final merged = mergeAdjacentTextItems(newItems, customEquals: customEquals);
-
-    map[BlockFields.inlineContent] = InlineContent(merged);
-    doc.markDirty(seg.block.id.value);
+    if (coversMark) {
+      mergeMarkAttrsInTx(doc, seg.block.id, attrs);
+    }
   }
 }
 
@@ -145,12 +159,11 @@ List<InlineItem> _applyAttrsToBlockRange(
     final merged = mergeAttrs(item.attrs, newAttrs);
 
     if (item is EmbedItem) {
-      final embedType = item.properties['embedType'];
       // Structural markers don't receive inline formatting.
-      if (embedType == 'comment-start' ||
-          embedType == 'comment-end' ||
-          embedType == 'block-join-suggestion' ||
-          embedType == 'split-suggestion') {
+      if (isStructuralMarkerEmbedType(item.embedType) ||
+          item.embedType == 'block-join-suggestion' ||
+          item.embedType == 'block-split-suggestion' ||
+          item.embedType == 'split-suggestion') {
         result.add(item);
       } else {
         if (!attrsEqual(item.attrs, merged, customEquals: customEquals)) {

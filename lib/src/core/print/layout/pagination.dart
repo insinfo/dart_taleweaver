@@ -1,9 +1,14 @@
 library;
 
+import 'dart:math' as math;
+
 import 'layout_box.dart';
 import 'page_box.dart';
 import 'page_config.dart';
 import 'field_convergence.dart';
+import 'layout_field_convergence.dart' show LazyPageSpanIndex;
+import 'page_of_field_target.dart' show pageSpanIndexFromPages;
+import 'substitute_layout_fields.dart';
 import 'template_layout.dart';
 import '../../layout/hyphenator.dart';
 import '../../layout/text_shaper.dart';
@@ -37,9 +42,63 @@ class ConvergedBlockPagination {
       {required this.pages, required this.convergence});
 }
 
+// ── Page coordinate contract ────────────────────────────────────────────────
+//
+// Mirrors TS `paginate.ts` / `virtual-layout-tree.ts` (`PageBox` doc comment):
+//
+// * A [PageBox] is the WHOLE sheet: `inlineSize × blockSize` = the page size
+//   (not the content area), placed at its document-strip `blockOffset`
+//   (`pageIndex * (pageHeight + pageGap)` for uniform pages).
+// * Its `children` and named slots carry PAGE-RELATIVE coordinates measured
+//   from the sheet's top-left corner: the body content starts at
+//   `(margins.left, effectiveTopInset)`, the header slot at
+//   `(margins.left, 0)`, the footer slot at
+//   `(margins.left, pageHeight − effectiveBottomInset)` and the footnote slot
+//   at `pageHeight − effectiveBottomInset − footnoteSlotHeight`.
+// * `effectiveTopInset = max(margins.top, headerHeight)` and
+//   `effectiveBottomInset = max(margins.bottom, footerHeight)` (TS
+//   `computeSlotInsets`): a tall header/footer grows its band and pushes the
+//   body content area inwards.
+//
+// Every consumer (painter, cursor geometry, decorations, PDF) therefore
+// accumulates `page.x/page.y + child.x/child.y`; page-local walkers start
+// from `(0, 0)`.
+
+/// Effective top inset (TS `effectiveTopInset`): the page margin, grown to
+/// the header slot's natural height when the header is taller.
+double effectiveTopInsetFor(PrintLayoutConfig config, {double header = 0}) =>
+    math.max(config.margins.top, header);
+
+/// Effective bottom inset (TS `effectiveBottomInset`), symmetric to
+/// [effectiveTopInsetFor] for the footer slot.
+double effectiveBottomInsetFor(PrintLayoutConfig config, {double footer = 0}) =>
+    math.max(config.margins.bottom, footer);
+
+/// [slot] (laid out at its own origin) placed in the page's header band:
+/// page-relative origin `(margins.left, 0)`.
+BlockBox? placeHeaderSlot(BlockBox? slot, PrintLayoutConfig config) =>
+    slot == null
+        ? null
+        : translateLayoutBox(slot, config.margins.left, 0) as BlockBox;
+
+/// [slot] (laid out at its own origin) placed in the page's footer band:
+/// page-relative origin `(margins.left, pageHeight − bottomInset)`.
+BlockBox? placeFooterSlot(
+        BlockBox? slot, PrintLayoutConfig config, double bottomInset) =>
+    slot == null
+        ? null
+        : translateLayoutBox(
+                slot, config.margins.left, config.pageSize.height - bottomInset)
+            as BlockBox;
+
 /// Materializes optional rendered template bodies and installs them into the
 /// named page slots before ordinary pagination. The render trees are expected
 /// to be already cascaded when their styles carry page-specific geometry.
+///
+/// The template is laid out ONCE; its page-field atoms (rendered as the
+/// placeholder when no concrete page was supplied) and page-mode
+/// cross-references are bound per page after pagination
+/// ([substituteFieldRuns]).
 List<PageBox> paginateBlockWithTemplateSlots({
   required BlockBox block,
   required PrintLayoutConfig config,
@@ -51,32 +110,26 @@ List<PageBox> paginateBlockWithTemplateSlots({
   dynamic computedStyle,
   dynamic usedStyle,
 }) {
-  final header = headerRender == null
-      ? null
-      : layoutTemplateRenderNode(
-          root: headerRender,
-          shaper: shaper,
-          inlineSize: config.contentWidth,
-          fallbackStyle: fallbackStyle,
-          hyphenator: hyphenator);
-  final footer = footerRender == null
-      ? null
-      : layoutTemplateRenderNode(
-          root: footerRender,
-          shaper: shaper,
-          inlineSize: config.contentWidth,
-          fallbackStyle: fallbackStyle,
-          hyphenator: hyphenator);
-  return paginateBlock(
+  final header = _layoutPageTemplate(
+      headerRender, shaper, config.contentWidth, fallbackStyle, hyphenator);
+  final footer = _layoutPageTemplate(
+      footerRender, shaper, config.contentWidth, fallbackStyle, hyphenator);
+  final pages = paginateBlock(
       block: block,
       config: config,
       computedStyle: computedStyle,
       usedStyle: usedStyle,
       headerSlot: header,
       footerSlot: footer);
+  return substituteFieldRuns(
+      pages,
+      layoutFieldRunResolver(
+          plan: LazyPageSpanIndex(() => pageSpanIndexFromPages(pages)),
+          totalPages: pages.length),
+      shaper: shaper);
 }
 
-/// Paginates the body once and materializes a distinct template slot for each
+/// Paginates the body and materializes a distinct template slot for each
 /// one-based page. The factories may render page-number/page-count fields with
 /// the supplied values before [layoutTemplateRenderNode] measures the slot.
 List<PageBox> paginateBlockWithPerPageTemplateSlots({
@@ -89,50 +142,29 @@ List<PageBox> paginateBlockWithPerPageTemplateSlots({
   Hyphenator? hyphenator,
   dynamic computedStyle,
   dynamic usedStyle,
-}) {
-  final pages = paginateBlock(
+}) =>
+    _paginateWithPerPageSlots(
       block: block,
       config: config,
       computedStyle: computedStyle,
-      usedStyle: usedStyle);
-  final pageCount = pages.length;
-  return [
-    for (final page in pages)
-      createPageBox(
-          key: page.key,
-          inlineSize: page.inlineSize,
-          blockSize: page.blockSize,
-          blockOffset: page.blockOffset,
-          writingMode: page.writingMode,
-          direction: page.direction,
-          containingInlineSize: page.inlineSize,
-          children: page.children,
-          headerSlot: _offsetTemplateSlot(
-              _layoutPageTemplate(
-                  headerRenderForPage?.call(page.pageIndex + 1, pageCount),
-                  shaper,
-                  config.contentWidth,
-                  fallbackStyle,
-                  hyphenator),
-              0),
-          footerSlot: (() {
-            final footer = _layoutPageTemplate(
-                footerRenderForPage?.call(page.pageIndex + 1, pageCount),
-                shaper,
-                config.contentWidth,
-                fallbackStyle,
-                hyphenator);
-            return _offsetTemplateSlot(
-                footer, config.contentHeight - (footer?.blockSize ?? 0));
-          })(),
-          footnoteSlot: page.footnoteSlot,
-          pageIndex: page.pageIndex,
-          computedStyle: page.computedStyle,
-          usedStyle: page.usedStyle,
-          effectiveTopInset: page.effectiveTopInset,
-          effectiveBottomInset: page.effectiveBottomInset)
-  ];
-}
+      usedStyle: usedStyle,
+      headerFor: headerRenderForPage == null
+          ? null
+          : (page, count) => _layoutPageTemplate(
+              headerRenderForPage(page, count),
+              shaper,
+              config.contentWidth,
+              fallbackStyle,
+              hyphenator),
+      footerFor: footerRenderForPage == null
+          ? null
+          : (page, count) => _layoutPageTemplate(
+              footerRenderForPage(page, count),
+              shaper,
+              config.contentWidth,
+              fallbackStyle,
+              hyphenator),
+    );
 
 /// End-to-end template pagination entry point. Template bodies are read from
 /// `State`, rendered with the concrete page number/count, then materialized in
@@ -150,168 +182,102 @@ List<PageBox> paginateBlockWithStateTemplateSlots({
   dynamic computedStyle,
   dynamic usedStyle,
 }) {
-  var activeConfig = config;
-  var lastHeaderHeight = 0.0;
-  List<PageBox> materialize() {
+  BlockBox? Function(int, int)? factory(BlockId? id) => id == null
+      ? null
+      : (page, count) => layoutTemplateRenderNode(
+          root: renderTemplateBody(state, id, registry,
+                  pageNumber: page, pageCount: count)
+              .root,
+          shaper: shaper,
+          inlineSize: config.contentWidth,
+          fallbackStyle: fallbackStyle,
+          hyphenator: hyphenator);
+  return _paginateWithPerPageSlots(
+    block: block,
+    config: config,
+    computedStyle: computedStyle,
+    usedStyle: usedStyle,
+    headerFor: factory(headerBodyId),
+    footerFor: factory(footerBodyId),
+  );
+}
+
+/// Growing-slot pagination with per-page template bodies: paginate the body
+/// with the current insets, lay out every page's header/footer for the
+/// resulting page count, grow the insets to the tallest slot
+/// (`max(margin, slotHeight)`, TS `computeSlotInsets`) and repeat until the
+/// insets are stable (at most three passes).
+List<PageBox> _paginateWithPerPageSlots({
+  required BlockBox block,
+  required PrintLayoutConfig config,
+  BlockBox? Function(int pageNumber, int pageCount)? headerFor,
+  BlockBox? Function(int pageNumber, int pageCount)? footerFor,
+  dynamic computedStyle,
+  dynamic usedStyle,
+}) {
+  var top = config.margins.top;
+  var bottom = config.margins.bottom;
+  var pages = <PageBox>[];
+  for (var pass = 0; pass < 3; pass++) {
     final bodyPages = paginateBlock(
         block: block,
-        config: activeConfig,
+        config: config,
         computedStyle: computedStyle,
-        usedStyle: usedStyle);
+        usedStyle: usedStyle,
+        topInset: top,
+        bottomInset: bottom);
     final pageCount = bodyPages.length;
     var maxHeader = 0.0;
     var maxFooter = 0.0;
     final slots = <({BlockBox? header, BlockBox? footer})>[];
     for (final page in bodyPages) {
-      final header = headerBodyId == null
-          ? null
-          : layoutTemplateRenderNode(
-              root: renderTemplateBody(state, headerBodyId, registry,
-                      pageNumber: page.pageIndex + 1, pageCount: pageCount)
-                  .root,
-              shaper: shaper,
-              inlineSize: activeConfig.contentWidth,
-              fallbackStyle: fallbackStyle,
-              hyphenator: hyphenator);
-      final footer = footerBodyId == null
-          ? null
-          : layoutTemplateRenderNode(
-              root: renderTemplateBody(state, footerBodyId, registry,
-                      pageNumber: page.pageIndex + 1, pageCount: pageCount)
-                  .root,
-              shaper: shaper,
-              inlineSize: activeConfig.contentWidth,
-              fallbackStyle: fallbackStyle,
-              hyphenator: hyphenator);
-      if (header != null && header.blockSize > maxHeader) {
-        maxHeader = header.blockSize;
-      }
-      if (footer != null && footer.blockSize > maxFooter) {
-        maxFooter = footer.blockSize;
-      }
+      final header = headerFor?.call(page.pageIndex + 1, pageCount);
+      final footer = footerFor?.call(page.pageIndex + 1, pageCount);
+      if (header != null) maxHeader = math.max(maxHeader, header.blockSize);
+      if (footer != null) maxFooter = math.max(maxFooter, footer.blockSize);
       slots.add((header: header, footer: footer));
     }
-    final pages = <PageBox>[];
-    for (var i = 0; i < bodyPages.length; i++) {
-      final page = bodyPages[i];
-      final slot = slots[i];
-      pages.add(createPageBox(
-          key: page.key,
-          inlineSize: page.inlineSize,
-          blockSize: page.blockSize,
-          blockOffset: page.blockOffset,
-          writingMode: page.writingMode,
-          direction: page.direction,
-          containingInlineSize: activeConfig.pageSize.width,
-          children: page.children
-              .map((child) => _offsetLayoutBox(child, lastHeaderHeight))
-              .toList(),
-          headerSlot: _offsetTemplateSlot(slot.header, 0),
-          footerSlot: _offsetTemplateSlot(slot.footer,
-              activeConfig.contentHeight - (slot.footer?.blockSize ?? 0)),
-          footnoteSlot: page.footnoteSlot,
-          pageIndex: page.pageIndex,
-          computedStyle: page.computedStyle,
-          usedStyle: page.usedStyle,
-          effectiveTopInset: page.effectiveTopInset,
-          effectiveBottomInset: page.effectiveBottomInset));
-    }
-    final nextMargins = PrintPageMargins(
-        top: config.margins.top + maxHeader,
-        right: config.margins.right,
-        bottom: config.margins.bottom + maxFooter,
-        left: config.margins.left);
-    lastHeaderHeight = maxHeader;
-    activeConfig = PrintLayoutConfig(
-        pageSize: config.pageSize,
-        margins: nextMargins,
-        pageGap: config.pageGap);
-    return pages;
-  }
-
-  var pages = <PageBox>[];
-  for (var pass = 0; pass < 3; pass++) {
-    final before = activeConfig;
-    pages = materialize();
-    if ((before.margins.top - activeConfig.margins.top).abs() < 0.01 &&
-        (before.margins.bottom - activeConfig.margins.bottom).abs() < 0.01) {
+    pages = [
+      for (var i = 0; i < bodyPages.length; i++)
+        _withSlots(bodyPages[i],
+            headerSlot: placeHeaderSlot(slots[i].header, config),
+            footerSlot: placeFooterSlot(slots[i].footer, config, bottom)),
+    ];
+    final nextTop = effectiveTopInsetFor(config, header: maxHeader);
+    final nextBottom = effectiveBottomInsetFor(config, footer: maxFooter);
+    if ((nextTop - top).abs() < 0.01 && (nextBottom - bottom).abs() < 0.01) {
       break;
     }
+    top = nextTop;
+    bottom = nextBottom;
   }
   return pages;
 }
 
-BlockBox? _offsetTemplateSlot(BlockBox? source, double blockOffset) {
-  if (source == null) return null;
-  return BlockBox(
-      key: source.key,
-      inlineOffset: source.inlineOffset,
-      blockOffset: blockOffset,
-      inlineSize: source.inlineSize,
-      blockSize: source.blockSize,
-      x: source.x,
-      y: blockOffset,
-      width: source.width,
-      height: source.height,
-      writingMode: source.writingMode,
-      direction: source.direction,
-      computedStyle: source.computedStyle,
-      usedStyle: source.usedStyle,
-      children: source.children,
-      ownerBlockId: source.ownerBlockId);
-}
-
-LayoutBox _offsetLayoutBox(LayoutBox source, double delta) {
-  if (delta == 0) return source;
-  if (source is BlockBox) {
-    return _offsetTemplateSlot(source, source.blockOffset + delta)!;
-  }
-  if (source is LineBox) {
-    return LineBox(
-        key: source.key,
-        inlineOffset: source.inlineOffset,
-        blockOffset: source.blockOffset + delta,
-        inlineSize: source.inlineSize,
-        blockSize: source.blockSize,
-        x: source.x,
-        y: source.y + delta,
-        width: source.width,
-        height: source.height,
-        writingMode: source.writingMode,
-        direction: source.direction,
-        computedStyle: source.computedStyle,
-        usedStyle: source.usedStyle,
-        children: source.children,
-        baseline: source.baseline,
-        ownerBlockId: source.ownerBlockId,
-        offsetStart: source.offsetStart,
-        endsWithHyphen: source.endsWithHyphen);
-  }
-  if (source is TableBox) {
-    // Table descendants use coordinates relative to the table; moving the
-    // containing table is therefore sufficient to reserve the header inset
-    // without rewriting every row/cell coordinate.
-    return TableBox(
-        key: source.key,
-        inlineOffset: source.inlineOffset,
-        blockOffset: source.blockOffset + delta,
-        inlineSize: source.inlineSize,
-        blockSize: source.blockSize,
-        x: source.x,
-        y: source.y + delta,
-        width: source.width,
-        height: source.height,
-        writingMode: source.writingMode,
-        direction: source.direction,
-        computedStyle: source.computedStyle,
-        usedStyle: source.usedStyle,
-        children: source.children,
-        columnWidths: source.columnWidths,
-        rowHeights: source.rowHeights,
-        headerRowCount: source.headerRowCount);
-  }
-  return source;
-}
+/// [page] with its named header/footer slots replaced.
+PageBox _withSlots(PageBox page,
+        {required BlockBox? headerSlot, required BlockBox? footerSlot}) =>
+    PageBox(
+        key: page.key,
+        inlineOffset: page.inlineOffset,
+        blockOffset: page.blockOffset,
+        inlineSize: page.inlineSize,
+        blockSize: page.blockSize,
+        x: page.x,
+        y: page.y,
+        width: page.width,
+        height: page.height,
+        writingMode: page.writingMode,
+        direction: page.direction,
+        computedStyle: page.computedStyle,
+        usedStyle: page.usedStyle,
+        children: page.children,
+        headerSlot: headerSlot,
+        footerSlot: footerSlot,
+        footnoteSlot: page.footnoteSlot,
+        pageIndex: page.pageIndex,
+        effectiveTopInset: page.effectiveTopInset,
+        effectiveBottomInset: page.effectiveBottomInset);
 
 BlockBox? _layoutPageTemplate(RenderNode? render, TextShaper shaper,
     double inlineSize, ComputedStyle fallbackStyle, Hyphenator? hyphenator) {
@@ -365,23 +331,50 @@ ConvergedBlockPagination paginateBlockWithFieldConvergence({
       pages: outcome.result.pages, convergence: outcome);
 }
 
+/// Paginates the children of [block] (laid out in one continuous document
+/// flow, at the content width) into [PageBox]es following the page coordinate
+/// contract above.
+///
+/// [headerSlot] / [footerSlot] are template bodies laid out at their own
+/// origin; they are placed in the header/footer bands and grow the effective
+/// insets when taller than the margins. [topInset] / [bottomInset] override
+/// the minimum insets (defaults: the page margins) — used by callers that
+/// reserve per-page slots themselves.
+///
+/// Each page maps one document-flow offset (the top of its first box) to the
+/// content top, so the relative geometry of the boxes on a page (sibling
+/// gaps, side-by-side floats) is preserved. Blocks taller than a page are
+/// fragmented at child (line) boundaries and tables at row boundaries; a
+/// fragment's children are re-based so they start at the fragment's origin.
 List<PageBox> paginateBlock(
     {required BlockBox block,
     required PrintLayoutConfig config,
     dynamic computedStyle,
     dynamic usedStyle,
     BlockBox? headerSlot,
-    BlockBox? footerSlot}) {
+    BlockBox? footerSlot,
+    double? topInset,
+    double? bottomInset}) {
+  final effectiveTop =
+      math.max(topInset ?? config.margins.top, headerSlot?.blockSize ?? 0.0);
+  final effectiveBottom = math.max(
+      bottomInset ?? config.margins.bottom, footerSlot?.blockSize ?? 0.0);
+  final placedHeader = placeHeaderSlot(headerSlot, config);
+  final placedFooter = placeFooterSlot(footerSlot, config, effectiveBottom);
+  final pageHeight =
+      math.max(0.0, config.pageSize.height - effectiveTop - effectiveBottom);
+  final contentLeft = config.margins.left;
+
   final pages = <PageBox>[];
-  final pageHeight = config.contentHeight;
   var pageChildren = <LayoutBox>[];
-  var consumed = 0.0;
+  // Document-flow block offset mapped to the content top of the current page.
+  var pageOrigin = 0.0;
   var pageIndex = 0;
   void flush() {
     pages.add(createPageBox(
         key: '${block.key}-page-$pageIndex',
-        inlineSize: config.contentWidth,
-        blockSize: pageHeight,
+        inlineSize: config.pageSize.width,
+        blockSize: config.pageSize.height,
         blockOffset: pageIndex * (config.pageSize.height + config.pageGap),
         writingMode: block.writingMode,
         direction: block.direction,
@@ -390,105 +383,132 @@ List<PageBox> paginateBlock(
         pageIndex: pageIndex,
         computedStyle: computedStyle ?? block.computedStyle,
         usedStyle: usedStyle ?? block.usedStyle,
-        headerSlot: headerSlot,
-        footerSlot: footerSlot,
-        effectiveTopInset: config.margins.top,
-        effectiveBottomInset: config.margins.bottom));
+        headerSlot: placedHeader,
+        footerSlot: placedFooter,
+        effectiveTopInset: effectiveTop,
+        effectiveBottomInset: effectiveBottom));
     pageIndex++;
     pageChildren = <LayoutBox>[];
-    consumed = 0;
   }
 
-  void addChild(LayoutBox child) {
-    if (child is BlockBox &&
-        child.children.length > 1 &&
-        child.blockSize > pageHeight) {
-      var start = 0;
-      while (start < child.children.length) {
-        var end = start;
-        var height = 0.0;
-        while (end < child.children.length) {
-          final item = child.children[end];
-          if (end > start && consumed + height + item.blockSize > pageHeight)
-            break;
-          height += item.blockSize;
-          end++;
-        }
-        addChild(BlockBox(
-            key: '${child.key}-fragment-$start',
-            inlineOffset: child.inlineOffset,
-            blockOffset: child.blockOffset,
-            inlineSize: child.inlineSize,
-            blockSize: height,
-            x: child.x,
-            y: child.y,
-            width: child.width,
-            height: height,
-            writingMode: child.writingMode,
-            direction: child.direction,
-            computedStyle: child.computedStyle,
-            usedStyle: child.usedStyle,
-            children: child.children.sublist(start, end),
-            ownerBlockId: child.ownerBlockId));
-        start = end;
-      }
-      return;
-    }
-    if (child is! TableBox || child.children.length <= 1) {
-      if (pageChildren.isNotEmpty && consumed + child.blockSize > pageHeight) {
+  // Extent the current page would use if content reaching [docBottom] (a
+  // document-flow offset) were added; a fresh page starts at [docTop].
+  double extentWith(double docTop, double docBottom) =>
+      pageChildren.isEmpty ? docBottom - docTop : docBottom - pageOrigin;
+
+  // Places [box] (document-flow coordinates) on the current page.
+  void put(LayoutBox box) {
+    if (pageChildren.isEmpty) pageOrigin = box.y;
+    pageChildren
+        .add(translateLayoutBox(box, contentLeft, effectiveTop - pageOrigin));
+  }
+
+  void addBlockFragments(BlockBox child) {
+    final kids = child.children;
+    final n = kids.length;
+    var start = 0;
+    while (start < n) {
+      final origin = start == 0 ? 0.0 : kids[start].y;
+      double bottomAt(int end) => end == n
+          ? child.blockSize
+          : kids[end - 1].y + kids[end - 1].blockSize;
+      // Move to a fresh page first when not even the next child fits in what
+      // is left of this one.
+      if (pageChildren.isNotEmpty &&
+          extentWith(child.y + origin, child.y + bottomAt(start + 1)) >
+              pageHeight) {
         flush();
       }
-      pageChildren.add(child);
-      consumed += child.blockSize;
-      return;
-    }
-    // Fragment tables at row boundaries when a table crosses a page. Row and
-    // cell coordinates remain relative to each fragment, so Canvas consumers
-    // retain the same nested geometry while pagination can continue.
-    var start = 0;
-    while (start < child.children.length) {
-      var end = start;
-      var height = 0.0;
-      final repeatedHeight = start > 0
-          ? child.rowHeights
-              .take(child.headerRowCount)
-              .fold(0.0, (sum, value) => sum + value)
-          : 0.0;
-      while (end < child.children.length) {
-        final rowHeight = end < child.rowHeights.length
-            ? child.rowHeights[end]
-            : child.children[end].blockSize;
-        if (end > start &&
-            consumed + repeatedHeight + height + rowHeight > pageHeight) {
-          break;
-        }
-        height += rowHeight;
+      var end = start + 1;
+      while (end < n &&
+          extentWith(child.y + origin, child.y + bottomAt(end + 1)) <=
+              pageHeight) {
         end++;
       }
-      final repeatHeaders = start > 0
-          ? child.children.take(child.headerRowCount).toList()
-          : const <LayoutBox>[];
-      final repeatHeights = start > 0
-          ? child.rowHeights.take(child.headerRowCount).toList()
-          : const <double>[];
-      final fragmentChildren = [
-        ...repeatHeaders,
-        ...child.children.sublist(start, end)
-      ];
-      final fragmentHeights = [
-        ...repeatHeights,
-        ...child.rowHeights.sublist(start, end)
-      ];
-      final fragmentSize =
-          fragmentHeights.fold(0.0, (sum, value) => sum + value);
-      final fragment = TableBox(
+      final height = bottomAt(end) - origin;
+      put(BlockBox(
           key: '${child.key}-fragment-$start',
           inlineOffset: child.inlineOffset,
-          blockOffset: child.blockOffset,
+          blockOffset: child.blockOffset + origin,
+          inlineSize: child.inlineSize,
+          blockSize: height,
+          x: child.x,
+          y: child.y + origin,
+          width: child.width,
+          height: height,
+          writingMode: child.writingMode,
+          direction: child.direction,
+          computedStyle: child.computedStyle,
+          usedStyle: child.usedStyle,
+          children: [
+            for (var i = start; i < end; i++)
+              translateLayoutBox(kids[i], 0, -origin),
+          ],
+          ownerBlockId: child.ownerBlockId));
+      start = end;
+    }
+  }
+
+  // Fragment tables at row boundaries when a table crosses a page. Each
+  // fragment re-stacks its rows from 0 (repeated header rows first, then the
+  // body rows it carries); cells stay row-relative. In document-flow terms a
+  // fragment sits where its first body row sat in the unfragmented table,
+  // minus the repeated header band.
+  void addTableFragments(TableBox child) {
+    double rowHeight(int index) => index < child.rowHeights.length
+        ? child.rowHeights[index]
+        : child.children[index].blockSize;
+    final rowOffsets = <double>[];
+    var acc = 0.0;
+    for (var i = 0; i < child.children.length; i++) {
+      rowOffsets.add(acc);
+      acc += rowHeight(i);
+    }
+    final headerCount =
+        child.headerRowCount.clamp(0, child.children.length).toInt();
+    var start = 0;
+    while (start < child.children.length) {
+      final repeat = start > 0 && start >= headerCount ? headerCount : 0;
+      final repeatedHeight =
+          [for (var i = 0; i < repeat; i++) rowHeight(i)].fold(0.0, _add);
+      final shift = rowOffsets[start] - repeatedHeight;
+      final docTop = child.y + shift;
+      // Move to a fresh page first when not even the next row (plus the
+      // repeated header) fits in what is left of this one — otherwise the
+      // forced-progress row would become a one-row fragment that is then
+      // pushed to the next page anyway.
+      if (pageChildren.isNotEmpty &&
+          extentWith(docTop, child.y + rowOffsets[start] + rowHeight(start)) >
+              pageHeight) {
+        flush();
+      }
+      var end = start + 1;
+      while (end < child.children.length &&
+          extentWith(docTop, child.y + rowOffsets[end] + rowHeight(end)) <=
+              pageHeight) {
+        end++;
+      }
+      final indices = [
+        for (var i = 0; i < repeat; i++) i,
+        for (var i = start; i < end; i++) i,
+      ];
+      final fragmentChildren = <LayoutBox>[];
+      final fragmentHeights = <double>[];
+      var y = 0.0;
+      for (final i in indices) {
+        fragmentChildren.add(_restackRow(child.children[i], y));
+        fragmentHeights.add(rowHeight(i));
+        y += rowHeight(i);
+      }
+      final fragmentSize = fragmentHeights.fold(0.0, _add);
+      put(TableBox(
+          key: '${child.key}-fragment-$start',
+          inlineOffset: child.inlineOffset,
+          blockOffset: child.blockOffset + shift,
           inlineSize: child.inlineSize,
           blockSize: fragmentSize,
           x: child.x,
-          y: child.y,
+          y: child.y + shift,
           width: child.width,
           height: fragmentSize,
           writingMode: child.writingMode,
@@ -498,15 +518,27 @@ List<PageBox> paginateBlock(
           children: fragmentChildren,
           columnWidths: child.columnWidths,
           rowHeights: fragmentHeights,
-          headerRowCount: child.headerRowCount);
-      if (pageChildren.isNotEmpty &&
-          consumed + fragment.blockSize > pageHeight) {
-        flush();
-      }
-      pageChildren.add(fragment);
-      consumed += fragment.blockSize;
+          headerRowCount: repeat > 0 || start == 0 ? headerCount : 0));
       start = end;
     }
+  }
+
+  void addChild(LayoutBox child) {
+    if (child is BlockBox &&
+        child.children.length > 1 &&
+        child.blockSize > pageHeight) {
+      addBlockFragments(child);
+      return;
+    }
+    if (child is TableBox && child.children.length > 1) {
+      addTableFragments(child);
+      return;
+    }
+    if (pageChildren.isNotEmpty &&
+        extentWith(child.y, child.y + child.blockSize) > pageHeight) {
+      flush();
+    }
+    put(child);
   }
 
   for (final child in block.children) {
@@ -514,6 +546,14 @@ List<PageBox> paginateBlock(
   }
   if (pageChildren.isNotEmpty || pages.isEmpty) flush();
   return pages;
+}
+
+double _add(double a, double b) => a + b;
+
+/// [row] moved to block offset [y] inside its table fragment.
+LayoutBox _restackRow(LayoutBox row, double y) {
+  if (row is! TableRowBox || (row.y == y && row.blockOffset == y)) return row;
+  return translateLayoutBox(row, 0, y - row.y);
 }
 
 /// Builds a stable block-to-page index from paginated layout boxes. Nested
@@ -555,6 +595,16 @@ Map<BlockId, int> buildPageIndex(Iterable<PageBox> pages) {
 /// Bodies that do not fit in the current slot are fragmented at child/line
 /// boundaries and carried to following pages; a final continuation page is
 /// created when necessary, and no body content is silently dropped.
+/// Paginates a block and reserves a bottom slot for its footnote bodies.
+///
+/// Anchors are assigned to the page containing their top-level host block.
+/// Bodies that do not fit in the current slot are fragmented at child/line
+/// boundaries and carried to following pages; a final continuation page is
+/// created when necessary, and no body content is silently dropped.
+///
+/// The slot sits between the body content and the footer band, at
+/// page-relative `(margins.left, pageHeight − effectiveBottomInset −
+/// slotHeight)`; its bodies are stacked top-down in slot-local coordinates.
 List<PageBox> paginateBlockWithFootnotes({
   required BlockBox block,
   required PrintLayoutConfig config,
@@ -585,48 +635,51 @@ List<PageBox> paginateBlockWithFootnotes({
     }
   }
 
+  // Continuation pages (beyond the body) reuse the last body page's frame.
+  final frame = pages.last;
   final result = <PageBox>[];
   final carry = <BlockId>[];
   var fragmentSerial = 0;
   var pageIndex = 0;
   while (pageIndex < pages.length || carry.isNotEmpty) {
     final source = pageIndex < pages.length ? pages[pageIndex] : null;
+    final topInset = (source ?? frame).effectiveTopInset;
+    final bottomInset = (source ?? frame).effectiveBottomInset;
+    final contentHeight =
+        math.max(0.0, config.pageSize.height - topInset - bottomInset);
     final ids = <BlockId>[...carry, ...?assigned[pageIndex]];
     carry.clear();
     final slot = <LayoutBox>[];
     var usedHeight = 0.0;
     final availableHeight = source == null
-        ? config.contentHeight
-        : (config.contentHeight - _contentExtent(source))
-            .clamp(0.0, config.contentHeight);
+        ? contentHeight
+        : (contentHeight - _contentExtent(source)).clamp(0.0, contentHeight);
     for (final id in ids) {
       final body = bodies[id];
       if (body == null) continue;
       if (usedHeight + body.blockSize > availableHeight) {
         final remaining = availableHeight - usedHeight;
-        if (body.children.length > 1 && remaining > 0) {
-          var split = 0;
-          var splitHeight = 0.0;
-          while (split < body.children.length) {
-            final child = body.children[split];
-            if (split > 0 && splitHeight + child.blockSize > remaining) {
-              break;
-            }
-            splitHeight += child.blockSize;
+        final kids = body.children;
+        if (kids.length > 1 && remaining > 0) {
+          var split = 1;
+          while (split < kids.length &&
+              kids[split].y + kids[split].blockSize <= remaining) {
             split++;
           }
-          if (split > 0 && split < body.children.length) {
+          if (split < kids.length) {
+            final splitAt = kids[split].y;
             final first = _fragmentBlock(
-                body, 0, split, splitHeight, '$id-prefix-${fragmentSerial++}');
-            final restHeight = body.children
-                .skip(split)
-                .fold(0.0, (sum, child) => sum + child.blockSize);
-            final rest = _fragmentBlock(body, split, body.children.length,
-                restHeight, '$id-rest-${fragmentSerial++}');
+                body, 0, split, splitAt, 0, '$id-prefix-${fragmentSerial++}');
+            final rest = _fragmentBlock(
+                body,
+                split,
+                kids.length,
+                body.blockSize - splitAt,
+                splitAt,
+                '$id-rest-${fragmentSerial++}');
             final restId = BlockId(rest.key);
             bodies[restId] = rest;
-            final top = config.contentHeight - usedHeight - first.blockSize;
-            slot.add(_offsetBlock(first, top));
+            slot.add(_offsetBlock(first, usedHeight));
             usedHeight += first.blockSize;
             carry.add(restId);
             continue;
@@ -635,33 +688,32 @@ List<PageBox> paginateBlockWithFootnotes({
         carry.add(id);
         continue;
       }
-      final top = config.contentHeight - usedHeight - body.blockSize;
-      slot.add(_offsetBlock(body, top));
+      slot.add(_offsetBlock(body, usedHeight));
       usedHeight += body.blockSize;
     }
     if (source == null) {
-      final footnote =
-          _makeFootnoteSlot(block, config, slot, usedHeight, pageIndex);
+      final footnote = _makeFootnoteSlot(
+          block, config, slot, usedHeight, pageIndex, bottomInset);
       result.add(createPageBox(
           key: '${block.key}-page-$pageIndex',
-          inlineSize: config.contentWidth,
-          blockSize: config.contentHeight,
+          inlineSize: frame.inlineSize,
+          blockSize: frame.blockSize,
           blockOffset: pageIndex * (config.pageSize.height + config.pageGap),
           writingMode: block.writingMode,
           direction: block.direction,
           containingInlineSize: config.pageSize.width,
           children: const [],
           footnoteSlot: footnote,
-          headerSlot: headerSlot,
-          footerSlot: footerSlot,
+          headerSlot: frame.headerSlot,
+          footerSlot: frame.footerSlot,
           pageIndex: pageIndex,
           computedStyle: computedStyle ?? block.computedStyle,
           usedStyle: usedStyle ?? block.usedStyle,
-          effectiveTopInset: config.margins.top,
-          effectiveBottomInset: config.margins.bottom));
+          effectiveTopInset: topInset,
+          effectiveBottomInset: bottomInset));
     } else {
-      final footnote =
-          _makeFootnoteSlot(block, config, slot, usedHeight, source.pageIndex);
+      final footnote = _makeFootnoteSlot(
+          block, config, slot, usedHeight, source.pageIndex, bottomInset);
       result.add(createPageBox(
           key: source.key,
           inlineSize: source.inlineSize,
@@ -672,8 +724,8 @@ List<PageBox> paginateBlockWithFootnotes({
           containingInlineSize: config.pageSize.width,
           children: source.children,
           footnoteSlot: footnote,
-          headerSlot: source.headerSlot ?? headerSlot,
-          footerSlot: source.footerSlot ?? footerSlot,
+          headerSlot: source.headerSlot,
+          footerSlot: source.footerSlot,
           pageIndex: source.pageIndex,
           computedStyle: source.computedStyle,
           usedStyle: source.usedStyle,
@@ -701,6 +753,8 @@ bool _containsLayoutKey(LayoutBox box, String key) {
   return children.any((child) => _containsLayoutKey(child, key));
 }
 
+/// Block extent of [page]'s body content, measured from its content top
+/// (`effectiveTopInset`) in page-relative coordinates.
 double _contentExtent(PageBox page) {
   var extent = 0.0;
   for (final child in page.children) {
@@ -712,7 +766,7 @@ double _contentExtent(PageBox page) {
         slot.children.any((slotChild) => identical(slotChild, child)))) {
       continue;
     }
-    final childExtent = child.blockOffset + child.blockSize;
+    final childExtent = child.y + child.blockSize - page.effectiveTopInset;
     if (childExtent > extent) extent = childExtent;
   }
   return extent;
@@ -732,25 +786,14 @@ bool _pageContainsLayoutKey(PageBox page, String key) {
   });
 }
 
-BlockBox _offsetBlock(BlockBox source, double blockOffset) => BlockBox(
-    key: source.key,
-    inlineOffset: source.inlineOffset,
-    blockOffset: blockOffset,
-    inlineSize: source.inlineSize,
-    blockSize: source.blockSize,
-    x: source.x,
-    y: blockOffset,
-    width: source.width,
-    height: source.height,
-    writingMode: source.writingMode,
-    direction: source.direction,
-    computedStyle: source.computedStyle,
-    usedStyle: source.usedStyle,
-    children: source.children,
-    ownerBlockId: source.ownerBlockId);
+BlockBox _offsetBlock(BlockBox source, double blockOffset) =>
+    translateLayoutBox(source, 0, blockOffset - source.y) as BlockBox;
 
-BlockBox _fragmentBlock(
-        BlockBox source, int start, int end, double blockSize, String key) =>
+/// The children `[start, end)` of [source] as a fragment of [blockSize] whose
+/// children are re-based so the fragment's content starts at its own origin
+/// ([origin] is the block-local offset of the fragment's first child).
+BlockBox _fragmentBlock(BlockBox source, int start, int end, double blockSize,
+        double origin, String key) =>
     BlockBox(
         key: key,
         inlineOffset: source.inlineOffset,
@@ -765,21 +808,29 @@ BlockBox _fragmentBlock(
         direction: source.direction,
         computedStyle: source.computedStyle,
         usedStyle: source.usedStyle,
-        children: source.children.sublist(start, end),
+        children: [
+          for (var i = start; i < end; i++)
+            translateLayoutBox(source.children[i], 0, -origin),
+        ],
         ownerBlockId: source.ownerBlockId);
 
-BlockBox? _makeFootnoteSlot(BlockBox owner, PrintLayoutConfig config,
-    List<LayoutBox> children, double height, int pageIndex) {
+BlockBox? _makeFootnoteSlot(
+    BlockBox owner,
+    PrintLayoutConfig config,
+    List<LayoutBox> children,
+    double height,
+    int pageIndex,
+    double bottomInset) {
   if (children.isEmpty) return null;
-  final blockSize = height.clamp(0.0, config.contentHeight);
-  final blockOffset = config.contentHeight - blockSize;
+  final blockSize = height.clamp(0.0, config.pageSize.height);
+  final blockOffset = config.pageSize.height - bottomInset - blockSize;
   return BlockBox(
     key: '${owner.key}-page-$pageIndex-footnote-slot',
-    inlineOffset: 0,
+    inlineOffset: config.margins.left,
     blockOffset: blockOffset,
     inlineSize: config.contentWidth,
     blockSize: blockSize,
-    x: 0,
+    x: config.margins.left,
     y: blockOffset,
     width: config.contentWidth,
     height: blockSize,

@@ -20,16 +20,45 @@ export 'tw_undo_manager.dart' show SelectionEntry, UndoRedoResult;
 /// mutation → `commit` → produces an undo-item with selection metadata.
 class History {
   final TwUndoManager _manager;
+  Document? _currentDocument;
   Selection? _selectionBefore;
   String? _pendingOrigin;
 
-  History._(this._manager);
+  History._(this._manager, [this._currentDocument]);
+
+  /// The latest [Document] handle tracked by this [History], if known.
+  Document? get currentDocument => _currentDocument;
 
   /// Whether there are undoable items.
   bool get canUndo => _manager.canUndo;
 
   /// Whether there are redoable items.
   bool get canRedo => _manager.canRedo;
+
+  /// Whether a batch transaction is currently open.
+  bool get batching => _manager.batching;
+
+  /// Advance [currentDocument] after a non-undoable change without touching
+  /// the undo/redo stacks.
+  void advanceDocument(Document newDocument) {
+    _currentDocument = newDocument;
+  }
+
+  /// Begin a batch transaction so all commits until [endBatch] collapse into
+  /// a single undo entry.
+  void beginBatch({Selection? selectionBefore}) {
+    _manager.beginBatch(selectionBefore: selectionBefore);
+  }
+
+  /// Close a batch transaction opened with [beginBatch].
+  void endBatch() {
+    _manager.endBatch();
+  }
+
+  /// Abort the current batch transaction and roll back its mutations.
+  void abortBatch() {
+    _manager.abortBatch();
+  }
 
   /// Begin capturing a mutation. Call before the doc transaction.
   ///
@@ -100,5 +129,5 @@ History createHistory(
     state.doc,
     excludedOrigins: excludedOrigins,
   );
-  return History._(manager);
+  return History._(manager, state);
 }

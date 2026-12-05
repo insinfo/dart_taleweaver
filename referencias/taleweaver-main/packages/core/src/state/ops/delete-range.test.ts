@@ -1,8 +1,9 @@
 import { describe, it, expect } from "vitest";
 import { deleteRange, deleteRangeInTx, planDeleteRange } from "./delete-range";
-import { getBlock, getEmbedContent } from "../state";
-import { STATE_INTERNAL } from "../state-internal";
-import { buildBlock, buildState, text, embed, inlineContent } from "../../test-utils/state-builders";
+import { getBlock, getEmbedContent, type Document } from "../document";
+import { DOCUMENT_INTERNAL } from "../document-internal";
+import { buildBlock, buildDocument, buildFlowDoc, text, embed, inlineContent } from "../../test-utils/document-builders";
+import { flowShape, assertInvariantI } from "../../test-utils/invariant-i";
 import { createPosition, createSpan } from "../block-position";
 import type { BlockId } from "../block-id";
 
@@ -11,7 +12,7 @@ describe("deleteRange — basic same-block range delete", () => {
   // Delete range [3, 7) — covers "lo w".
   // Expected: p("helorld")
   const fixture = () =>
-    buildState({
+    buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -20,11 +21,11 @@ describe("deleteRange — basic same-block range delete", () => {
     });
 
   it("deletes the range from a single text item, keeping prefix and suffix", () => {
-    const state = fixture();
+    const document = fixture();
     const span = createSpan(createPosition("p" as BlockId, 3), createPosition("p" as BlockId, 7));
-    const result = deleteRange(state, span);
+    const result = deleteRange(document, span);
 
-    const block = getBlock(result.state, "p" as BlockId);
+    const block = getBlock(result.document, "p" as BlockId);
     expect(block?.inlineContent?.items).toHaveLength(1);
     expect(block?.inlineContent?.items[0]).toMatchObject({ kind: "text", text: "helorld" });
 
@@ -36,7 +37,7 @@ describe("deleteRange — basic same-block range delete", () => {
 describe("deleteRange — same-block: item shapes and edges", () => {
   it("deletes a range that exactly covers a text item (clean removal at boundary)", () => {
     // [text("hello"), text(" world")] — delete [0, 5) — drops "hello", keeps " world".
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -44,15 +45,15 @@ describe("deleteRange — same-block: item shapes and edges", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 0), createPosition("p" as BlockId, 5));
-    const result = deleteRange(state, span);
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, span);
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toHaveLength(1);
     expect(items?.[0]).toMatchObject({ text: " world" });
   });
 
   it("deletes a range that spans multiple text items, splitting both endpoints", () => {
     // [text("ab"), text("cd"), text("ef")] — delete [1, 5) — keeps "a" + "f".
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -60,8 +61,8 @@ describe("deleteRange — same-block: item shapes and edges", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 1), createPosition("p" as BlockId, 5));
-    const result = deleteRange(state, span);
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, span);
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toHaveLength(1);
     // After run-merging: text("a") and text("f") have same attrs ({}), so they merge.
     expect(items?.[0]).toMatchObject({ text: "af", attrs: {} });
@@ -69,7 +70,7 @@ describe("deleteRange — same-block: item shapes and edges", () => {
 
   it("deletes an embed item in the range", () => {
     // [text("a"), embed("img"), text("b")] — delete [1, 2) — drops the embed.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -77,8 +78,8 @@ describe("deleteRange — same-block: item shapes and edges", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 1), createPosition("p" as BlockId, 2));
-    const result = deleteRange(state, span);
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, span);
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toHaveLength(1);
     expect(items?.[0]).toMatchObject({ text: "ab" }); // run-merged at the seam
   });
@@ -87,7 +88,7 @@ describe("deleteRange — same-block: item shapes and edges", () => {
     // [text("hello world", { bold: true })] — delete [3, 7) drops "lo w" (4 chars)
     // and leaves "hel" + "orld" → run-merged to text("helorld", {bold:true}).
     // Pins the attrs-preservation contract on both prefix and suffix sides.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -95,8 +96,8 @@ describe("deleteRange — same-block: item shapes and edges", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 3), createPosition("p" as BlockId, 7));
-    const result = deleteRange(state, span);
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, span);
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toHaveLength(1);
     expect(items?.[0]).toMatchObject({ kind: "text", text: "helorld", attrs: { bold: true } });
   });
@@ -106,7 +107,7 @@ describe("deleteRange — same-block: item shapes and edges", () => {
     // Delete [2, 3) — drops text("X").
     // Result: [text("a", {bold}), embed, text("b", {bold})] — embed at seam,
     // text("a") and text("b") have same attrs but separated by embed → no merge.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -124,8 +125,8 @@ describe("deleteRange — same-block: item shapes and edges", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 2), createPosition("p" as BlockId, 3));
-    const result = deleteRange(state, span);
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, span);
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toHaveLength(3);
     expect(items?.[0]).toMatchObject({ kind: "text", text: "a", attrs: { bold: true } });
     expect(items?.[1]).toMatchObject({ kind: "embed", embedType: "img" });
@@ -133,284 +134,125 @@ describe("deleteRange — same-block: item shapes and edges", () => {
   });
 });
 
-describe("deleteRange — cross-block (same-parent)", () => {
-  it("merges anchor prefix with focus suffix when blocks are adjacent siblings (no intervening)", () => {
-    // doc > [p1("hello"), p2(" world")]
-    // Delete from p1@2 to p2@3 — keep "he" of p1 + "rld" of p2.
-    // Expected: doc > [p1("herld")] — p2 deleted.
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p2" }),
-        buildBlock({ id: "p1", type: "paragraph", parentId: "doc", nextSiblingId: "p2", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "p1", inlineContent: inlineContent([text(" world")]) }),
-      ],
-    });
-    const span = createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 3));
-    const result = deleteRange(state, span);
+describe("deleteRange — cross-block (same-parent): the FOCUS survives (Word: ¶A and the crossed ¶s are deleted)", () => {
+  const flow = (...ps: [string, string, Partial<{ type: string; attrs: Record<string, unknown> }>?][]) =>
+    buildFlowDoc(ps.map(([p, t, more]) => ({ p, t, ...(more ?? {}) })));
+  const fin = (s: Document): BlockId => {
+    const f = getBlock(s, "doc" as BlockId)?.lastChildId;
+    if (f === null || f === undefined) throw new Error("no final section");
+    return f;
+  };
 
-    const p1 = getBlock(result.state, "p1" as BlockId);
-    expect(p1?.inlineContent?.items).toHaveLength(1);
-    expect(p1?.inlineContent?.items[0]).toMatchObject({ text: "herld" });
-    expect(p1?.nextSiblingId).toBeNull(); // p2 deleted; p2 had no nextSibling
-    expect((getBlock(result.state, "p2" as BlockId) !== null)).toBe(false);
-
-    const parent = getBlock(result.state, "doc" as BlockId);
-    expect(parent?.lastChildId).toBe("p1"); // rewired from p2
-
-    // dirtyIds: { p1, p2, doc } — p2 was last child so doc.lastChildId changed.
-    expect(new Set(result.dirtyIds)).toEqual(new Set(["p1", "p2", "doc"]));
+  it("adjacent pair: the anchor prefix + the focus suffix read as the focus; links + dirty ids", () => {
+    const document = flow(["p1", "hello"], ["p2", " world"]);
+    const F = fin(document);
+    const result = deleteRange(document, createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 3)));
+    expect(flowShape(result.document, "doc")).toBe('p2:"herld"');
+    expect(getBlock(result.document, "p1" as BlockId)).toBeNull();
+    expect(getBlock(result.document, F)?.firstChildId).toBe("p2");
+    expect([...result.dirtyIds]).toEqual(expect.arrayContaining(["p1", "p2", F]));
+    assertInvariantI(result.document, "storage");
   });
 
-  it("deletes intervening leaves between anchor and focus", () => {
-    // doc > [p1("hello"), p2("middle"), p3("world")]
-    // Delete from p1@2 to p3@2 — anchor=p1, focus=p3, intervening=[p2].
-    // Result: p1 keeps "he" + p3's "rld" = "herld"; p2 and p3 deleted.
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p3" }),
-        buildBlock({ id: "p1", type: "paragraph", parentId: "doc", nextSiblingId: "p2", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "p1", nextSiblingId: "p3", inlineContent: inlineContent([text("middle")]) }),
-        buildBlock({ id: "p3", type: "paragraph", parentId: "doc", prevSiblingId: "p2", inlineContent: inlineContent([text("world")]) }),
-      ],
-    });
-    const span = createSpan(createPosition("p1" as BlockId, 2), createPosition("p3" as BlockId, 2));
-    const result = deleteRange(state, span);
-
-    const p1 = getBlock(result.state, "p1" as BlockId);
-    expect(p1?.inlineContent?.items).toHaveLength(1);
-    expect(p1?.inlineContent?.items[0]).toMatchObject({ text: "herld" });
-    expect(p1?.nextSiblingId).toBeNull();
-
-    expect((getBlock(result.state, "p2" as BlockId) !== null)).toBe(false);
-    expect((getBlock(result.state, "p3" as BlockId) !== null)).toBe(false);
-
-    const parent = getBlock(result.state, "doc" as BlockId);
-    expect(parent?.firstChildId).toBe("p1");
-    expect(parent?.lastChildId).toBe("p1");
-
-    expect(new Set(result.dirtyIds)).toEqual(new Set(["p1", "p2", "p3", "doc"]));
+  it("intervening leaves go with their ¶s", () => {
+    const document = flow(["p1", "hello"], ["p2", "middle"], ["p3", "world"]);
+    const result = deleteRange(document, createSpan(createPosition("p1" as BlockId, 2), createPosition("p3" as BlockId, 2)));
+    expect(flowShape(result.document, "doc")).toBe('p3:"herld"');
+    expect([...result.dirtyIds]).toEqual(expect.arrayContaining(["p1", "p2", "p3"]));
   });
 
-  it("refuses a cross-block span whose intervening sibling is a CONTAINER (S-E6)", () => {
-    // doc > [p1, tbl(container with a child), p2]. A span p1→p2 crosses
-    // `tbl`; flat-deleting it would orphan `li`. deleteRange must refuse.
-    const state = buildState({
+  it("removes an intervening TABLE whole — its subtree and the footnote bodies its cells reference", () => {
+    // p1 | tbl[cp: "item" + footnote → fn] | p2 — a span p1@2 → p2@3 covers the table.
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p2" }),
         buildBlock({ id: "p1", type: "paragraph", parentId: "doc", nextSiblingId: "tbl", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "tbl", type: "table", parentId: "doc", prevSiblingId: "p1", nextSiblingId: "p2", firstChildId: "li", lastChildId: "li" }),
-        buildBlock({ id: "li", type: "list-item", parentId: "tbl", inlineContent: inlineContent([text("item")]) }),
+        buildBlock({ id: "tbl", type: "table", parentId: "doc", prevSiblingId: "p1", nextSiblingId: "p2", firstChildId: "r", lastChildId: "r" }),
+        buildBlock({ id: "r", type: "table-row", parentId: "tbl", firstChildId: "c", lastChildId: "c" }),
+        buildBlock({ id: "c", type: "table-cell", parentId: "r", firstChildId: "cp", lastChildId: "cp" }),
+        buildBlock({ id: "cp", type: "paragraph", parentId: "c", inlineContent: inlineContent([text("item"), embed("fn-anchor", { contentBlockId: "fn" })]) }),
         buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "tbl", inlineContent: inlineContent([text("world")]) }),
       ],
+      embedContents: [buildBlock({ id: "fn", type: "fn-body", inlineContent: inlineContent([text("F")]) })],
     });
-    const span = createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 3));
-    expect(() => deleteRange(state, span)).toThrow(
-      /intervening sibling "tbl" is a container/,
-    );
-    // The doc is untouched (the throw happens during planning, pre-mutation).
-    expect(getBlock(state, "li" as BlockId)?.type).toBe("list-item");
+    const result = deleteRange(document, createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 3)));
+    expect(flowShape(result.document, "doc")).toBe('p2:"held"');
+    expect(getBlock(result.document, "tbl" as BlockId)).toBeNull();
+    expect(getBlock(result.document, "cp" as BlockId)).toBeNull();
+    expect(getEmbedContent(result.document, "fn" as BlockId)).toBeNull();
   });
 
-  it("normalizes a reverse-order cross-block span before deleting (S-E6 cross-path)", () => {
-    // doc > [p1("hello"), p2(" world")]. Span given REVERSED (anchor after
-    // focus in doc order). normalizeSpan must reorder it to p1@2..p2@3, so the
-    // result matches the forward span: p1 = "herld", p2 deleted.
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p2" }),
-        buildBlock({ id: "p1", type: "paragraph", parentId: "doc", nextSiblingId: "p2", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "p1", inlineContent: inlineContent([text(" world")]) }),
-      ],
-    });
-    const reversed = createSpan(
-      createPosition("p2" as BlockId, 3),
-      createPosition("p1" as BlockId, 2),
-    );
-    const result = deleteRange(state, reversed);
-    const p1 = getBlock(result.state, "p1" as BlockId);
-    expect(p1?.inlineContent?.items[0]).toMatchObject({ text: "herld" });
-    expect(getBlock(result.state, "p2" as BlockId)).toBeNull();
+  it("normalizes a reverse-order cross-block span before deleting", () => {
+    const result = deleteRange(flow(["p1", "hello"], ["p2", " world"]), createSpan(createPosition("p2" as BlockId, 3), createPosition("p1" as BlockId, 2)));
+    expect(flowShape(result.document, "doc")).toBe('p2:"herld"');
   });
 
-  it("middle pair (anchor not first, focus not last): parent unchanged", () => {
-    // doc > [p0, p1, p2, p3] — delete from p1@2 to p2@2.
-    // Expected: p0 unchanged, p1 absorbs p2 tail, p2 deleted, p3.prevSibling rewires.
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p0", lastChildId: "p3" }),
-        buildBlock({ id: "p0", type: "paragraph", parentId: "doc", nextSiblingId: "p1", inlineContent: inlineContent([text("zero")]) }),
-        buildBlock({ id: "p1", type: "paragraph", parentId: "doc", prevSiblingId: "p0", nextSiblingId: "p2", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "p1", nextSiblingId: "p3", inlineContent: inlineContent([text("world")]) }),
-        buildBlock({ id: "p3", type: "paragraph", parentId: "doc", prevSiblingId: "p2", inlineContent: inlineContent([text("end")]) }),
-      ],
-    });
-    const span = createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 2));
-    const result = deleteRange(state, span);
-
-    expect(getBlock(result.state, "p0" as BlockId)?.nextSiblingId).toBe("p1"); // unchanged
-    expect(getBlock(result.state, "p1" as BlockId)?.nextSiblingId).toBe("p3"); // rewired
-    expect(getBlock(result.state, "p3" as BlockId)?.prevSiblingId).toBe("p1"); // rewired
-    expect((getBlock(result.state, "p2" as BlockId) !== null)).toBe(false);
-
-    const parent = getBlock(result.state, "doc" as BlockId);
-    expect(parent?.firstChildId).toBe("p0"); // unchanged
-    expect(parent?.lastChildId).toBe("p3"); // unchanged
-
-    // dirtyIds: { p1, p2, p3 } — parent NOT dirty.
-    expect(new Set(result.dirtyIds)).toEqual(new Set(["p1", "p2", "p3"]));
+  it("a middle pair rewires the previous sibling onto the survivor; the parent's ends are unchanged", () => {
+    const document = flow(["p0", "zero"], ["p1", "hello"], ["p2", "world"], ["p3", "end"]);
+    const F = fin(document);
+    const result = deleteRange(document, createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 2)));
+    expect(flowShape(result.document, "doc")).toBe('p0:"zero" p2:"herld" p3:"end"');
+    expect(getBlock(result.document, "p0" as BlockId)?.nextSiblingId).toBe("p2");
+    expect(getBlock(result.document, "p3" as BlockId)?.prevSiblingId).toBe("p2");
+    expect(getBlock(result.document, F)?.firstChildId).toBe("p0");
+    expect(getBlock(result.document, F)?.lastChildId).toBe("p3");
   });
 
-  it("anchor is first child, focus is last child (full-children-coverage)", () => {
-    // doc > [p1, p2] — delete from p1@0 to p2@end (full content of both blocks deleted).
-    // Result: p1 has empty inlineContent (anchor.prefix=[] + focus.suffix=[] = []),
-    //   p2 deleted, parent.lastChildId rewires to p1.
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p2" }),
-        buildBlock({ id: "p1", type: "paragraph", parentId: "doc", nextSiblingId: "p2", inlineContent: inlineContent([text("a")]) }),
-        buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "p1", inlineContent: inlineContent([text("b")]) }),
-      ],
-    });
-    const span = createSpan(createPosition("p1" as BlockId, 0), createPosition("p2" as BlockId, 1));
-    const result = deleteRange(state, span);
-
-    const p1 = getBlock(result.state, "p1" as BlockId);
-    expect(p1?.inlineContent?.items).toEqual([]);
-    expect(p1?.nextSiblingId).toBeNull();
-
-    expect((getBlock(result.state, "p2" as BlockId) !== null)).toBe(false);
-
-    const parent = getBlock(result.state, "doc" as BlockId);
-    expect(parent?.firstChildId).toBe("p1");
-    expect(parent?.lastChildId).toBe("p1");
-
-    expect(new Set(result.dirtyIds)).toEqual(new Set(["p1", "p2", "doc"]));
+  it("deleting both blocks' whole content leaves one empty paragraph (the focus)", () => {
+    const result = deleteRange(flow(["p1", "a"], ["p2", "b"]), createSpan(createPosition("p1" as BlockId, 0), createPosition("p2" as BlockId, 1)));
+    expect(flowShape(result.document, "doc")).toBe('p2:""');
   });
 
-  it("nested: anchor and focus inside a section container; section's lastChildId rewires", () => {
-    // doc > section > [p1, p2] — delete from p1@2 to p2@2.
-    // After: section has [p1] with merged content; doc untouched.
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "section", lastChildId: "section" }),
-        buildBlock({ id: "section", type: "section", parentId: "doc", firstChildId: "p1", lastChildId: "p2" }),
-        buildBlock({ id: "p1", type: "paragraph", parentId: "section", nextSiblingId: "p2", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "p2", type: "paragraph", parentId: "section", prevSiblingId: "p1", inlineContent: inlineContent([text("world")]) }),
-      ],
-    });
-    const span = createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 2));
-    const result = deleteRange(state, span);
-
-    const section = getBlock(result.state, "section" as BlockId);
-    expect(section?.firstChildId).toBe("p1");
-    expect(section?.lastChildId).toBe("p1"); // rewired from p2
-
-    const doc = getBlock(result.state, "doc" as BlockId);
-    expect(doc?.firstChildId).toBe("section");
-    expect(doc?.lastChildId).toBe("section");
-
-    expect((getBlock(result.state, "p2" as BlockId) !== null)).toBe(false);
-
-    expect(new Set(result.dirtyIds)).toEqual(new Set(["p1", "p2", "section"]));
+  it("inside an explicit section: the section's first child becomes the survivor", () => {
+    const document = buildFlowDoc([{ sec: "section", children: [{ p: "p1", t: "hello" }, { p: "p2", t: "world" }] }]);
+    const result = deleteRange(document, createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 2)));
+    expect(getBlock(result.document, "section" as BlockId)?.firstChildId).toBe("p2");
+    expect(getBlock(result.document, "section" as BlockId)?.lastChildId).toBe("p2");
+    expect(getBlock(result.document, "doc" as BlockId)?.firstChildId).toBe("section");
   });
 });
 
-describe("deleteRange — block-level invariants", () => {
-  it("anchor wins type when blocks have different types (cross-block)", () => {
-    // doc > [p (paragraph), h (heading)] — delete from p@2 to h@2.
-    // Result: anchor block keeps its "paragraph" type.
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "h" }),
-        buildBlock({ id: "p", type: "paragraph", parentId: "doc", nextSiblingId: "h", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "h", type: "heading", parentId: "doc", prevSiblingId: "p", inlineContent: inlineContent([text(" world")]) }),
-      ],
-    });
-    const span = createSpan(createPosition("p" as BlockId, 2), createPosition("h" as BlockId, 2));
-    const result = deleteRange(state, span);
-    expect(getBlock(result.state, "p" as BlockId)?.type).toBe("paragraph");
+describe("deleteRange — formatting of the survivor (the span's first paragraph → the survivor; Google Docs / Quill)", () => {
+  it("the anchor keeps content: its type + attrs are written onto the surviving focus", () => {
+    const document = buildFlowDoc([{ p: "p", t: "hello" }, { p: "h", t: " world", type: "heading", attrs: { level: 2 } }]);
+    const result = deleteRange(document, createSpan(createPosition("p" as BlockId, 2), createPosition("h" as BlockId, 2)));
+    expect(getBlock(result.document, "h" as BlockId)?.type).toBe("paragraph");
+    expect(getBlock(result.document, "h" as BlockId)?.attrs).toEqual({});
   });
 
-  it("anchor wins attrs when blocks have different attrs (cross-block)", () => {
-    // doc > [li1 { level: 2 }, li2 { level: 3 }] — delete cross-block.
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "li1", lastChildId: "li2" }),
-        buildBlock({ id: "li1", type: "list-item", attrs: { level: 2 }, parentId: "doc", nextSiblingId: "li2", inlineContent: inlineContent([text("a")]) }),
-        buildBlock({ id: "li2", type: "list-item", attrs: { level: 3 }, parentId: "doc", prevSiblingId: "li1", inlineContent: inlineContent([text("b")]) }),
-      ],
-    });
-    const span = createSpan(createPosition("li1" as BlockId, 0), createPosition("li2" as BlockId, 1));
-    const result = deleteRange(state, span);
-    expect(getBlock(result.state, "li1" as BlockId)?.attrs).toEqual({ level: 2 });
+  it("an anchor left EMPTY still wins unless it is a default paragraph", () => {
+    const document = buildFlowDoc([{ p: "li1", t: "a", type: "list-item", attrs: { level: 2 } }, { p: "li2", t: "b", type: "list-item", attrs: { level: 3 } }]);
+    const result = deleteRange(document, createSpan(createPosition("li1" as BlockId, 0), createPosition("li2" as BlockId, 1)));
+    expect(getBlock(result.document, "li2" as BlockId)?.attrs).toEqual({ level: 2 });
+    const plain = buildFlowDoc([{ p: "a", t: "x" }, { p: "h", t: "yz", type: "heading", attrs: { level: 1 } }]);
+    const r2 = deleteRange(plain, createSpan(createPosition("a" as BlockId, 0), createPosition("h" as BlockId, 1)));
+    expect(getBlock(r2.document, "h" as BlockId)?.type).toBe("heading");
+    expect(getBlock(r2.document, "h" as BlockId)?.attrs).toEqual({ level: 1 });
   });
 
-  it("preserves embed-referenced content blocks (no cascade-delete on focus's content)", () => {
-    // doc > [p1[], p2[embed("footnote", { contentBlockId: "fn-body" })]] + fn-body in embedContents.
-    // Delete from p1@0 to p2@0 — focus's items[0..) keeps the embed; merged into p1.
-    // Result: fn-body must still exist in embedContents.
-    const state = buildState({
+  it("preserves embed-referenced content blocks carried by the surviving focus suffix", () => {
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p2" }),
         buildBlock({ id: "p1", type: "paragraph", parentId: "doc", nextSiblingId: "p2", inlineContent: inlineContent([text("see")]) }),
         buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "p1", inlineContent: inlineContent([embed("footnote-anchor", { contentBlockId: "fn-body" })]) }),
       ],
-      embedContents: [
-        buildBlock({ id: "fn-body", type: "footnote-body", inlineContent: inlineContent([text("footnote text")]) }),
-      ],
+      embedContents: [buildBlock({ id: "fn-body", type: "footnote-body", inlineContent: inlineContent([text("footnote text")]) })],
     });
-    const span = createSpan(createPosition("p1" as BlockId, 0), createPosition("p2" as BlockId, 0));
-    const result = deleteRange(state, span);
-    expect(getEmbedContent(result.state, "fn-body" as BlockId)).not.toBeNull();
-    // p1 absorbed p2's content (embed) since focus.offset=0 → focus.suffix is full focus content.
-    const items = getBlock(result.state, "p1" as BlockId)?.inlineContent?.items;
-    expect(items).toHaveLength(1);
-    expect(items?.[0]).toMatchObject({ kind: "embed", embedType: "footnote-anchor", properties: { contentBlockId: "fn-body" } });
-  });
-
-  it("preserves structural sharing: blocks NOT touched by the operation retain object identity", () => {
-    // doc > [p0, p1, p2, p3] — delete cross-block from p1@2 to p2@2.
-    // p0 is untouched; p3 is touched (prevSiblingId rewires from p2 to p1).
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p0", lastChildId: "p3" }),
-        buildBlock({ id: "p0", type: "paragraph", parentId: "doc", nextSiblingId: "p1", inlineContent: inlineContent([text("zero")]) }),
-        buildBlock({ id: "p1", type: "paragraph", parentId: "doc", prevSiblingId: "p0", nextSiblingId: "p2", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "p1", nextSiblingId: "p3", inlineContent: inlineContent([text("world")]) }),
-        buildBlock({ id: "p3", type: "paragraph", parentId: "doc", prevSiblingId: "p2", inlineContent: inlineContent([text("end")]) }),
-      ],
-    });
-    const beforeP0 = getBlock(state, "p0" as BlockId);
-    const result = deleteRange(state, createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 2)));
-    expect(getBlock(result.state, "p0" as BlockId)).toBe(beforeP0);
+    const result = deleteRange(document, createSpan(createPosition("p1" as BlockId, 0), createPosition("p2" as BlockId, 0)));
+    expect(getEmbedContent(result.document, "fn-body" as BlockId)).not.toBeNull();
+    expect(getBlock(result.document, "p2" as BlockId)?.inlineContent?.items).toMatchObject([{ kind: "embed", embedType: "footnote-anchor", properties: { contentBlockId: "fn-body" } }]);
   });
 
   it("does not mutate the original state", () => {
-    const state = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p2" }),
-        buildBlock({ id: "p1", type: "paragraph", parentId: "doc", nextSiblingId: "p2", inlineContent: inlineContent([text("hello")]) }),
-        buildBlock({ id: "p2", type: "paragraph", parentId: "doc", prevSiblingId: "p1", inlineContent: inlineContent([text(" world")]) }),
-      ],
-    });
-    const result = deleteRange(state, createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 3)));
-
-    expect(result.state).not.toBe(state);
-    // Original state still has p2.
-    expect((getBlock(state, "p2" as BlockId) !== null)).toBe(true);
-    expect(getBlock(state, "p1" as BlockId)?.nextSiblingId).toBe("p2");
+    const document = buildFlowDoc([{ p: "p1", t: "hello" }, { p: "p2", t: " world" }]);
+    const before = getBlock(document, "p1" as BlockId);
+    const result = deleteRange(document, createSpan(createPosition("p1" as BlockId, 2), createPosition("p2" as BlockId, 3)));
+    expect(result.document).not.toBe(document);
+    expect(getBlock(document, "p1" as BlockId)).toBe(before);
+    expect(before?.nextSiblingId).toBe("p2");
   });
 });
 
@@ -418,7 +260,7 @@ describe("deleteRange — cascade-delete embed-content references in the DELETED
   it("same-block: deleting a span that covers an embed cascade-deletes its fn-body", () => {
     // p[text("a"), embed("fn-anchor", { contentBlockId: "fn-body" }), text("b")]
     // Delete [1, 2) — drops the embed; fn-body must be removed from embedContents.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -437,12 +279,12 @@ describe("deleteRange — cascade-delete embed-content references in the DELETED
         buildBlock({ id: "fn-body", type: "fn-body", inlineContent: inlineContent([text("note")]) }),
       ],
     });
-    expect(getEmbedContent(state, "fn-body" as BlockId)).not.toBeNull();
+    expect(getEmbedContent(document, "fn-body" as BlockId)).not.toBeNull();
 
     const span = createSpan(createPosition("p" as BlockId, 1), createPosition("p" as BlockId, 2));
-    const result = deleteRange(state, span);
+    const result = deleteRange(document, span);
 
-    expect(getEmbedContent(result.state, "fn-body" as BlockId)).toBeNull();
+    expect(getEmbedContent(result.document, "fn-body" as BlockId)).toBeNull();
     expect(result.dirtyIds.has("fn-body" as BlockId)).toBe(true);
   });
 
@@ -450,7 +292,7 @@ describe("deleteRange — cascade-delete embed-content references in the DELETED
     // p[embed("fn-anchor", { contentBlockId: "outer" })]
     // outer body contains another embed → "inner"
     // Delete the whole inline content → both outer and inner must cascade.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -476,10 +318,10 @@ describe("deleteRange — cascade-delete embed-content references in the DELETED
     });
 
     const span = createSpan(createPosition("p" as BlockId, 0), createPosition("p" as BlockId, 1));
-    const result = deleteRange(state, span);
+    const result = deleteRange(document, span);
 
-    expect(getEmbedContent(result.state, "outer" as BlockId)).toBeNull();
-    expect(getEmbedContent(result.state, "inner" as BlockId)).toBeNull();
+    expect(getEmbedContent(result.document, "outer" as BlockId)).toBeNull();
+    expect(getEmbedContent(result.document, "inner" as BlockId)).toBeNull();
     expect(result.dirtyIds.has("outer" as BlockId)).toBe(true);
     expect(result.dirtyIds.has("inner" as BlockId)).toBe(true);
   });
@@ -494,7 +336,7 @@ describe("deleteRange — cascade-delete embed-content references in the DELETED
     //   - focus (p3) prefix items[..1] → embed referencing fn-c
     // The transferred suffix from focus is items[1..] → text("y").
     // All three referenced fn-bodies must be removed.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p3" }),
@@ -535,11 +377,11 @@ describe("deleteRange — cascade-delete embed-content references in the DELETED
     });
 
     const span = createSpan(createPosition("p1" as BlockId, 1), createPosition("p3" as BlockId, 1));
-    const result = deleteRange(state, span);
+    const result = deleteRange(document, span);
 
-    expect(getEmbedContent(result.state, "fn-a" as BlockId)).toBeNull();
-    expect(getEmbedContent(result.state, "fn-b" as BlockId)).toBeNull();
-    expect(getEmbedContent(result.state, "fn-c" as BlockId)).toBeNull();
+    expect(getEmbedContent(result.document, "fn-a" as BlockId)).toBeNull();
+    expect(getEmbedContent(result.document, "fn-b" as BlockId)).toBeNull();
+    expect(getEmbedContent(result.document, "fn-c" as BlockId)).toBeNull();
     expect(result.dirtyIds.has("fn-a" as BlockId)).toBe(true);
     expect(result.dirtyIds.has("fn-b" as BlockId)).toBe(true);
     expect(result.dirtyIds.has("fn-c" as BlockId)).toBe(true);
@@ -553,7 +395,7 @@ describe("deleteRange — cascade-delete embed-content references in the DELETED
     //   p2 prefix items[..1] = embed referencing "drop".
     // Transferred suffix from p2 = items[1..] = embed referencing "keep".
     // Result: "drop" must be cascade-deleted, "keep" must NOT.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p2" }),
@@ -582,17 +424,17 @@ describe("deleteRange — cascade-delete embed-content references in the DELETED
     });
 
     const span = createSpan(createPosition("p1" as BlockId, 1), createPosition("p2" as BlockId, 1));
-    const result = deleteRange(state, span);
+    const result = deleteRange(document, span);
 
-    expect(getEmbedContent(result.state, "drop" as BlockId)).toBeNull();
-    expect(getEmbedContent(result.state, "keep" as BlockId)).not.toBeNull();
+    expect(getEmbedContent(result.document, "drop" as BlockId)).toBeNull();
+    expect(getEmbedContent(result.document, "keep" as BlockId)).not.toBeNull();
     expect(result.dirtyIds.has("drop" as BlockId)).toBe(true);
   });
 });
 
 describe("deleteRange — edge offsets and special cases", () => {
   it("collapsed span (anchor === focus) is a no-op (returns same state, empty dirtyIds)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -600,58 +442,58 @@ describe("deleteRange — edge offsets and special cases", () => {
       ],
     });
     const pos = createPosition("p" as BlockId, 2);
-    const result = deleteRange(state, createSpan(pos, pos));
-    expect(result.state).toBe(state);
+    const result = deleteRange(document, createSpan(pos, pos));
+    expect(result.document).toBe(document);
     expect([...result.dirtyIds]).toEqual([]);
   });
 
   it("same-block delete with anchor.offset === 0 (delete from start)", () => {
     // [text("hello")] — delete [0, 3) — keeps "lo".
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
         buildBlock({ id: "p", type: "paragraph", parentId: "doc", inlineContent: inlineContent([text("hello")]) }),
       ],
     });
-    const result = deleteRange(state, createSpan(createPosition("p" as BlockId, 0), createPosition("p" as BlockId, 3)));
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, createSpan(createPosition("p" as BlockId, 0), createPosition("p" as BlockId, 3)));
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toHaveLength(1);
     expect(items?.[0]).toMatchObject({ text: "lo" });
   });
 
   it("same-block delete with focus.offset === inlineContentLength (delete to end)", () => {
     // [text("hello")] — delete [2, 5) — keeps "he".
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
         buildBlock({ id: "p", type: "paragraph", parentId: "doc", inlineContent: inlineContent([text("hello")]) }),
       ],
     });
-    const result = deleteRange(state, createSpan(createPosition("p" as BlockId, 2), createPosition("p" as BlockId, 5)));
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, createSpan(createPosition("p" as BlockId, 2), createPosition("p" as BlockId, 5)));
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toHaveLength(1);
     expect(items?.[0]).toMatchObject({ text: "he" });
   });
 
   it("same-block delete spanning [0, inlineContentLength] (delete entire block content)", () => {
     // [text("hello")] — delete [0, 5) — keeps nothing.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
         buildBlock({ id: "p", type: "paragraph", parentId: "doc", inlineContent: inlineContent([text("hello")]) }),
       ],
     });
-    const result = deleteRange(state, createSpan(createPosition("p" as BlockId, 0), createPosition("p" as BlockId, 5)));
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, createSpan(createPosition("p" as BlockId, 0), createPosition("p" as BlockId, 5)));
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toEqual([]);
   });
 
   it("reverse-order span normalizes correctly (focus before anchor in doc order)", () => {
     // Delete from p@7 to p@3 — same as [3, 7) after normalization.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -659,8 +501,8 @@ describe("deleteRange — edge offsets and special cases", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 7), createPosition("p" as BlockId, 3));
-    const result = deleteRange(state, span);
-    const items = getBlock(result.state, "p" as BlockId)?.inlineContent?.items;
+    const result = deleteRange(document, span);
+    const items = getBlock(result.document, "p" as BlockId)?.inlineContent?.items;
     expect(items).toHaveLength(1);
     expect(items?.[0]).toMatchObject({ text: "helorld" });
   });
@@ -668,7 +510,7 @@ describe("deleteRange — edge offsets and special cases", () => {
 
 describe("deleteRange — error cases", () => {
   it("throws when the anchor block does not exist (cross-block)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -676,11 +518,11 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("missing" as BlockId, 0), createPosition("p" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/anchor block ".+" not found/);
+    expect(() => deleteRange(document, span)).toThrow(/anchor block ".+" not found/);
   });
 
   it("throws when the focus block does not exist (cross-block)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -688,11 +530,11 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 0), createPosition("missing" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/focus block ".+" not found/);
+    expect(() => deleteRange(document, span)).toThrow(/focus block ".+" not found/);
   });
 
   it("throws when the same-block target does not exist", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -701,11 +543,11 @@ describe("deleteRange — error cases", () => {
     });
     const span = createSpan(createPosition("missing" as BlockId, 0), createPosition("missing" as BlockId, 1));
     // Same blockId on both endpoints → same-block branch → throws "block not found"
-    expect(() => deleteRange(state, span)).toThrow(/block ".+" not found/);
+    expect(() => deleteRange(document, span)).toThrow(/block ".+" not found/);
   });
 
   it("throws when an endpoint references a container block (firstChildId set)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "s", lastChildId: "p" }),
@@ -715,12 +557,12 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("s" as BlockId, 0), createPosition("p" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/anchor block ".+" is a container/);
+    expect(() => deleteRange(document, span)).toThrow(/anchor block ".+" is a container/);
   });
 
   it("throws when an endpoint has null inlineContent (independent of firstChildId)", () => {
     // Pin the inlineContent === null arm of the container guard.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "s", lastChildId: "p" }),
@@ -729,11 +571,11 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("s" as BlockId, 0), createPosition("p" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/anchor block ".+" is a container/);
+    expect(() => deleteRange(document, span)).toThrow(/anchor block ".+" is a container/);
   });
 
   it("throws when the focus block is a container (firstChildId set)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "s" }),
@@ -743,25 +585,27 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 0), createPosition("s" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/focus block ".+" is a container/);
+    expect(() => deleteRange(document, span)).toThrow(/focus block ".+" is a container/);
   });
 
-  it("throws when the focus block has null inlineContent (independent of firstChildId)", () => {
-    const state = buildState({
+  it("an OBJECT focus covers its whole block at offset 0 (removed, no join); any other offset is out of range", () => {
+    const state = (): Document => buildDocument({
       rootId: "doc",
       blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "s" }),
+        buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "q" }),
         buildBlock({ id: "p", type: "paragraph", parentId: "doc", nextSiblingId: "s", inlineContent: inlineContent([text("hi")]) }),
-        buildBlock({ id: "s", type: "section", parentId: "doc", prevSiblingId: "p" }),
+        buildBlock({ id: "s", type: "horizontal-line", parentId: "doc", prevSiblingId: "p", nextSiblingId: "q" }),
+        buildBlock({ id: "q", type: "paragraph", parentId: "doc", prevSiblingId: "s", inlineContent: inlineContent([text("yo")]) }),
       ],
     });
-    const span = createSpan(createPosition("p" as BlockId, 0), createPosition("s" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/focus block ".+" is a container/);
+    expect(() => deleteRange(state(), createSpan(createPosition("p" as BlockId, 0), createPosition("s" as BlockId, 1)))).toThrow(/focus offset 1 out of range/);
+    const result = deleteRange(state(), createSpan(createPosition("p" as BlockId, 1), createPosition("s" as BlockId, 0)));
+    expect(flowShape(result.document, "doc")).toBe('p:"h" q:"yo"');
   });
 
   it("throws when the cross-block span has different parents (cross-parent not supported)", () => {
     // doc > [section1[p_a], section2[p_b]] — span across sections.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "section1", lastChildId: "section2" }),
@@ -772,7 +616,7 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("p_a" as BlockId, 0), createPosition("p_b" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/cross-parent spans are not supported/);
+    expect(() => deleteRange(document, span)).toThrow(/cross-parent spans are not supported/);
   });
 
   it("throws when the cross-block span endpoints are in different selection contexts", () => {
@@ -785,22 +629,23 @@ describe("deleteRange — error cases", () => {
     // normalization. (Before T7c the same intent was caught earlier by the
     // getBlock-only existence guard's "focus block not found"; both errors express
     // the same invariant — refuse cross-tree spans — only the guard site differs.)
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
         buildBlock({ id: "p", type: "paragraph", parentId: "doc", inlineContent: inlineContent([text("hi")]) }),
       ],
       embedContents: [
-        buildBlock({ id: "fn", type: "footnote-body", inlineContent: inlineContent([text("footnote")]) }),
+        buildBlock({ id: "fn", type: "footnote-body", firstChildId: "fnp", lastChildId: "fnp" }),
+        buildBlock({ id: "fnp", type: "paragraph", parentId: "fn", inlineContent: inlineContent([text("footnote")]) }),
       ],
     });
-    const span = createSpan(createPosition("p" as BlockId, 0), createPosition("fn" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/have no common ancestor/);
+    const span = createSpan(createPosition("p" as BlockId, 0), createPosition("fnp" as BlockId, 1));
+    expect(() => deleteRange(document, span)).toThrow(/have no common ancestor/);
   });
 
   it("throws when anchor offset is negative (same-block)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -808,11 +653,11 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, -1), createPosition("p" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/out of range/);
+    expect(() => deleteRange(document, span)).toThrow(/out of range/);
   });
 
   it("throws when focus offset exceeds inlineContentLength (same-block)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -820,11 +665,11 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 0), createPosition("p" as BlockId, 999));
-    expect(() => deleteRange(state, span)).toThrow(/out of range/);
+    expect(() => deleteRange(document, span)).toThrow(/out of range/);
   });
 
   it("throws when anchor offset exceeds inlineContentLength (cross-block)", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p2" }),
@@ -833,13 +678,13 @@ describe("deleteRange — error cases", () => {
       ],
     });
     const span = createSpan(createPosition("p1" as BlockId, 999), createPosition("p2" as BlockId, 1));
-    expect(() => deleteRange(state, span)).toThrow(/out of range/);
+    expect(() => deleteRange(document, span)).toThrow(/out of range/);
   });
 });
 
 describe("deleteRangeInTx — transaction guard", () => {
   it("throws when called outside any Y.Doc transaction", () => {
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -852,11 +697,27 @@ describe("deleteRangeInTx — transaction guard", () => {
       ],
     });
     const span = createSpan(createPosition("p" as BlockId, 0), createPosition("p" as BlockId, 5));
-    const plan = planDeleteRange(state, span);
+    const plan = planDeleteRange(document, span);
     expect(plan).not.toBeNull();
     if (plan === null) return;
-    expect(() => deleteRangeInTx(state[STATE_INTERNAL].doc, plan)).toThrow(
+    expect(() => deleteRangeInTx(document[DOCUMENT_INTERNAL].doc, plan)).toThrow(
       /deleteRange: must be called inside Y\.Doc\.transact/,
     );
+  });
+});
+
+describe("deleteRange — cross-block focus inside a surrogate pair", () => {
+  it("snaps the focus OUT once: the moved suffix starts after the whole cluster", () => {
+    const document = buildDocument({
+      rootId: "doc",
+      blocks: [
+        buildBlock({ id: "doc", type: "document", firstChildId: "b1", lastChildId: "b2" }),
+        buildBlock({ id: "b1", type: "paragraph", parentId: "doc", nextSiblingId: "b2", inlineContent: inlineContent([text("ab")]) }),
+        buildBlock({ id: "b2", type: "paragraph", parentId: "doc", prevSiblingId: "b1", inlineContent: inlineContent([text("😀cd")]) }),
+      ],
+    });
+    const span = createSpan(createPosition("b1" as BlockId, 1), createPosition("b2" as BlockId, 1));
+    const result = deleteRange(document, span);
+    expect(getBlock(result.document, "b2" as BlockId)?.inlineContent?.items).toMatchObject([{ text: "acd" }]);
   });
 });

@@ -148,6 +148,14 @@ web.Element _buildElement(AccessibilityNode node, web.Document document) {
   return element;
 }
 
+/// Build the DOM element for one [AccessibilityTextRun] (the run wrapper
+/// carrying `data-offset-start` / `data-offset-end`). Port of TS
+/// `buildRunElement`; the incremental reconciler rebuilds a reused block's
+/// runs through it.
+web.Element buildAccessibilityRunElement(
+        AccessibilityTextRun run, web.Document document) =>
+    _buildRun(run, document);
+
 web.Element _buildRun(AccessibilityTextRun run, web.Document document) {
   final web.Element wrapper;
   if (run.imageAlt != null) {

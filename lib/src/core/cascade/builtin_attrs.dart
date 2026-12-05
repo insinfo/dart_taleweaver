@@ -99,6 +99,9 @@ class StrikethroughInterpreter extends AttrInterpreter {
 class LinkInterpreter extends AttrInterpreter {
   @override
   String get attrKey => 'link';
+  // Typing at a link's edge does not extend the link.
+  @override
+  MarkSpec? get mark => const MarkSpec(inclusive: false);
   @override
   Style toStyle(dynamic value, [CascadeContext? ctx]) => (value is String)
       ? const Style(color: '#1a73e8', underline: true)

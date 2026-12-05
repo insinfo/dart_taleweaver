@@ -1,9 +1,11 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
 import { iterateSpan, findItemAtOffset } from "../../state";
-import type { State, Span } from "../../state";
+import type { Document, Span } from "../../state";
 import { isCollapsed } from "../../cursor/selection";
-import { applyAttrsOrSuggest } from "./suggestion-mode";
-import { rebuildTrees } from "./helpers";
+import { applyAttrsOrSuggest } from "./helpers/apply-attrs-or-suggest";
+import { storeTypingAttrs, getTypingAttrs } from "../typing-attrs";
+import type { Edit } from "../edit";
+import type { ActionOf } from "../editor-action";
 
 const STYLE_KEYS: Record<"bold" | "italic" | "underline" | "strikethrough", string> = {
   bold: "bold",
@@ -20,12 +22,12 @@ const STYLE_KEYS: Record<"bold" | "italic" | "underline" | "strikethrough", stri
  * the attr nor blocked from contributing if they do.
  */
 function selectionAllHaveAttr(
-  state: State,
+  document: Document,
   span: Span,
   attrKey: string,
 ): boolean {
   let sawText = false;
-  for (const seg of iterateSpan(state, span)) {
+  for (const seg of iterateSpan(document, span)) {
     const content = seg.block.inlineContent;
     if (content === null) continue;
     // Skip directly to the first item containing rangeStart; iterate
@@ -56,21 +58,22 @@ function selectionAllHaveAttr(
   return sawText;
 }
 
-export function handleToggleStyle(
-  editor: EditorState,
-  style: "bold" | "italic" | "underline" | "strikethrough",
-  config: EditorConfig,
-): EditorState {
+export function handleToggleStyle(editor: Editor, { style }: ActionOf<"TOGGLE_STYLE">): Edit | null {
   const { selection } = editor;
-  if (isCollapsed(selection)) return editor;
-
   const attrKey = STYLE_KEYS[style];
-  const all = selectionAllHaveAttr(editor.state, selection, attrKey);
+  // Collapsed caret: toggle the style for the next typed text (typing attrs),
+  // relative to what that text would otherwise get.
+  if (isCollapsed(selection)) {
+    const on = Boolean(getTypingAttrs(editor)[attrKey]);
+    return storeTypingAttrs(editor, { [attrKey]: on ? undefined : true });
+  }
+
+  const all = selectionAllHaveAttr(editor.document, selection, attrKey);
   // When all items have the attr → toggle OFF (remove). Else toggle ON.
   const incoming = all ? { [attrKey]: undefined } : { [attrKey]: true };
-  const result = applyAttrsOrSuggest(editor.state, selection, incoming, config);
-  if (result.state === editor.state) {
-    return editor;
+  const result = applyAttrsOrSuggest(editor, selection, incoming);
+  if (result.document === editor.document) {
+    return null;
   }
 
   // An attr-only edit shifts no offsets (no block-tree restructure, no item-
@@ -80,14 +83,5 @@ export function handleToggleStyle(
   // drag-selection stays backward — Google-Docs parity). Normalizing via
   // spanStart/spanEnd would silently flip a backward selection to forward, so a
   // following Shift+Arrow would extend from the wrong end.
-  editor.history.commit(result, {
-    before: selection,
-    after: selection,
-  });
-  return rebuildTrees(
-    { ...editor, state: result.state, selection },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  return { change: result };
 }

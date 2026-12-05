@@ -1,15 +1,23 @@
 /// State — the opaque document-state container.
 ///
-/// Port of `state.ts`. Replaces the Yjs-backed State with a TwDoc-backed
-/// implementation.
+/// Port of `document.ts` / `state.ts`. Backed by [TwDoc] with a layered overlay
+/// [SnapshotCache] so superseded [State] handles keep their pre-mutation view.
 library;
 
+import 'attrs.dart';
 import 'block.dart';
 import 'block_id.dart';
 import 'block_schema.dart';
+import 'break_tags.dart';
 import 'inline_content.dart';
 import 'snapshot.dart';
 import 'tw_doc.dart';
+
+/// Maximum overlay chain depth before [applyOperation] / [freshDocument] compacts.
+const int _chainDepthCompactThreshold = 64;
+
+/// Upstream alias: `Document` is `State`.
+typedef Document = State;
 
 // ---------------------------------------------------------------------------
 // State
@@ -27,11 +35,11 @@ class State {
   /// Internal: the underlying document data store.
   final TwDoc doc;
 
-  /// Internal: per-State snapshot cache.
+  /// Internal: per-State layered snapshot cache.
   final SnapshotCache _snapshotCache;
 
   State._({required this.rootId, required this.doc, SnapshotCache? cache})
-      : _snapshotCache = cache ?? SnapshotCache();
+      : _snapshotCache = cache ?? createSnapshotCache();
 
   /// Access the snapshot cache (for internal use by state-layer code).
   SnapshotCache get snapshotCache => _snapshotCache;
@@ -44,21 +52,21 @@ class State {
 /// Create a new [State] with the given [rootId] and optional [doc].
 State createState({required BlockId rootId, TwDoc? doc}) {
   final d = doc ?? TwDoc.create(rootId: rootId);
-  // Ensure meta.rootId is set.
   if (d.meta['rootId'] == null) {
     d.meta['rootId'] = rootId.value;
   }
   return State._(rootId: rootId, doc: d);
 }
 
+/// Upstream alias for [createState].
+Document createDocument({required BlockId rootId, TwDoc? doc}) =>
+    createState(rootId: rootId, doc: doc);
+
 // ---------------------------------------------------------------------------
 // Snapshot accessors
 // ---------------------------------------------------------------------------
 
 /// Read a frozen [Block] snapshot from the main tree by id.
-///
-/// Returns null for unknown ids. Subsequent reads with no intervening
-/// mutation return the same reference (cache hit).
 Block? getBlock(State state, BlockId id) {
   return getBlockSnapshot(state.doc, id, state.snapshotCache);
 }
@@ -73,10 +81,13 @@ Block? getTemplateContent(State state, BlockId id) {
   return getTemplateContentSnapshot(state.doc, id, state.snapshotCache);
 }
 
+/// Cache-only block read across all three trees. Safe on a superseded [State]
+/// whose [TwDoc] has since been mutated.
+Block? peekBlock(State state, BlockId id) {
+  return peekSnapshot(state.snapshotCache, id);
+}
+
 /// Resolve a block by searching all three trees (main, embed, template).
-///
-/// Returns a [ResolvedBlock] with the block and its owning tree kind,
-/// or null if not found in any tree.
 ResolvedBlock? resolveBlock(State state, BlockId id) {
   final main = getBlock(state, id);
   if (main != null) return ResolvedBlock(main, ResolvedBlockKind.main);
@@ -89,14 +100,34 @@ ResolvedBlock? resolveBlock(State state, BlockId id) {
   return null;
 }
 
-/// Get the set of embed content root IDs.
+/// Get the set of embed content ROOT IDs (`parentId == null`).
 Set<BlockId> getEmbedContentIds(State state) {
-  return state.doc.embedContents.keys.map(BlockId.new).toSet();
+  final out = <BlockId>{};
+  for (final entry in state.doc.embedContents.entries) {
+    if (entry.value[BlockFields.parentId] == null) {
+      out.add(BlockId(entry.key));
+    }
+  }
+  return out;
 }
 
-/// Get the set of template content root IDs.
+/// True iff the document currently holds at least one footnote (embed-content root).
+bool docHasFootnotes(State state) {
+  for (final map in state.doc.embedContents.values) {
+    if (map[BlockFields.parentId] == null) return true;
+  }
+  return false;
+}
+
+/// Get the set of template content ROOT IDs (`parentId == null`).
 Set<BlockId> getTemplateContentIds(State state) {
-  return state.doc.templateContents.keys.map(BlockId.new).toSet();
+  final out = <BlockId>{};
+  for (final entry in state.doc.templateContents.entries) {
+    if (entry.value[BlockFields.parentId] == null) {
+      out.add(BlockId(entry.key));
+    }
+  }
+  return out;
 }
 
 /// Total count of blocks across all trees (for cycle detection bounds).
@@ -131,12 +162,16 @@ class OperationResult {
   final Set<BlockId> dirtyIds;
 
   const OperationResult({required this.state, required this.dirtyIds});
+
+  /// Upstream alias for [state].
+  Document get document => state;
 }
 
 /// Apply a mutation function within a transaction on [state].
 ///
-/// Returns a new [OperationResult] with a fresh state (invalidated cache)
-/// and the set of block IDs that were dirtied by the mutation.
+/// Returns a new [OperationResult] with an overlay [SnapshotCache] so [state]'s
+/// cache is never mutated in-place (preserving view stability for superseded
+/// handles). Compacts the overlay chain at depth [_chainDepthCompactThreshold].
 OperationResult applyOperation(
   State state,
   void Function(TwDoc doc) mutationFn, {
@@ -160,16 +195,30 @@ OperationResult applyOperation(
     return OperationResult(state: state, dirtyIds: dirtyIds);
   }
 
-  state.snapshotCache.invalidate(dirtyIds.map((id) => id.value).toSet());
-  return OperationResult(state: freshState(state), dirtyIds: dirtyIds);
+  return OperationResult(
+    state: freshDocument(state, dirtyIds),
+    dirtyIds: dirtyIds,
+  );
 }
 
-/// Create a fresh [State] from the same doc but with a new snapshot cache.
-///
-/// Used after mutations to ensure reads go through fresh snapshots.
-State freshState(State state) {
+/// Mint a [Document] referencing the same [TwDoc] with an overlay cache
+/// invalidating [dirtyIds] (or compacted when chain depth reaches threshold).
+Document freshDocument(State state, Set<BlockId> dirtyIds) {
+  final newCache =
+      chainDepth(state.snapshotCache) >= _chainDepthCompactThreshold
+          ? compactCache(state.snapshotCache, dirtyIds)
+          : createOverlayCache(state.snapshotCache, dirtyIds);
+  return State._(rootId: state.rootId, doc: state.doc, cache: newCache);
+}
+
+/// Mint a fresh [Document] referencing the same [TwDoc] with a completely empty
+/// snapshot cache (escape hatch when no dirty set was captured).
+Document freshDocumentFromDoc(State state) {
   return State._(rootId: state.rootId, doc: state.doc);
 }
+
+/// Create a fresh [State] from the same doc with an empty snapshot cache.
+State freshState(State state) => freshDocumentFromDoc(state);
 
 // ---------------------------------------------------------------------------
 // Block writing helpers (used by Layer 3 ops)
@@ -187,6 +236,8 @@ void writeBlock(
   BlockId? firstChildId,
   BlockId? lastChildId,
   InlineContent? inlineContent,
+  BreakSuggestion? breakSuggestion,
+  ReadonlyAttrs? markAttrs,
 }) {
   doc.setBlockMap(id.value, {
     BlockFields.type: type,
@@ -197,6 +248,10 @@ void writeBlock(
     if (firstChildId != null) BlockFields.firstChildId: firstChildId.value,
     if (lastChildId != null) BlockFields.lastChildId: lastChildId.value,
     if (inlineContent != null) BlockFields.inlineContent: inlineContent,
+    if (breakSuggestion != null && !breakSuggestion.isEmpty)
+      BlockFields.breakSuggestion: breakSuggestion,
+    if (markAttrs != null && markAttrs.isNotEmpty)
+      BlockFields.markAttrs: Map<String, dynamic>.of(markAttrs),
   });
 }
 
@@ -222,7 +277,6 @@ State createEmptyDocument({IdAllocator? allocator}) {
 
   final doc = TwDoc.create(rootId: rootId);
 
-  // Create root document block.
   doc.setBlockMap(rootId.value, {
     BlockFields.type: 'document',
     BlockFields.attrs: <String, dynamic>{},
@@ -230,7 +284,6 @@ State createEmptyDocument({IdAllocator? allocator}) {
     BlockFields.lastChildId: paraId.value,
   });
 
-  // Create empty paragraph.
   doc.setBlockMap(paraId.value, {
     BlockFields.type: 'paragraph',
     BlockFields.attrs: <String, dynamic>{},

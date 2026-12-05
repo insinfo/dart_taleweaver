@@ -1,6 +1,9 @@
 /// Comment models.
 library;
 
+import 'block_position.dart';
+import 'document_order.dart';
+import 'inline_content.dart';
 import 'state.dart';
 import 'tw_doc.dart';
 
@@ -90,6 +93,63 @@ List<CommentRecord> getComments(State state) {
           .toList(),
       resolved: entry.value['resolved'],
     ));
+  }
+  return out;
+}
+
+/// Scanned anchored range of a comment.
+class CommentRange {
+  final Position start;
+  final Position end;
+  final bool orphaned;
+
+  const CommentRange({
+    required this.start,
+    required this.end,
+    this.orphaned = false,
+  });
+}
+
+/// Scan all trees once to resolve every comment's start/end marker range.
+Map<CommentId, CommentRange> buildCommentRangeIndex(Document document) {
+  final starts = <String, Position>{};
+  final ends = <String, Position>{};
+
+  for (final block in iterateAllBlocksInDocumentOrder(document)) {
+    final content = block.inlineContent;
+    if (content == null) continue;
+    var offset = 0;
+    for (final item in content.items) {
+      if (item is EmbedItem) {
+        final cid = item.properties['commentId'];
+        if (cid is String) {
+          if (item.embedType == commentStartEmbedType) {
+            starts.putIfAbsent(
+                cid, () => Position(blockId: block.id, offset: offset + 1));
+          } else if (item.embedType == commentEndEmbedType) {
+            ends.putIfAbsent(
+                cid, () => Position(blockId: block.id, offset: offset));
+          }
+        }
+        offset += 1;
+      } else if (item is TextItem) {
+        offset += item.text.length;
+      }
+    }
+  }
+
+  final out = <CommentId, CommentRange>{};
+  final allIds = {...starts.keys, ...ends.keys};
+  for (final id in allIds) {
+    final s = starts[id];
+    final e = ends[id];
+    if (s != null && e != null) {
+      out[CommentId(id)] = CommentRange(start: s, end: e);
+    } else if (s != null) {
+      out[CommentId(id)] = CommentRange(start: s, end: s, orphaned: true);
+    } else if (e != null) {
+      out[CommentId(id)] = CommentRange(start: e, end: e, orphaned: true);
+    }
   }
   return out;
 }

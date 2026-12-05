@@ -1,6 +1,7 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
 import { getBlock, setListRestart } from "../../state";
-import { rebuildTrees } from "./helpers";
+import type { ActionOf } from "../editor-action";
 
 /**
  * SET_LIST_RESTART — set or clear the focused list-item's per-item counter
@@ -16,26 +17,16 @@ import { rebuildTrees } from "./helpers";
  * collector drives), so no extra dirty ids are needed here.
  */
 export function handleSetListRestart(
-  editor: EditorState,
-  value: number | null,
-  config: EditorConfig,
-): EditorState {
+  editor: Editor,
+  { value }: ActionOf<"SET_LIST_RESTART">,
+): Edit | null {
   const blockId = editor.selection.focus.blockId;
-  const block = getBlock(editor.state, blockId);
-  if (block === null || block.type !== "list-item") return editor;
+  const block = getBlock(editor.document, blockId);
+  if (block === null || block.type !== "list-item") return null;
 
   // `null` clears the override; `mergeAttrs` deletes the key on `undefined`.
-  const result = setListRestart(editor.state, blockId, value ?? undefined);
-  if (result.state === editor.state) return editor;
+  const result = setListRestart(editor.document, blockId, value ?? undefined);
+  if (result.document === editor.document) return null;
 
-  editor.history.commit(
-    { state: result.state, dirtyIds: result.dirtyIds },
-    { before: editor.selection, after: editor.selection },
-  );
-  return rebuildTrees(
-    { ...editor, state: result.state },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  return { change: { document: result.document, dirtyIds: result.dirtyIds } };
 }

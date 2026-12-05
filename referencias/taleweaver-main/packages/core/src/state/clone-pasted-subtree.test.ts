@@ -1,9 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { clonePastedSubtree } from "./clone-pasted-subtree";
-import { buildBlock, buildState, text, embed, inlineContent } from "../test-utils/state-builders";
+import { TEST_RESOLVER, testContainer, buildBlock, buildDocument, text, embed, inlineContent } from "../test-utils/document-builders";
 import { createTestAllocator, type BlockId } from "./block-id";
-import { getBlock } from "./state";
+import { getBlock, type Document } from "./document";
 import type { Block } from "./block";
+
+// Host container types the default registry lacks (file-local registry instance).
+TEST_RESOLVER.register(testContainer("blockquote"));
 
 function nth<T>(arr: readonly T[], i: number, what = "element"): T {
   const v = arr[i];
@@ -11,12 +14,22 @@ function nth<T>(arr: readonly T[], i: number, what = "element"): T {
   return v;
 }
 
+/**
+ * The first inline item of a cloned body's first paragraph. A body root is a flow
+ * holder: inline content given on a leaf body fixture reads as its implicit leading
+ * paragraph (`${body}#i`), so each such body clones as body + paragraph.
+ */
+function bodyFirstItem(embedContents: ReadonlyMap<BlockId, Block>, bodyId: BlockId) {
+  const first = embedContents.get(bodyId)?.firstChildId;
+  return first === null || first === undefined ? undefined : embedContents.get(first)?.inlineContent?.items[0];
+}
+
 describe("clonePastedSubtree — basic single-leaf clone", () => {
   // Source: doc > [p("hello world")]. Clone the paragraph alone.
   // Expected: cloned root has new id from allocator; type/attrs/content preserved;
   // parentId/sibling pointers all null on the clone.
   it("clones a single leaf block with text content", () => {
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -30,7 +43,7 @@ describe("clonePastedSubtree — basic single-leaf clone", () => {
       ],
     });
     const allocator = createTestAllocator("clone");
-    const result = clonePastedSubtree(sourceState, "p" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p" as BlockId, allocator);
 
     // The cloned root has the first allocator-produced id.
     expect(result.rootId).toBe("clone-0");
@@ -56,7 +69,7 @@ describe("clonePastedSubtree — basic single-leaf clone", () => {
 describe("clonePastedSubtree — tree shapes", () => {
   it("clones a parent with two children, mapping all internal refs", () => {
     // Source: section > [p1, p2]. Clone the section.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "section", lastChildId: "section" }),
@@ -66,7 +79,7 @@ describe("clonePastedSubtree — tree shapes", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "section" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "section" as BlockId, allocator);
 
     // 3 blocks cloned: section + p1 + p2. doc is NOT included (it's outside the subtree).
     expect(result.blocks.size).toBe(3);
@@ -100,30 +113,31 @@ describe("clonePastedSubtree — tree shapes", () => {
   });
 
   it("clones a deeply nested tree (3+ levels)", () => {
-    // Source: doc > section > table > [item1, item2]. Clone the section.
+    // Source: doc > section > blockquote > [item1, item2]. Clone the section.
     // (A generic CONTAINER nesting test — `clonePastedSubtree` is pure
     // structural copy and does not validate component kinds.)
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "section", lastChildId: "section" }),
         buildBlock({ id: "section", type: "section", parentId: "doc", firstChildId: "table", lastChildId: "table" }),
-        buildBlock({ id: "table", type: "table", parentId: "section", firstChildId: "i1", lastChildId: "i2" }),
+        buildBlock({ id: "table", type: "blockquote", parentId: "section", firstChildId: "i1", lastChildId: "i2" }),
         buildBlock({ id: "i1", type: "list-item", parentId: "table", nextSiblingId: "i2", inlineContent: inlineContent([text("a")]) }),
         buildBlock({ id: "i2", type: "list-item", parentId: "table", prevSiblingId: "i1", inlineContent: inlineContent([text("b")]) }),
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "section" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "section" as BlockId, allocator);
 
-    // 4 blocks cloned: section + table + i1 + i2.
-    expect(result.blocks.size).toBe(4);
+    // 5 blocks cloned: section + blockquote + i1 + i2 + the paragraph ending the section
+    // (a section ending in a container gets its own terminating ¶).
+    expect(result.blocks.size).toBe(5);
 
     // Walk down: section.firstChildId → table. table.firstChildId → i1. i1.nextSiblingId → i2.
     const newSection = result.blocks.get(result.rootId);
     if (!newSection?.firstChildId) throw new Error("missing table child");
     const newList = result.blocks.get(newSection.firstChildId);
-    expect(newList?.type).toBe("table");
+    expect(newList?.type).toBe("blockquote");
     expect(newList?.parentId).toBe(result.rootId);
 
     if (!newList?.firstChildId) throw new Error("missing i1 child");
@@ -140,7 +154,7 @@ describe("clonePastedSubtree — tree shapes", () => {
 
   it("clones a single-child tree (firstChildId === lastChildId)", () => {
     // Source: doc > section > p_only. Clone section.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "section", lastChildId: "section" }),
@@ -149,7 +163,7 @@ describe("clonePastedSubtree — tree shapes", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "section" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "section" as BlockId, allocator);
 
     expect(result.blocks.size).toBe(2);
     const newSection = result.blocks.get(result.rootId);
@@ -162,23 +176,30 @@ describe("clonePastedSubtree — tree shapes", () => {
   });
 
   it("clones an empty container (no children)", () => {
-    // Source: doc > [empty_section]. Clone the empty section.
-    const sourceState = buildState({
+    // Source: doc > [empty_section, p]. Clone the empty container. (An empty
+    // SECTION is not in the read model — empty sections are dropped — so the empty
+    // container here is a childless blockquote.)
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "empty_section", lastChildId: "empty_section" }),
-        buildBlock({ id: "empty_section", type: "section", parentId: "doc" }),
+        buildBlock({ id: "doc", type: "document", firstChildId: "empty_section", lastChildId: "p" }),
+        buildBlock({ id: "empty_section", type: "blockquote", parentId: "doc", nextSiblingId: "p" }),
+        buildBlock({ id: "p", type: "paragraph", parentId: "doc", prevSiblingId: "empty_section", inlineContent: inlineContent([]) }),
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "empty_section" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "empty_section" as BlockId, allocator);
 
-    expect(result.blocks.size).toBe(1);
+    // An empty container reads as ONE implicit empty paragraph (flow model), cloned with it.
+    expect(result.blocks.size).toBe(2);
     const newEmpty = result.blocks.get(result.rootId);
-    expect(newEmpty?.type).toBe("section");
-    expect(newEmpty?.firstChildId).toBeNull();
-    expect(newEmpty?.lastChildId).toBeNull();
+    expect(newEmpty?.type).toBe("blockquote");
+    expect(newEmpty?.firstChildId).not.toBeNull();
+    expect(newEmpty?.lastChildId).toBe(newEmpty?.firstChildId);
     expect(newEmpty?.inlineContent).toBeNull();
+    const implicit = newEmpty?.firstChildId ? result.blocks.get(newEmpty.firstChildId) : undefined;
+    expect(implicit?.type).toBe("paragraph");
+    expect(implicit?.inlineContent?.items).toEqual([]);
   });
 });
 
@@ -187,7 +208,7 @@ describe("clonePastedSubtree — embed-content cloning", () => {
     // Source: doc > [p1[text + embed("footnote-anchor", { contentBlockId: "fn-body" })]] + fn-body in embedContents.
     // Clone p1: should also clone fn-body (into result.embedContents), and the
     // cloned anchor's contentBlockId points to the cloned body.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p1" }),
@@ -210,11 +231,11 @@ describe("clonePastedSubtree — embed-content cloning", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "p1" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p1" as BlockId, allocator);
 
-    // 1 block in main tree (p1) and 1 in embedContents (fn-body). doc is outside.
+    // 1 block in main tree (p1) and 2 in embedContents (fn-body + its paragraph). doc is outside.
     expect(result.blocks.size).toBe(1);
-    expect(result.embedContents.size).toBe(1);
+    expect(result.embedContents.size).toBe(2);
 
     const newP1 = result.blocks.get(result.rootId);
     expect(newP1?.type).toBe("paragraph");
@@ -234,13 +255,13 @@ describe("clonePastedSubtree — embed-content cloning", () => {
     const newFnBody = result.embedContents.get(newCbId as BlockId);
     expect(newFnBody).toBeDefined();
     expect(newFnBody?.type).toBe("footnote-body");
-    expect(newFnBody?.inlineContent?.items[0]).toMatchObject({ text: "the footnote text" });
+    expect(bodyFirstItem(result.embedContents, newCbId as BlockId)).toMatchObject({ text: "the footnote text" });
     expect(newFnBody?.parentId).toBeNull(); // standalone root, preserved
   });
 
   it("clones multiple embed-content references", () => {
     // Source: p1 with TWO footnote anchors → two distinct fn-body clones in embedContents.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p1" }),
@@ -262,11 +283,11 @@ describe("clonePastedSubtree — embed-content cloning", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "p1" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p1" as BlockId, allocator);
 
-    // 1 in main tree (p1), 2 in embedContents (fn-a, fn-b).
+    // 1 in main tree (p1), 4 in embedContents (fn-a, fn-b + one paragraph each).
     expect(result.blocks.size).toBe(1);
-    expect(result.embedContents.size).toBe(2);
+    expect(result.embedContents.size).toBe(4);
 
     const newP1 = result.blocks.get(result.rootId);
     const items = newP1?.inlineContent?.items;
@@ -283,14 +304,14 @@ describe("clonePastedSubtree — embed-content cloning", () => {
     expect(newCbB).not.toBe("fn-b");
 
     // Both cloned bodies land in embedContents.
-    expect(result.embedContents.get(newCbA)?.inlineContent?.items[0]).toMatchObject({ text: "body a" });
-    expect(result.embedContents.get(newCbB)?.inlineContent?.items[0]).toMatchObject({ text: "body b" });
+    expect(bodyFirstItem(result.embedContents, newCbA)).toMatchObject({ text: "body a" });
+    expect(bodyFirstItem(result.embedContents, newCbB)).toMatchObject({ text: "body b" });
   });
 
   it("clones nested embed-content (footnote body containing its own footnote anchor)", () => {
     // Source: p1 has fn-outer, fn-outer-body has fn-inner anchor, fn-inner-body has plain text.
     // Both fn-outer and fn-inner live in embedContents.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p1" }),
@@ -311,11 +332,11 @@ describe("clonePastedSubtree — embed-content cloning", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "p1" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p1" as BlockId, allocator);
 
-    // 1 in main tree (p1), 2 in embedContents (fn-outer + fn-inner).
+    // 1 in main tree (p1), 4 in embedContents (fn-outer + fn-inner + one paragraph each).
     expect(result.blocks.size).toBe(1);
-    expect(result.embedContents.size).toBe(2);
+    expect(result.embedContents.size).toBe(4);
 
     const newP1 = result.blocks.get(result.rootId);
     const outerEmbed = newP1?.inlineContent?.items[0];
@@ -325,13 +346,14 @@ describe("clonePastedSubtree — embed-content cloning", () => {
 
     const newOuter = result.embedContents.get(newOuterId);
     expect(newOuter).toBeDefined();
-    const innerEmbed = newOuter?.inlineContent?.items[0];
+    const innerEmbed = bodyFirstItem(result.embedContents, newOuterId);
     if (innerEmbed?.kind !== "embed") throw new Error("expected embed");
     const newInnerId = innerEmbed.properties.contentBlockId as BlockId;
     expect(newInnerId).not.toBe("fn-inner");
 
     const newInner = result.embedContents.get(newInnerId);
-    expect(newInner?.inlineContent?.items[0]).toMatchObject({ text: "deep" });
+    expect(newInner).toBeDefined();
+    expect(bodyFirstItem(result.embedContents, newInnerId)).toMatchObject({ text: "deep" });
     // The cloned bodies are NOT in result.blocks.
     expect(result.blocks.has(newOuterId)).toBe(false);
     expect(result.blocks.has(newInnerId)).toBe(false);
@@ -339,7 +361,7 @@ describe("clonePastedSubtree — embed-content cloning", () => {
 
   it("cloned tree block lands in result.blocks, not result.embedContents (segregation)", () => {
     // A plain paragraph with no embeds: lives only in result.blocks.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -347,7 +369,7 @@ describe("clonePastedSubtree — embed-content cloning", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "p" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p" as BlockId, allocator);
 
     expect(result.blocks.size).toBe(1);
     expect(result.embedContents.size).toBe(0);
@@ -358,7 +380,7 @@ describe("clonePastedSubtree — embed-content cloning", () => {
   it("an embed-content block's children are also cloned into result.embedContents", () => {
     // Source: p1 references fn-body; fn-body contains a child (e.g. a paragraph inside the footnote body).
     // Both fn-body AND fn-body's child should land in result.embedContents.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p1" }),
@@ -385,7 +407,7 @@ describe("clonePastedSubtree — embed-content cloning", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "p1" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p1" as BlockId, allocator);
 
     expect(result.blocks.size).toBe(1);
     expect(result.embedContents.size).toBe(2);
@@ -408,28 +430,28 @@ describe("clonePastedSubtree — embed-content cloning", () => {
 
 describe("clonePastedSubtree — block-level invariants", () => {
   it("does not mutate the source state", () => {
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
         buildBlock({ id: "p", type: "paragraph", parentId: "doc", inlineContent: inlineContent([text("hello")]) }),
       ],
     });
-    const beforeP = getBlock(sourceState, "p" as BlockId);
-    const beforeDoc = getBlock(sourceState, "doc" as BlockId);
+    const beforeP = getBlock(sourceDocument, "p" as BlockId);
+    const beforeDoc = getBlock(sourceDocument, "doc" as BlockId);
     const allocator = createTestAllocator("c");
-    clonePastedSubtree(sourceState, "p" as BlockId, allocator);
+    clonePastedSubtree(sourceDocument, "p" as BlockId, allocator);
 
     // Source state's blocks unchanged.
-    expect(getBlock(sourceState, "p" as BlockId)).toBe(beforeP);
-    expect(getBlock(sourceState, "doc" as BlockId)).toBe(beforeDoc);
+    expect(getBlock(sourceDocument, "p" as BlockId)).toBe(beforeP);
+    expect(getBlock(sourceDocument, "doc" as BlockId)).toBe(beforeDoc);
     // No new blocks added to the source.
-    expect(getBlock(sourceState, "c-0" as BlockId)).toBeNull();
+    expect(getBlock(sourceDocument, "c-0" as BlockId)).toBeNull();
   });
 
   it("the cloned root has parentId/sibling pointers all null, even when the source did not", () => {
     // Source: section > [p1, p2, p3]. Clone p2 (a middle child with both prev and next siblings).
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p1", lastChildId: "p3" }),
@@ -439,7 +461,7 @@ describe("clonePastedSubtree — block-level invariants", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "p2" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p2" as BlockId, allocator);
 
     expect(result.blocks.size).toBe(1);
     const newP2 = result.blocks.get(result.rootId);
@@ -450,7 +472,7 @@ describe("clonePastedSubtree — block-level invariants", () => {
   });
 
   it("preserves type, attrs, text content, and embed properties exactly (excluding rewritten contentBlockId)", () => {
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "li", lastChildId: "li" }),
@@ -467,7 +489,7 @@ describe("clonePastedSubtree — block-level invariants", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "li" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "li" as BlockId, allocator);
 
     const newLi = result.blocks.get(result.rootId);
     expect(newLi?.type).toBe("list-item");
@@ -487,7 +509,7 @@ describe("clonePastedSubtree — block-level invariants", () => {
   it("all internal references in the result point to ids in result.blocks or result.embedContents (no leaked source ids)", () => {
     // Source with multiple internal refs. fn is an embed-content body
     // referenced by p1's footnote anchor.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "section", lastChildId: "section" }),
@@ -500,11 +522,11 @@ describe("clonePastedSubtree — block-level invariants", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "section" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "section" as BlockId, allocator);
 
-    // 3 in main tree (section, p1, p2); 1 in embedContents (fn).
+    // 3 in main tree (section, p1, p2); 2 in embedContents (fn + its paragraph).
     expect(result.blocks.size).toBe(3);
-    expect(result.embedContents.size).toBe(1);
+    expect(result.embedContents.size).toBe(2);
 
     // For each block in EITHER result map, every non-null reference must
     // resolve to a key in result.blocks OR result.embedContents.
@@ -533,7 +555,7 @@ describe("clonePastedSubtree — block-level invariants", () => {
 
 describe("clonePastedSubtree — edge cases", () => {
   it("clones a leaf with empty inlineContent.items", () => {
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -541,7 +563,7 @@ describe("clonePastedSubtree — edge cases", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "p" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p" as BlockId, allocator);
 
     expect(result.blocks.size).toBe(1);
     const newP = result.blocks.get(result.rootId);
@@ -550,7 +572,7 @@ describe("clonePastedSubtree — edge cases", () => {
 
   it("clones an embed item without a contentBlockId (no recursion needed)", () => {
     // Image embed with primitive properties only — no contentBlockId.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -563,7 +585,7 @@ describe("clonePastedSubtree — edge cases", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    const result = clonePastedSubtree(sourceState, "p" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p" as BlockId, allocator);
 
     expect(result.blocks.size).toBe(1); // only p — no embed-content to follow.
     const newP = result.blocks.get(result.rootId);
@@ -575,7 +597,7 @@ describe("clonePastedSubtree — edge cases", () => {
 
   it("each clonePastedSubtree call uses fresh allocator-produced ids", () => {
     // Same source, two clones with different allocators → all blocks have distinct ids.
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -585,8 +607,8 @@ describe("clonePastedSubtree — edge cases", () => {
 
     const a1 = createTestAllocator("first");
     const a2 = createTestAllocator("second");
-    const r1 = clonePastedSubtree(sourceState, "p" as BlockId, a1);
-    const r2 = clonePastedSubtree(sourceState, "p" as BlockId, a2);
+    const r1 = clonePastedSubtree(sourceDocument, "p" as BlockId, a1);
+    const r2 = clonePastedSubtree(sourceDocument, "p" as BlockId, a2);
 
     expect(r1.rootId).toBe("first-0");
     expect(r2.rootId).toBe("second-0");
@@ -596,7 +618,7 @@ describe("clonePastedSubtree — edge cases", () => {
 
 describe("clonePastedSubtree — error cases", () => {
   it("throws when sourceRootId is not in sourceState.blocks", () => {
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -604,28 +626,13 @@ describe("clonePastedSubtree — error cases", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    expect(() => clonePastedSubtree(sourceState, "missing" as BlockId, allocator)).toThrow(
+    expect(() => clonePastedSubtree(sourceDocument, "missing" as BlockId, allocator)).toThrow(
       /source root ".+" not found/,
     );
   });
 
-  it("throws when a child reference points to a missing block (corrupted source)", () => {
-    // section.firstChildId references "ghost" which doesn't exist in state.blocks.
-    const sourceState = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "section", lastChildId: "section" }),
-        buildBlock({ id: "section", type: "section", parentId: "doc", firstChildId: "ghost", lastChildId: "ghost" }),
-      ],
-    });
-    const allocator = createTestAllocator("c");
-    expect(() => clonePastedSubtree(sourceState, "section" as BlockId, allocator)).toThrow(
-      /block ".+" not found/,
-    );
-  });
-
   it("throws when an embed's contentBlockId references a missing block", () => {
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -638,7 +645,7 @@ describe("clonePastedSubtree — error cases", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    expect(() => clonePastedSubtree(sourceState, "p" as BlockId, allocator)).toThrow(
+    expect(() => clonePastedSubtree(sourceDocument, "p" as BlockId, allocator)).toThrow(
       /block ".+" not found/,
     );
   });
@@ -649,7 +656,7 @@ describe("clonePastedSubtree — error cases", () => {
     // collision check, the cloned subtree would contain id-references that
     // overlap with the source state's namespace, breaking downstream insertion
     // (where the cloned blocks merge into a single Y.Doc).
-    const sourceState = buildState({
+    const sourceDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "c-0" }),
@@ -659,39 +666,16 @@ describe("clonePastedSubtree — error cases", () => {
       ],
     });
     const allocator = createTestAllocator("c");
-    expect(() => clonePastedSubtree(sourceState, "p" as BlockId, allocator)).toThrow(
+    expect(() => clonePastedSubtree(sourceDocument, "p" as BlockId, allocator)).toThrow(
       /allocator returned a colliding id "c-0"/,
     );
   });
 
-  it("handles cycles in the source state without infinite recursion (cycle defense)", () => {
-    // Pathological source state: section.firstChildId points to itself (cycle).
-    // The walker should add "section" to visited on first encounter and skip on second.
-    // This is malformed state, but the operation should not infinite-loop.
-    const sourceState = buildState({
-      rootId: "doc",
-      blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "section", lastChildId: "section" }),
-        buildBlock({ id: "section", type: "section", parentId: "doc", firstChildId: "section", lastChildId: "section" }), // self-loop
-      ],
-    });
-    const allocator = createTestAllocator("c");
-    // Should NOT throw, and should NOT hang. The cycle defense in collectSubtreeIds
-    // skips already-visited ids. The cloned section will have firstChildId/lastChildId
-    // pointing to ITSELF in the cloned namespace (the self-loop is preserved
-    // structurally). This is documented "garbage in, garbage out" — the operation
-    // doesn't repair malformed source state.
-    const result = clonePastedSubtree(sourceState, "section" as BlockId, allocator);
-    expect(result.blocks.size).toBe(1);
-    const cloned = result.blocks.get(result.rootId);
-    expect(cloned?.firstChildId).toBe(result.rootId); // self-loop preserved in cloned namespace
-    expect(cloned?.lastChildId).toBe(result.rootId); // both child pointers self-loop, both rewritten consistently
-  });
 });
 
 describe("clonePastedSubtree — id-collision check namespace (S-B4)", () => {
   const sourceFixture = () =>
-    buildState({
+    buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -700,9 +684,9 @@ describe("clonePastedSubtree — id-collision check namespace (S-B4)", () => {
     });
 
   it("checks newly-allocated ids against the DESTINATION namespace, not the source", () => {
-    const sourceState = sourceFixture(); // ids: "doc", "p" — no "clone-0"
+    const sourceDocument = sourceFixture(); // ids: "doc", "p" — no "clone-0"
     // Destination ALREADY contains "clone-0" — the first id the counter allocator mints.
-    const destinationState = buildState({
+    const destinationDocument = buildDocument({
       rootId: "root",
       blocks: [
         buildBlock({ id: "root", type: "document", firstChildId: "clone-0", lastChildId: "clone-0" }),
@@ -712,89 +696,56 @@ describe("clonePastedSubtree — id-collision check namespace (S-B4)", () => {
     const allocator = createTestAllocator("clone");
     // Pre-fix (checked source) this would NOT throw — source has no "clone-0".
     expect(() =>
-      clonePastedSubtree(sourceState, "p" as BlockId, allocator, destinationState),
+      clonePastedSubtree(sourceDocument, "p" as BlockId, allocator, destinationDocument),
     ).toThrow(/colliding id "clone-0"/);
   });
 
   it("same-document clone (no destination arg) defaults to source and still works", () => {
-    const sourceState = sourceFixture();
+    const sourceDocument = sourceFixture();
     const allocator = createTestAllocator("clone");
-    const result = clonePastedSubtree(sourceState, "p" as BlockId, allocator);
+    const result = clonePastedSubtree(sourceDocument, "p" as BlockId, allocator);
     expect(result.rootId).toBe("clone-0");
     expect(result.blocks.size).toBe(1);
   });
 });
 
-describe("clonePastedSubtree — cross-reference pointer (targetId)", () => {
-  // A cross-reference's `properties.targetId` is a POINTER (not an owned
-  // `contentBlockId`). The walkers never follow it, so it's in the clone's id-map
-  // ONLY when the target was independently part of the copied subtree.
-  type EmbedProps = { embedType: string; properties: { targetId?: unknown; refMode?: unknown } };
-  function findBlockByType(blocks: ReadonlyMap<BlockId, Block>, type: string): Block | undefined {
-    for (const b of blocks.values()) if (b.type === type) return b;
-    return undefined;
-  }
-  function crossRefOf(block: Block | undefined): EmbedProps | undefined {
-    const items = block?.inlineContent?.items ?? [];
-    return items.find((i) => (i as unknown as EmbedProps).embedType === "cross-reference") as
-      | EmbedProps
-      | undefined;
-  }
-
-  it("REBINDS targetId to the cloned target when the target was copied with the reference", () => {
-    // section > [heading "h", paragraph "p" [text + cross-reference → "h"]]. Clone the
-    // whole section: the heading is cloned too, so the reference rebinds to the clone.
-    const sourceState = buildState({
+describe("clonePastedSubtree — bookmarks (Word's paste rule)", () => {
+  // A pasted bookmark pair is kept iff the destination has NO live pair of its id.
+  const source = (): Document =>
+    buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "section", lastChildId: "section" }),
         buildBlock({ id: "section", type: "section", parentId: "doc", firstChildId: "h", lastChildId: "p" }),
-        buildBlock({ id: "h", type: "heading", parentId: "section", nextSiblingId: "p", attrs: { level: 1 }, inlineContent: inlineContent([text("Title")]) }),
         buildBlock({
-          id: "p",
-          type: "paragraph",
-          parentId: "section",
-          prevSiblingId: "h",
-          inlineContent: inlineContent([text("see "), embed("cross-reference", { targetId: "h", refMode: "text" })]),
+          id: "h", type: "heading", parentId: "section", nextSiblingId: "p", attrs: { level: 1 },
+          inlineContent: inlineContent([embed("bookmark-start", { bookmarkId: "b" }), text("Title"), embed("bookmark-end", { bookmarkId: "b" })]),
+        }),
+        buildBlock({
+          id: "p", type: "paragraph", parentId: "section", prevSiblingId: "h",
+          inlineContent: inlineContent([text("see "), embed("cross-reference", { bookmarkId: "b", refMode: "text" })]),
         }),
       ],
     });
-    const allocator = createTestAllocator("clone");
-    const result = clonePastedSubtree(sourceState, "section" as BlockId, allocator);
+  const kinds = (b: Block | undefined): string[] => (b?.inlineContent?.items ?? []).map((i) => (i.kind === "embed" ? i.embedType : i.text));
+  const byType = (blocks: ReadonlyMap<BlockId, Block>, type: string): Block | undefined => [...blocks.values()].find((b) => b.type === type);
 
-    const clonedHeading = findBlockByType(result.blocks, "heading");
-    const clonedPara = findBlockByType(result.blocks, "paragraph");
-    expect(clonedHeading).toBeDefined();
-    const ref = crossRefOf(clonedPara);
-    expect(ref).toBeDefined();
-    // Rebound to the CLONED heading's id — NOT the original "h".
-    expect(ref?.properties.targetId).toBe(clonedHeading?.id);
-    expect(ref?.properties.targetId).not.toBe("h");
-    expect(ref?.properties.refMode).toBe("text");
+  it("a copy within the document drops the bookmark (its original is live); the field keeps its id", () => {
+    const r = clonePastedSubtree(source(), "section" as BlockId, createTestAllocator("clone"));
+    expect(kinds(byType(r.blocks, "heading"))).toEqual(["Title"]);
+    const field = byType(r.blocks, "paragraph")?.inlineContent?.items[1];
+    expect(field?.kind === "embed" ? field.properties : null).toEqual({ bookmarkId: "b", refMode: "text" });
   });
 
-  it("PRESERVES targetId pointing at the original when the target is OUTSIDE the copied subtree", () => {
-    // Clone ONLY the paragraph; its target heading "h" is not part of the paste.
-    const sourceState = buildState({
+  it("a destination with no live pair of the id (cut + paste, another document) keeps the bookmark", () => {
+    const empty = buildDocument({
       rootId: "doc",
       blocks: [
-        buildBlock({ id: "doc", type: "document", firstChildId: "h", lastChildId: "p" }),
-        buildBlock({ id: "h", type: "heading", parentId: "doc", nextSiblingId: "p", attrs: { level: 1 }, inlineContent: inlineContent([text("Title")]) }),
-        buildBlock({
-          id: "p",
-          type: "paragraph",
-          parentId: "doc",
-          prevSiblingId: "h",
-          inlineContent: inlineContent([text("see "), embed("cross-reference", { targetId: "h", refMode: "text" })]),
-        }),
+        buildBlock({ id: "doc", type: "document", firstChildId: "q", lastChildId: "q" }),
+        buildBlock({ id: "q", type: "paragraph", parentId: "doc", inlineContent: inlineContent([text("x")]) }),
       ],
     });
-    const allocator = createTestAllocator("clone");
-    const result = clonePastedSubtree(sourceState, "p" as BlockId, allocator);
-
-    const ref = crossRefOf(result.blocks.get(result.rootId));
-    expect(ref).toBeDefined();
-    // Unchanged — still points at the original target outside the paste.
-    expect(ref?.properties.targetId).toBe("h");
+    const r = clonePastedSubtree(source(), "section" as BlockId, createTestAllocator("clone"), empty);
+    expect(kinds(byType(r.blocks, "heading"))).toEqual(["bookmark-start", "Title", "bookmark-end"]);
   });
 });

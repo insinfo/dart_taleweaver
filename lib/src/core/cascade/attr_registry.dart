@@ -3,6 +3,8 @@
 /// Port of `cascade/attr-registry.ts`.
 library;
 
+import 'dart:convert';
+
 import '../state/attrs.dart';
 import '../styles/style.dart';
 import '../styles/writing_mode.dart';
@@ -12,6 +14,68 @@ abstract class AttrInterpreter {
   String get attrKey;
   Style toStyle(dynamic value, [CascadeContext? ctx]);
   bool equals(dynamic a, dynamic b) => a == b;
+
+  /// Editing semantics of this attr as an inline mark. `null` = plain
+  /// character formatting (inclusive, exclusive, not atomic, kept on copy).
+  MarkSpec? get mark => null;
+
+  /// `false` for a one-shot block attr: never copied to the new block of a split.
+  bool get inheritOnSplit => true;
+}
+
+/// DOM hints a mark contributes to its run in the digital backend.
+class MarkDom {
+  final String? cssClass;
+  final Map<String, String>? attributes;
+  const MarkDom({this.cssClass, this.attributes});
+}
+
+/// Editing semantics of an inline mark (see upstream `MarkSpec`).
+class MarkSpec {
+  /// Typing at the mark's edge extends it (default false for marks).
+  final bool inclusive;
+
+  /// One value per run. `false` => instances stored under [markInstanceKey].
+  final bool exclusive;
+
+  /// Edits as one unit.
+  final bool atomic;
+
+  /// `'keep'` or `'drop'` when copying.
+  final String copy;
+
+  /// Class / attributes the DOM backend puts on the run.
+  final MarkDom Function(dynamic value)? toDom;
+
+  const MarkSpec({
+    this.inclusive = false,
+    this.exclusive = true,
+    this.atomic = false,
+    this.copy = 'keep',
+    this.toDom,
+  });
+}
+
+/// Separator between a non-exclusive mark type and its instance identity.
+const String markInstanceSeparator = '#';
+
+String _canonicalJson(dynamic v) {
+  if (v is List) return '[${v.map(_canonicalJson).join(',')}]';
+  if (v is Map) {
+    final keys = v.keys.map((k) => k.toString()).toList()..sort();
+    return '{${keys.map((k) => '${jsonEncode(k)}:${_canonicalJson(v[k])}').join(',')}}';
+  }
+  return jsonEncode(v);
+}
+
+/// Attr key one instance of a NON-exclusive mark type is stored under.
+String markInstanceKey(String type, dynamic value) =>
+    '$type$markInstanceSeparator${_canonicalJson(value)}';
+
+/// The mark type an attr key belongs to.
+String markTypeOf(String attrKey) {
+  final i = attrKey.indexOf(markInstanceSeparator);
+  return i > 0 ? attrKey.substring(0, i) : attrKey;
 }
 
 class CascadeContext {
@@ -22,13 +86,57 @@ class CascadeContext {
 class AttrRegistry {
   final Map<String, AttrInterpreter> _interpreters = {};
 
+  int _atomicCount = 0;
+  int _dropCount = 0;
+
   void register(AttrInterpreter interpreter) {
+    final old = _interpreters[interpreter.attrKey];
+    if (old?.mark?.atomic == true) _atomicCount--;
+    if (old?.mark?.copy == 'drop') _dropCount--;
     _interpreters[interpreter.attrKey] = interpreter;
+    if (interpreter.mark?.atomic == true) _atomicCount++;
+    if (interpreter.mark?.copy == 'drop') _dropCount++;
   }
 
-  bool has(String attrKey) => _interpreters.containsKey(attrKey);
+  bool has(String attrKey) => get(attrKey) != null;
 
-  AttrInterpreter? get(String attrKey) => _interpreters[attrKey];
+  /// Interpreter for [attrKey]; an instance key of a non-exclusive mark
+  /// resolves to its type's interpreter.
+  AttrInterpreter? get(String attrKey) {
+    final exact = _interpreters[attrKey];
+    if (exact != null) return exact;
+    final type = markTypeOf(attrKey);
+    if (type == attrKey) return null;
+    final base = _interpreters[type];
+    return base?.mark?.exclusive == false ? base : null;
+  }
+
+  /// True iff typing at an edge of [attrKey]'s range extends it.
+  bool isInclusive(String attrKey) {
+    final i = get(attrKey);
+    if (i == null) return false;
+    final m = i.mark;
+    if (m == null) return true;
+    return m.inclusive && !m.atomic;
+  }
+
+  bool isAtomic(String attrKey) => get(attrKey)?.mark?.atomic == true;
+
+  bool dropsOnCopy(String attrKey) => get(attrKey)?.mark?.copy == 'drop';
+
+  bool hasAtomicMarks() => _atomicCount > 0;
+  bool hasCopyDropMarks() => _dropCount > 0;
+
+  /// DOM hints from every mark in [attrs] whose spec has `toDom`.
+  List<MarkDom>? markDom(ReadonlyAttrs attrs) {
+    List<MarkDom>? out;
+    for (final e in attrs.entries) {
+      final toDom = get(e.key)?.mark?.toDom;
+      if (toDom == null) continue;
+      (out ??= []).add(toDom(e.value));
+    }
+    return out;
+  }
 
   Style applyAll(ReadonlyAttrs attrs, [CascadeContext? ctx]) {
     // In Dart, we can't do Object.assign into a Partial<Style> easily.
@@ -112,7 +220,7 @@ class AttrRegistry {
     double? opacity;
 
     for (final entry in attrs.entries) {
-      final interpreter = _interpreters[entry.key];
+      final interpreter = get(entry.key);
       if (interpreter == null) continue;
 
       final contrib = interpreter.toStyle(entry.value, ctx);
@@ -285,4 +393,35 @@ AttrRegistry createDefaultAttrRegistry() {
   final reg = AttrRegistry();
   registerBuiltinAttrs(reg);
   return reg;
+}
+
+class _MarkInterpreter extends AttrInterpreter {
+  _MarkInterpreter(this.attrKey, this._mark, this._toStyle, this._equals);
+  @override
+  final String attrKey;
+  final MarkSpec _mark;
+  final Style Function(dynamic value, CascadeContext? ctx)? _toStyle;
+  final bool Function(dynamic a, dynamic b)? _equals;
+  @override
+  MarkSpec? get mark => _mark;
+  @override
+  Style toStyle(dynamic value, [CascadeContext? ctx]) =>
+      _toStyle?.call(value, ctx) ?? const Style();
+  @override
+  bool equals(dynamic a, dynamic b) => _equals?.call(a, b) ?? a == b;
+}
+
+/// Register a host inline mark type [key] with its editing semantics.
+void registerMark(
+  AttrRegistry registry,
+  String key,
+  MarkSpec spec, {
+  Style Function(dynamic value, CascadeContext? ctx)? toStyle,
+  bool Function(dynamic a, dynamic b)? equals,
+}) {
+  if (key.contains(markInstanceSeparator)) {
+    throw ArgumentError(
+        'registerMark: mark type "$key" must not contain "$markInstanceSeparator"');
+  }
+  registry.register(_MarkInterpreter(key, spec, toStyle, equals));
 }

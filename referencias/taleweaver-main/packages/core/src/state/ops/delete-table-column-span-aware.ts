@@ -1,9 +1,11 @@
 import type * as Y from "yjs";
-import type { State, OperationResult } from "../state";
-import { applyOperation, getBlock } from "../state";
+import type { Document, OperationResult } from "../document";
+import { applyOperation, getBlock } from "../document";
 import type { BlockId } from "../block-id";
 import type { ReadonlyAttrs } from "../attrs";
-import { getBlocksMap, getEmbedContentsMap, getYBlock, requireInTransaction } from "../yjs-doc";
+import { requireInTransaction } from "../yjs-doc";
+import { deleteColumnEntry, liveColumns } from "../table-storage";
+import { removeBlockStorage } from "../flow-ops";
 import { setBlockAttrsInTx } from "./set-block-attrs";
 import { planRemoveBlock } from "./remove-block";
 import { removeColumnWidth, isColumnWidths } from "../table-column-widths";
@@ -12,7 +14,7 @@ import type { TableContext } from "../table-context";
 
 /**
  * Pre-computed mutation plan for `deleteTableColumnSpanAwareInTx`. Everything is read
- * from the PRE-mutation occupancy grid + tree (the `computeReparentWrites` discipline).
+ * from the PRE-mutation occupancy grid + tree.
  */
 export interface DeleteTableColumnSpanAwarePlan {
   readonly tableId: BlockId;
@@ -38,10 +40,12 @@ export interface DeleteTableColumnSpanAwarePlan {
   /** Table attrs with `columnWidths` shrunk (a removed column lowers the count), or
    *  null for an auto-layout table (no `columnWidths` attr → no change). */
   readonly newTableAttrs: ReadonlyAttrs | null;
+  /** Grid column index being deleted. */
+  readonly targetCol: number;
 }
 
 /**
- * Span-aware DELETE_TABLE_COLUMN (P15b / D5): delete the caret cell's grid column on
+ * Span-aware DELETE_TABLE_COLUMN: delete the caret cell's grid column on
  * a well-formed SPANNED table, as one atomic transaction. A cell whose horizontal
  * span COVERS the column from the left shrinks its `colSpan` by 1; a cell
  * ORIGINATING in the column with `colSpan > 1` likewise shrinks (its origin column
@@ -52,21 +56,21 @@ export interface DeleteTableColumnSpanAwarePlan {
  *
  * Caller routes here only for a SPANNED, non-ragged table with MORE THAN ONE grid
  * column (the last-column case collapses the whole table via
- * `deleteTableWithReplacement`, handled by the editor handler as in P15a). NO-OP
- * (same `state`) when the grid can't be built or there is only one column.
+ * `deleteTable`, handled by the editor handler). NO-OP
+ * (same `document`) when the grid can't be built or there is only one column.
  * Caret-after is the handler's concern. MAIN-TREE ONLY.
  */
-export function deleteTableColumnSpanAware(state: State, ctx: TableContext): OperationResult {
-  const plan = planDeleteTableColumnSpanAware(state, ctx);
-  if (plan === null) return { state, dirtyIds: new Set<BlockId>() };
-  return applyOperation(state, (doc) => {
+export function deleteTableColumnSpanAware(document: Document, ctx: TableContext): OperationResult {
+  const plan = planDeleteTableColumnSpanAware(document, ctx);
+  if (plan === null) return { document, dirtyIds: new Set<BlockId>() };
+  return applyOperation(document, (doc) => {
     deleteTableColumnSpanAwareInTx(doc, plan);
   });
 }
 
 /** Build the plan, or null when the grid can't be built or the table has ≤1 grid column. */
-export function planDeleteTableColumnSpanAware(state: State, ctx: TableContext): DeleteTableColumnSpanAwarePlan | null {
-  const grid = buildTableGrid(state, ctx.tableId);
+export function planDeleteTableColumnSpanAware(document: Document, ctx: TableContext): DeleteTableColumnSpanAwarePlan | null {
+  const grid = buildTableGrid(document, ctx.tableId);
   if (grid === null) return null;
   const caret = grid.cells.find((c) => c.cellId === ctx.cellId);
   if (caret === undefined) return null;
@@ -82,12 +86,12 @@ export function planDeleteTableColumnSpanAware(state: State, ctx: TableContext):
 
   for (const c of grid.cells) {
     if (c.gridCol < gc && c.gridCol + c.colSpan - 1 >= gc) {
-      spanBumps.push({ cellId: c.cellId, newAttrs: withColSpan(state, c.cellId, c.colSpan - 1) });
+      spanBumps.push({ cellId: c.cellId, newAttrs: withColSpan(document, c.cellId, c.colSpan - 1) });
     } else if (c.gridCol === gc) {
       if (c.colSpan > 1) {
-        spanBumps.push({ cellId: c.cellId, newAttrs: withColSpan(state, c.cellId, c.colSpan - 1) });
+        spanBumps.push({ cellId: c.cellId, newAttrs: withColSpan(document, c.cellId, c.colSpan - 1) });
       } else {
-        const p = planRemoveBlock(state, c.cellId); // throws on an orphan cell (no row parent)
+        const p = planRemoveBlock(document, c.cellId); // throws on an orphan cell (no row parent)
         removedCells.push({
           rowId: p.parentId,
           cellId: c.cellId,
@@ -103,7 +107,7 @@ export function planDeleteTableColumnSpanAware(state: State, ctx: TableContext):
   }
 
   // columnWidths lives on the table; a removed column lowers the count → drop index gc.
-  const table = getBlock(state, ctx.tableId);
+  const table = getBlock(document, ctx.tableId);
   const cw = table?.attrs.columnWidths;
   const newTableAttrs: ReadonlyAttrs | null =
     table !== null && isColumnWidths(cw)
@@ -117,12 +121,13 @@ export function planDeleteTableColumnSpanAware(state: State, ctx: TableContext):
     blockIdsToDelete,
     embedContentIdsToDelete,
     newTableAttrs,
+    targetCol: gc,
   };
 }
 
 /** `attrs` of `cellId` with `colSpan` set to `n` (key dropped when n ≤ 1). */
-function withColSpan(state: State, cellId: BlockId, n: number): ReadonlyAttrs {
-  const block = getBlock(state, cellId);
+function withColSpan(document: Document, cellId: BlockId, n: number): ReadonlyAttrs {
+  const block = getBlock(document, cellId);
   const next: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(block?.attrs ?? {})) {
     if (k === "colSpan") continue;
@@ -139,35 +144,11 @@ function withColSpan(state: State, cellId: BlockId, n: number): ReadonlyAttrs {
  */
 export function deleteTableColumnSpanAwareInTx(doc: Y.Doc, plan: DeleteTableColumnSpanAwarePlan): void {
   requireInTransaction(doc, "deleteTableColumnSpanAware");
-  const blocksMap = getBlocksMap(doc);
-
-  for (const bump of plan.spanBumps) {
-    setBlockAttrsInTx(doc, bump.cellId, bump.newAttrs, "deleteTableColumnSpanAware");
-  }
-
-  // Splice each removed cell out of its row. The removed cells are in DISTINCT rows
-  // (a column owns one slot per row), so the splices are independent.
-  for (const rc of plan.removedCells) {
-    if (rc.prevSiblingId !== null) {
-      getYBlock(doc, rc.prevSiblingId, "deleteTableColumnSpanAware").set("nextSiblingId", rc.nextSiblingId);
-    }
-    if (rc.nextSiblingId !== null) {
-      getYBlock(doc, rc.nextSiblingId, "deleteTableColumnSpanAware").set("prevSiblingId", rc.prevSiblingId);
-    }
-    if (rc.removingFirstChild || rc.removingLastChild) {
-      const yRow = getYBlock(doc, rc.rowId, "deleteTableColumnSpanAware");
-      if (rc.removingFirstChild) yRow.set("firstChildId", rc.nextSiblingId);
-      if (rc.removingLastChild) yRow.set("lastChildId", rc.prevSiblingId);
-    }
-  }
-
-  // Delete embed bodies first, then the removed cells' subtrees.
-  if (plan.embedContentIdsToDelete.size > 0) {
-    const yEmbeds = getEmbedContentsMap(doc);
-    for (const id of plan.embedContentIdsToDelete) yEmbeds.delete(id);
-  }
-  for (const id of plan.blockIdsToDelete) blocksMap.delete(id);
-
+  // Grid model: spans crossing the column shrink by themselves (id ranges); an
+  // anchor in it whose span continues moves to the next column.
+  for (const id of plan.embedContentIdsToDelete) removeBlockStorage(doc, id);
+  const colId = liveColumns(doc, plan.tableId)[plan.targetCol];
+  if (colId !== undefined) deleteColumnEntry(doc, plan.tableId, colId);
   if (plan.newTableAttrs !== null) {
     setBlockAttrsInTx(doc, plan.tableId, plan.newTableAttrs, "deleteTableColumnSpanAware");
   }

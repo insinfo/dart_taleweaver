@@ -1,4 +1,4 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
 import {
   insertText,
   mintInsertion,
@@ -8,95 +8,95 @@ import {
   createSpan,
   spanStart,
 } from "../../state";
-import type { OperationResult } from "../../state";
+import type { OperationResult, Position } from "../../state";
 import { isCollapsed } from "../../cursor/selection";
 import { isObjectSelection } from "../../cursor/object-selection";
-import { rebuildTrees } from "./helpers";
-import { isCrossContextSelection } from "./selection-guards";
-import { suggestionInputForBlock, replaceSuggestionInputForBlock } from "./suggestion-mode";
-import { replaceObjectWithText } from "./object-edits";
+import type { Edit } from "../edit";
+import { isCrossContextSelection } from "./helpers/is-cross-context-selection";
+import { expandedSpanCollapsePoint } from "./helpers/expanded-span-collapse-point";
+import { suggestionInputForBlock } from "./helpers/suggestion-input-for-block";
+import { replaceSuggestionInputForBlock } from "./helpers/replace-suggestion-input-for-block";
+import { replaceObjectWithText } from "./helpers/replace-object-with-text";
+import { getTypingAttrs } from "../typing-attrs";
+import type { ActionOf } from "../editor-action";
 
-export function handleInsertText(
-  editor: EditorState,
-  text: string,
-  config: EditorConfig,
-): EditorState {
-  // Object selection (#525): typing over a selected atomic-leaf (image) replaces
+export function handleInsertText(editor: Editor, { text }: ActionOf<"INSERT_TEXT">): Edit | null {
+  const { config } = editor;
+  // Object selection: typing over a selected atomic-leaf (image) replaces
   // the object with the typed text (Google Docs). Routes BEFORE the collapsed
   // path, which would otherwise throw — `insertText` rejects an atomic block
   // (`inlineContent === null`).
-  const objId = isObjectSelection(editor.state, editor.selection, config.componentRegistry);
-  if (objId !== null) return replaceObjectWithText(editor, config, objId, text);
+  const objId = isObjectSelection(editor.document, editor.selection, config.componentRegistry);
+  if (objId !== null) return replaceObjectWithText(editor, objId, text);
 
   const selectionBefore = editor.selection;
+  // Typing attributes: pending storedAttrs, else inherited at the caret (or the
+  // first selected character for a type-over) — see `getTypingAttrs`. Read after
+  // the cross-context guard (a cross-context span has no start).
+  const typingAttrs = () => getTypingAttrs(editor);
 
   let result: OperationResult;
   let newCursorBlockId;
   let newCursorOffset;
   if (!isCollapsed(selectionBefore)) {
-    // C.2c §6: cross-CONTEXT selection refusal (see isCrossContextSelection).
+    // Cross-CONTEXT selection refusal (see isCrossContextSelection).
     // replaceRange's spanStart would throw "no common ancestor" on a cross-tree
-    // span. NOTE: insert-text intentionally has ONLY this guard — not the
-    // deletable-span (resolveBlock/parentId) guard the delete/split handlers
-    // add — so its guard SET is unchanged.
-    if (isCrossContextSelection(editor.state, selectionBefore)) return editor;
-    const start = spanStart(editor.state, selectionBefore);
+    // span.
+    if (isCrossContextSelection(editor.document, selectionBefore)) return null;
+    const start = spanStart(editor.document, selectionBefore);
     // Suggesting mode: type-over-a-selection is the tracked composite — soft-delete
-    // the selection + insert `text` as a suggestion at its start, in ONE undoable op
+    // the selection + insert `text` as a suggestion at its seam, in ONE undoable op
     // (replaceWithSuggestion, the suggestion analog of replaceRange). Direct mode uses
-    // the destructive replaceRange. The caret formula is identical for both: the new
-    // text lands at `start`, so the cursor is `start.offset + text.length` (in
-    // suggesting mode the struck old text follows the caret; in direct mode it's gone).
+    // the destructive replaceRange. The caret goes right after the new text, at the
+    // deletion's seam (where a removed bookmark's start marker just before the
+    // selection was) — in suggesting mode the struck old text follows the caret.
     // Gate on the selection-start block's context: a type-over in ANY editing
     // context (main body OR a footnote/header/footer body) is TRACKED;
     // `replaceSuggestionInputForBlock` returns null only when not suggesting or
     // the block resolves to no context, → direct `replaceRange`.
-    const replaceInput = replaceSuggestionInputForBlock(editor.state, start.blockId, config);
-    result =
-      replaceInput === null
-        ? replaceRange(editor.state, selectionBefore, text, {})
-        : replaceWithSuggestion(editor.state, selectionBefore, text, {}, replaceInput);
-    newCursorBlockId = start.blockId;
-    newCursorOffset = start.offset + text.length;
+    const replaceInput = replaceSuggestionInputForBlock(editor, start.blockId);
+    let end: Position;
+    if (replaceInput === null) {
+      // The seam the direct delete leaves (the surviving block — see
+      // expandedSpanCollapsePoint); null = an undeletable (cross-parent) span.
+      const seam = expandedSpanCollapsePoint(editor.document, selectionBefore);
+      if (seam === null) return null;
+      result = replaceRange(editor.document, selectionBefore, text, typingAttrs());
+      end = createPosition(seam.blockId, seam.offset + text.length);
+    } else {
+      const suggested = replaceWithSuggestion(editor.document, selectionBefore, text, typingAttrs(), replaceInput);
+      result = suggested;
+      end = suggested.endPosition;
+    }
+    newCursorBlockId = end.blockId;
+    newCursorOffset = end.offset;
   } else {
+    // The reducer already moved the caret past adjacent markers (`reduceEditor`).
     const focus = selectionBefore.focus;
     // Suggesting mode: insert `text` as a tracked SUGGESTION (mintInsertion
     // stamps the insertion-provenance id + writes/coalesces an `insertion`
     // record) instead of plain text. mintInsertion advances `text.length`
     // offsets exactly as insertText, so the cursor lands identically; it is a
-    // normal tracked/undoable op, so the commit + rebuild below are unchanged.
+    // normal tracked/undoable op, so the edit below is unchanged.
     // Gate on the caret block's context: a caret in ANY editing context (main
     // body OR a footnote/header/footer body) is TRACKED; `suggestionInputForBlock`
     // returns null only when not suggesting or the block resolves to no context,
     // → direct `insertText`.
-    const sugInput = suggestionInputForBlock(editor.state, focus.blockId, config);
+    const sugInput = suggestionInputForBlock(editor, focus.blockId);
     result =
       sugInput === null
-        ? insertText(editor.state, focus, text, {})
-        : mintInsertion(editor.state, focus, text, {}, sugInput);
+        ? insertText(editor.document, focus, text, typingAttrs())
+        : mintInsertion(editor.document, focus, text, typingAttrs(), sugInput);
     newCursorBlockId = focus.blockId;
     newCursorOffset = focus.offset + text.length;
   }
 
-  // T7 identity contract: a no-op op returns the same state reference,
-  // so the editor module's "no change → same editor reference" invariant
-  // requires the early return here. `history.commit` is itself no-op-safe
-  // (it silently drops empty `dirtyIds`), so this short-circuit is about
-  // the identity invariant, not commit safety.
-  if (result.state === editor.state) return editor;
+  // the identity-no-op contract: a no-op op returns the same state reference, so
+  // nothing is edited.
+  if (result.document === editor.document) return null;
 
   const newCursor = createPosition(newCursorBlockId, newCursorOffset);
   const newSelection = createSpan(newCursor, newCursor);
 
-  editor.history.commit(result, {
-    before: selectionBefore,
-    after: newSelection,
-  });
-
-  return rebuildTrees(
-    { ...editor, state: result.state, selection: newSelection },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  return { change: result, selection: newSelection };
 }

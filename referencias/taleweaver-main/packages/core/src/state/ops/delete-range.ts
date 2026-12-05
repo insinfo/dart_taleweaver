@@ -1,40 +1,37 @@
-import * as Y from "yjs";
-import type { State, OperationResult } from "../state";
-import { applyOperation, resolveBlock } from "../state";
+import type * as Y from "yjs";
+import { requireBlockText } from "../block-text";
+import type { Document, OperationResult } from "../document";
+import { applyOperation, resolveBlock } from "../document";
 import type { BlockId } from "../block-id";
-import type { Span } from "../block-position";
+import type { Position, Span } from "../block-position";
 import {
   inlineContentLength,
-  mergeAdjacentTextItems,
   splitInlineContentAtOffset,
-  type InlineItem,
+
 } from "../inline-content";
-import {
-  getEmbedContentsMap,
-  getTreeMap,
-  getYBlock,
-  requireInTransaction,
-  type BlockTreeKind,
-} from "../yjs-doc";
-import { buildYInlineContent } from "../y-block";
-import { surgicallyDeleteInlineRangeInTx } from "../y-utils";
-import { normalizeSpan } from "../span-iteration";
+import { requireInTransaction, type BlockTreeKind } from "../yjs-doc";
+import { snapOffset, snapRange } from "../y-inline";
+import { bookmarksRemovedBy, widenOverBookmarkMarkers } from "../bookmarks";
+import { createPosition, createSpan, positionsEqual } from "../block-position";
+import type { InlineItem } from "../inline-content";
+import { joinWithNext, removeBlockStorage, entityTracker, deleteUnits } from "../flow-ops";
+import { normalizeSpan, iterateSpan, isObjectBlock, firstTextAfter } from "../span-iteration";
+import { nextBlockInDocOrder, nextBlockAfterSubtree } from "../block-traversal";
+import type { Block } from "../block";
 import { collectEmbedContentSubtreeFromInlineContent } from "../embed-content-cascade";
 import { assertSameTree } from "../assert-same-tree";
 // Type-only import — runtime cycle is broken by `import type` (erased at runtime).
-import type { AttrRegistry } from "../../cascade/attr-registry";
 
 /**
  * Pre-computed mutation plan for `deleteRangeInTx`. Discriminated by
- * `mode`: same-block writes only the anchor block's inlineContent;
- * cross-block additionally deletes the focus block, any intervening
- * leaves, and rewires the focus's old next sibling (or the parent's
- * `lastChildId` if focus was the last child).
- *
- * `mergedItems` is the new anchor block inlineContent: the surviving
- * prefix + suffix, with run-merging already applied. `embedContentIds`
- * is the set of embed-content subtree roots to cascade-delete from
- * `state.embedContents`.
+ * `mode`: same-block deletes `[anchorOffset, focusOffset)` of one block;
+ * cross-block deletes the anchor's tail, every intervening block (a leaf's content
+ * + ¶, an object / container with its subtree), the focus prefix `[0, focusOffset)`
+ * and ¶A — the FOCUS survives (Word: the last ¶ the span needs). An OBJECT endpoint
+ * (`isObjectBlock`: the range covers it whole) is removed with the intervening
+ * blocks and has no text side: the other endpoint's block survives with its
+ * remaining text, unjoined. No character moves. `embedContentIds` is the set of
+ * embed-content subtree roots to cascade-delete from `state.embedContents`.
  *
  * `kind` is the owning tree of the span's blocks (resolved once during
  * planning via `resolveBlock`). `deleteRangeInTx` threads it to every
@@ -51,31 +48,33 @@ export type DeleteRangePlan =
       readonly mode: "same-block";
       readonly kind: BlockTreeKind;
       readonly blockId: BlockId;
-      /** Normalized deletion range, flattened offsets — drives the surgical applier. */
+      /** Normalized deletion range, snapped OUT to grapheme boundaries (block offsets). */
       readonly anchorOffset: number;
       readonly focusOffset: number;
-      /** Threaded to the in-place seam-merge normalizer (registry-aware attrs equality). */
-      readonly registry: AttrRegistry | undefined;
-      /**
-       * Post-delete normalized items. The surgical same-block applier does NOT read
-       * this (it derives the in-place mutation from `anchorOffset`/`focusOffset` +
-       * the live items) — but `replaceRange` DOES consume it to build the composed
-       * insert plan (`planInsertTextFullReplace(..., deletePlan.mergedItems, ...)`),
-       * and tests use it as the read-back oracle. Do NOT remove it.
-       */
-      readonly mergedItems: ReadonlyArray<InlineItem>;
       readonly embedContentIds: ReadonlySet<BlockId>;
+      /** The bookmarks the delete removes — one set for the whole span ({@link bookmarkDeletionSpan}). */
+      readonly removedBookmarks: ReadonlySet<string>;
     }
   | {
       readonly mode: "cross-block";
       readonly kind: BlockTreeKind;
-      readonly anchorId: BlockId;
-      readonly focusId: BlockId;
+      /** The text start block whose tail is cut, or null for an object start (removed whole). */
+      readonly anchorId: BlockId | null;
+      /** The text end block whose prefix is cut, or null for an object end (removed whole). */
+      readonly focusId: BlockId | null;
+      /** The blocks removed whole, in document order: the intervening siblings and any object endpoint. */
       readonly interveningIds: ReadonlyArray<BlockId>;
-      readonly focusNextId: BlockId | null;
-      readonly parentId: BlockId;
-      readonly mergedItems: ReadonlyArray<InlineItem>;
+      /** The block holding the seam after the delete ({@link seamBlockOf}). */
+      readonly seamId: BlockId;
+      /**
+       * The seam offset in `seamId`: the anchor offset (grapheme-snapped) where the
+       * anchor's tail is cut, or 0 for an object start.
+       */
+      readonly anchorOffset: number;
+      /** Focus offset (grapheme-snapped): the focus prefix `[0, focusOffset)` is deleted. */
+      readonly focusOffset: number;
       readonly embedContentIds: ReadonlySet<BlockId>;
+      readonly removedBookmarks: ReadonlySet<string>;
     };
 
 /**
@@ -83,14 +82,19 @@ export type DeleteRangePlan =
  *
  * Same-block case: the block's inlineContent becomes
  *   items[0..anchor.offset) ⊕ items[focus.offset..)
- * with a run-merging post-pass.
+ * (adjacent equal-attrs runs read back as one run).
  *
- * Cross-block case (same parent only): the anchor block keeps its identity
- * (id, type, attrs, parentId, prevSiblingId) and absorbs:
+ * Cross-block case (same parent only): the span's ¶s are deleted
+ * (¶A and every intervening one) and the FOCUS block survives with
  *   anchor.items[0..anchor.offset) ⊕ focus.items[focus.offset..)
- * with a run-merging post-pass. The focus block and any leaf blocks
- * between anchor and focus in the parent's child list are removed.
- * Anchor's nextSiblingId rewires to focus's old nextSiblingId.
+ * (adjacent equal-attrs runs read back as one run). The merge-formatting rule runs
+ * once: the anchor's type + attrs + ¶ props are written onto the focus, unless the
+ * anchor is left an empty DEFAULT paragraph (Google Docs / Quill); then the focus keeps its own.
+ * Every block wholly inside the span — an intervening sibling, or an OBJECT endpoint
+ * (`isObjectBlock`, `(objectId, 0)`: the whole object is in the span) — is removed
+ * with its subtree. An object endpoint has no text side: no join happens, and the
+ * other endpoint's block survives with its remaining text (an object start leaves
+ * focus.items[focus.offset..); an object end leaves anchor.items[0..anchor.offset)).
  *
  * Empty-span (collapsed) is a no-op.
  *
@@ -99,25 +103,17 @@ export type DeleteRangePlan =
  *
  * Throws if:
  *   - either endpoint references a missing block,
- *   - either endpoint is a container (firstChildId !== null OR
- *     inlineContent === null),
+ *   - either endpoint is a container that is not an object (a section, a cell),
  *   - the span crosses parents (cross-parent deleteRange not supported
  *     in this phase — action handlers compose primitives for that),
  *   - cross-context (inherited via normalizeSpan's comparePositions
  *     call which throws on no-common-ancestor),
  *   - any offset is outside [0, inlineContentLength].
  *
- * Y.Doc note: the SAME-BLOCK path mutates the anchor block's
- * `inlineContent` Y.Array IN PLACE (surgical `surgicallyDeleteInlineRangeInTx`):
- * runs OUTSIDE the deleted range — and the surviving portion of a straddled
- * run — keep their `Y.Text` CRDT identity, so a `RelativePosition` anchored
- * there survives (the foundation for within-block selection rebasing). The
- * one exception is the seam: when the prefix-end and suffix-start runs are
- * same-attrs and merge, the receiver keeps identity but the donor's migrated
- * chars are fresh (Class-2 limit — Yjs has no identity-preserving cross-`Y.Text`
- * move). Read-back is byte-identical to the old `buildYInlineContent` rebuild.
- * The CROSS-BLOCK path still fully replaces the anchor block's `inlineContent`
- * via `buildYInlineContent` (a later surgical-ops slice migrates it).
+ * Y.Doc note: the SAME-BLOCK path is one offset `Y.Text.delete` — every
+ * surviving character keeps its CRDT identity, so a `RelativePosition` anchored
+ * there survives. The CROSS-BLOCK path deletes characters and ¶ items only: every
+ * surviving character (the anchor's prefix, the focus suffix) keeps its identity.
  *
  * Cascade-deletes embed-content references for the DELETED inline portion:
  * walks dropped `EmbedItem.properties.contentBlockId` references and
@@ -127,8 +123,7 @@ export type DeleteRangePlan =
  * references that survive the operation are NOT cascade-deleted. Mirrors
  * the same invariant `removeBlock` upholds; see `embed-content-cascade.ts`.
  *
- * Cost: a same-block delete is O(1) block-writes (one anchor-block
- * inlineContent rewrite). A cross-block delete is O(K) in K = the blocks
+ * Cost: a same-block delete is O(1) block-writes (one offset delete). A cross-block delete is O(K) in K = the blocks
  * the span covers — the focus block plus every intervening leaf are
  * deleted from the owning tree map, all within the single `applyOperation`
  * transaction. K is the selection width, not the document size (a typical
@@ -136,35 +131,28 @@ export type DeleteRangePlan =
  *
  * Composition: see `deleteRangeInTx` for the in-transaction primitive
  * used by `replaceRange` to compose delete + insert in a single Y.Doc
- * transaction (T12 atomicity).
- *
- * `registry` (optional): an `AttrRegistry`; threaded to the seam-merge
- * normalizer (`mergeAdjacentTextItems`) so interpreters with a custom
- * per-key `equals` (e.g. a `comment` interpreter that ignores
- * `timestamp`) opt into custom adjacent-item compare semantics across
- * the post-delete seam. Omitted → deep-value compare.
+ * transaction (atomic).
  */
 export function deleteRange(
-  state: State,
+  document: Document,
   span: Span,
-  registry?: AttrRegistry,
 ): OperationResult {
   // Empty-span no-op (collapsed-ness is normalization-invariant).
   if (
     span.anchor.blockId === span.focus.blockId &&
     span.anchor.offset === span.focus.offset
   ) {
-    return { state, dirtyIds: new Set<BlockId>() };
+    return { document, dirtyIds: new Set<BlockId>() };
   }
 
-  const plan = planDeleteRange(state, span, registry);
+  const plan = planDeleteRange(document, span);
   if (plan === null) {
     // Re-collapsed after normalization (e.g., reverse-order positions in
     // the same block at the same offset).
-    return { state, dirtyIds: new Set<BlockId>() };
+    return { document, dirtyIds: new Set<BlockId>() };
   }
 
-  return applyOperation(state, (doc) => {
+  return applyOperation(document, (doc) => {
     deleteRangeInTx(doc, plan);
   });
 }
@@ -182,74 +170,87 @@ export function deleteRange(
  *     single `applyOperation` transaction so collab peers can never
  *     observe the post-delete pre-insert mid-state).
  *
- * Postcondition (cross-block): after this call, the anchor block's
- * `inlineContent` is `plan.mergedItems`. Callers composing further
- * mutations (e.g., `replaceRange` calling `insertTextInTx` next) MUST
- * compute their plans against `plan.mergedItems`, NOT against the
- * pre-delete state read via `getBlock` (the snapshot cache is stale
- * until `applyOperation` mints a fresh State).
+ * Postcondition: the deletion seam is at `plan.anchorOffset` (grapheme-snapped by the
+ * planner) of the surviving block — the anchor (same-block) or the focus
+ * (cross-block, see {@link seamBlockOf}) — so a composed insert targets it.
  */
 export function deleteRangeInTx(doc: Y.Doc, plan: DeleteRangePlan): void {
   requireInTransaction(doc, "deleteRange");
   if (plan.mode === "same-block") {
-    const yBlock = getYBlock(doc, plan.blockId, "deleteRange", plan.kind);
-    // Surgical, identity-preserving in-place delete (replaces the old full-replace
-    // via buildYInlineContent): runs outside the deleted range keep their Y.Text
-    // CRDT identity → a RelativePosition there survives. Read-back byte-identical
-    // to the old merged-items rebuild (proven by the delete-range suite).
-    const yItems = yBlock.get("inlineContent") as Y.Array<Y.Map<unknown>>;
-    surgicallyDeleteInlineRangeInTx(yItems, plan.anchorOffset, plan.focusOffset, plan.registry);
-    if (plan.embedContentIds.size > 0) {
-      // Embed bodies always live in the embedContents map, independent of the
-      // edited block's own tree (`plan.kind`) — do NOT route these by kind.
-      const yEmbeds = getEmbedContentsMap(doc);
-      for (const id of plan.embedContentIds) {
-        yEmbeds.delete(id);
-      }
-    }
+    requireBlockText(doc, plan.blockId, "deleteRange");
+    deleteUnits(doc, { spans: [{ id: plan.blockId, from: plan.anchorOffset, to: plan.focusOffset }], removedBookmarks: plan.removedBookmarks });
+    for (const id of plan.embedContentIds) removeBlockStorage(doc, id);
     return;
   }
-
-  // Cross-block. Route block-level reads/writes/deletes to the span's owning
-  // tree (`plan.kind`) — a cross-block delete inside a header/footer body
-  // (templateContents) deletes the focus + intervening leaves from that tree.
-  const yTree = getTreeMap(doc, plan.kind);
-  const yAnchor = getYBlock(doc, plan.anchorId, "deleteRange", plan.kind);
-
-  // Update anchor: new content + nextSiblingId rewired to focus's old next.
-  yAnchor.set("inlineContent", buildYInlineContent({ items: plan.mergedItems }));
-  yAnchor.set("nextSiblingId", plan.focusNextId);
-
-  // Rewire focus's old nextSibling, if any. Else update the parent's
-  // lastChildId to anchor (focus was the parent's last child).
-  if (plan.focusNextId !== null) {
-    getYBlock(doc, plan.focusNextId, "deleteRange", plan.kind).set(
-      "prevSiblingId",
-      plan.anchorId,
-    );
-  } else {
-    getYBlock(doc, plan.parentId, "deleteRange", plan.kind).set(
-      "lastChildId",
-      plan.anchorId,
-    );
+  // Cross-block = the range's characters + the crossed ¶s (+ the blocks wholly
+  // inside). No character moves: the anchor prefix continues the focus once ¶A is
+  // gone, so a peer's concurrent typing in either survives. Right-to-left keeps
+  // offsets valid.
+  const removed = plan.removedBookmarks;
+  if (plan.focusId !== null) {
+    requireBlockText(doc, plan.focusId, "deleteRange");
+    deleteUnits(doc, { spans: [{ id: plan.focusId, from: 0, to: plan.focusOffset }], removedBookmarks: removed });
   }
-
-  // Delete focus + all intervening leaves last (after reads of yAnchor /
-  // sibling updates are done).
-  yTree.delete(plan.focusId);
-  for (const id of plan.interveningIds) {
-    yTree.delete(id);
+  // The anchor is re-derived after the intervening blocks go: removing one can rename
+  // a duplicate copy `X@c:k`.
+  const anchorId = plan.anchorId === null ? null : entityTracker(doc, plan.anchorId);
+  for (const id of [...plan.interveningIds].reverse()) removeBlockStorage(doc, id, removed);
+  if (anchorId !== null) {
+    const anchorText = requireBlockText(doc, anchorId(), "deleteRange");
+    deleteUnits(doc, { spans: [{ id: anchorId(), from: plan.anchorOffset, to: anchorText.length }], removedBookmarks: removed });
+    // An object end has no text side: nothing joins the anchor.
+    if (plan.focusId !== null) joinWithNext(doc, anchorId());
   }
+  for (const id of plan.embedContentIds) removeBlockStorage(doc, id);
+}
 
-  // Cascade-delete embed-content subtrees referenced by the dropped
-  // inline portion. Done last (after block writes/deletes) so the
-  // y-doc transaction observers see a single atomic write.
-  if (plan.embedContentIds.size > 0) {
-    const yEmbeds = getEmbedContentsMap(doc);
-    for (const id of plan.embedContentIds) {
-      yEmbeds.delete(id);
-    }
-  }
+/**
+ * THE span a deletion — and a copy (`extractFragment`) — of `span` acts on (Word):
+ * `span` normalized, widened over the markers just outside it of the bookmarks
+ * it covers ALL the content of (`bookmarksRemovedBy`, one computation over every block
+ * of the span), with that removed set. So the seam (and the caret) is where a removed
+ * start marker was, and a cut of exactly a bookmark's text carries the pair. A
+ * collapsed span is returned normalized with nothing removed. O(span).
+ */
+export function bookmarkDeletionSpan(document: Document, span: Span): { readonly span: Span; readonly removed: Set<string> } {
+  const n = normalizeSpan(document, span);
+  if (positionsEqual(n.anchor, n.focus)) return { span: n, removed: new Set() };
+  const removed = bookmarksRemovedBy(
+    [...iterateSpan(document, n)].map((r) => ({ items: r.block.inlineContent?.items ?? [], from: r.rangeStart, to: r.rangeEnd })),
+  );
+  if (removed.size === 0) return { span: n, removed };
+  const itemsOf = (id: BlockId): readonly InlineItem[] => resolveBlock(document, id)?.block.inlineContent?.items ?? [];
+  const from = widenOverBookmarkMarkers(itemsOf(n.anchor.blockId), n.anchor.offset, "backward", removed);
+  const to = widenOverBookmarkMarkers(itemsOf(n.focus.blockId), n.focus.offset, "forward", removed);
+  return { span: createSpan(createPosition(n.anchor.blockId, from), createPosition(n.focus.blockId, to)), removed };
+}
+
+/**
+ * Where a direct `deleteRange(state, span)` leaves the caret — the seam, where the
+ * surviving text joins: within one block the span start; cross-block (end block,
+ * start offset) — the end block survives; an OBJECT endpoint (removed whole) has no
+ * text side, so an object start gives (end block, 0), an object end the start
+ * position, two object endpoints the first text block after the span. A removed
+ * bookmark's start marker just before the span goes with it
+ * ({@link bookmarkDeletionSpan}). Null only when two object endpoints have no text
+ * block after them. Assumes a span `deleteRange` accepts. O(span).
+ */
+export function deleteRangeSeam(document: Document, span: Span): Position | null {
+  const { span: wide } = bookmarkDeletionSpan(document, span);
+  const start = wide.anchor;
+  if (start.blockId === wide.focus.blockId) return start;
+  const isText = (id: BlockId): boolean => (resolveBlock(document, id)?.block.inlineContent ?? null) !== null;
+  if (isText(wide.focus.blockId)) return createPosition(wide.focus.blockId, start.offset);
+  return isText(start.blockId) ? start : firstTextAfter(document, wide.focus.blockId);
+}
+
+/**
+ * The block holding the seam after `plan` runs: the anchor, or (cross-block) the
+ * surviving focus — the anchor when the end is an object, the first text block after
+ * the span when both endpoints are objects.
+ */
+export function seamBlockOf(plan: DeleteRangePlan): BlockId {
+  return plan.mode === "same-block" ? plan.blockId : plan.seamId;
 }
 
 /**
@@ -267,14 +268,15 @@ export function deleteRangeInTx(doc: Y.Doc, plan: DeleteRangePlan): void {
  * regardless of the public op name — they share the same error
  * contract because replaceRange composes delete + insert.
  *
- * Throws on missing block or container endpoint; returns void on success.
+ * Throws on missing block or a container endpoint that is not an object
+ * (`isObjectBlock`); returns void on success.
  */
-export function assertDeleteRangeEndpoints(state: State, span: Span): void {
+export function assertDeleteRangeEndpoints(document: Document, span: Span): void {
   const sameBlock = span.anchor.blockId === span.focus.blockId;
   // Map-agnostic: resolve across all three trees so a span inside a
   // header/footer body (templateContents) passes these guards rather than
   // reporting a spurious "not found" (getBlock sees only the main tree).
-  const rawAnchor = resolveBlock(state, span.anchor.blockId)?.block ?? null;
+  const rawAnchor = resolveBlock(document, span.anchor.blockId)?.block ?? null;
   if (!rawAnchor) {
     throw new Error(
       sameBlock
@@ -282,7 +284,7 @@ export function assertDeleteRangeEndpoints(state: State, span: Span): void {
         : `deleteRange: anchor block "${span.anchor.blockId}" not found`,
     );
   }
-  if (!rawAnchor.inlineContent || rawAnchor.firstChildId !== null) {
+  if (!isTextOrObject(rawAnchor)) {
     throw new Error(
       sameBlock
         ? `deleteRange: block "${span.anchor.blockId}" is a container, not a leaf`
@@ -290,11 +292,11 @@ export function assertDeleteRangeEndpoints(state: State, span: Span): void {
     );
   }
   if (!sameBlock) {
-    const rawFocus = resolveBlock(state, span.focus.blockId)?.block ?? null;
+    const rawFocus = resolveBlock(document, span.focus.blockId)?.block ?? null;
     if (!rawFocus) {
       throw new Error(`deleteRange: focus block "${span.focus.blockId}" not found`);
     }
-    if (!rawFocus.inlineContent || rawFocus.firstChildId !== null) {
+    if (!isTextOrObject(rawFocus)) {
       throw new Error(
         `deleteRange: focus block "${span.focus.blockId}" is a container, not a leaf`,
       );
@@ -303,7 +305,7 @@ export function assertDeleteRangeEndpoints(state: State, span: Span): void {
 }
 
 /**
- * Validate `span` against `state` and produce a `DeleteRangePlan`
+ * Validate `span` against `document` and produce a `DeleteRangePlan`
  * describing the Y.Doc mutations needed. Returns `null` for the
  * post-normalization re-collapsed case (caller treats as no-op).
  *
@@ -319,9 +321,8 @@ export function assertDeleteRangeEndpoints(state: State, span: Span): void {
  * for the dual primitive.
  */
 export function planDeleteRange(
-  state: State,
+  document: Document,
   span: Span,
-  registry?: AttrRegistry,
 ): DeleteRangePlan | null {
   // Pre-normalize existence + leaf guards. These run before normalizeSpan
   // so the operation's stated error contract ("anchor/focus block ... not
@@ -329,18 +330,18 @@ export function planDeleteRange(
   // generic "block ... not found" message that would otherwise leak through
   // the normalizeSpan → comparePositions path. Same architectural pattern
   // applyAttrsToRange uses for the same reason.
-  assertDeleteRangeEndpoints(state, span);
+  assertDeleteRangeEndpoints(document, span);
 
   // Now normalize. comparePositions can only throw on cross-context (no
   // common ancestor) since both endpoints have been verified to exist.
-  const normalized = normalizeSpan(state, span);
+  const normalized = normalizeSpan(document, span);
 
   // SAME-BLOCK case
   if (normalized.anchor.blockId === normalized.focus.blockId) {
     // Map-agnostic: resolve across all three trees (a header/footer body lives
     // in templateContents). `kind` is threaded onto the plan so
     // `deleteRangeInTx` writes into the owning Y.Map.
-    const resolved = resolveBlock(state, normalized.anchor.blockId);
+    const resolved = resolveBlock(document, normalized.anchor.blockId);
     if (!resolved) {
       throw new Error(`deleteRange: block "${normalized.anchor.blockId}" not found`);
     }
@@ -371,26 +372,29 @@ export function planDeleteRange(
       return null;
     }
 
-    const [prefix, afterPrefix] = splitInlineContentAtOffset(
-      block.inlineContent,
-      normalized.anchor.offset,
+    // Widen over the removed bookmarks' edge markers, then snap the range OUT
+    // to grapheme boundaries ONCE; every later step uses it.
+    const { span: wide, removed: removedBookmarks } = bookmarkDeletionSpan(document, normalized);
+    const [startOffset, endOffset] = snapRange(
+      block.inlineContent.items,
+      wide.anchor.offset,
+      wide.focus.offset,
     );
-    const [, suffix] = splitInlineContentAtOffset(block.inlineContent, normalized.focus.offset);
-    const merged = mergeAdjacentTextItems([...prefix, ...suffix], registry);
+    const [, afterPrefix] = splitInlineContentAtOffset(block.inlineContent, startOffset);
 
     // Collect embed-content ids referenced by the DELETED inline portion
     // (items[anchor.offset .. focus.offset)). Splitting afterPrefix at
     // (focus.offset - anchor.offset) yields the deleted slice as its
     // prefix. Per the "no orphaned blocks" invariant, dropped EmbedItems
     // own their referenced contentBlockId subtrees and must cascade-delete.
-    const deletedLength = normalized.focus.offset - normalized.anchor.offset;
+    const deletedLength = endOffset - startOffset;
     const [deletedItems] = splitInlineContentAtOffset(
       { items: afterPrefix },
       deletedLength,
     );
     const embedContentIds = new Set<BlockId>();
     collectEmbedContentSubtreeFromInlineContent(
-      state,
+      document,
       { items: deletedItems },
       embedContentIds,
     );
@@ -399,11 +403,10 @@ export function planDeleteRange(
       mode: "same-block",
       kind,
       blockId: block.id,
-      anchorOffset: normalized.anchor.offset,
-      focusOffset: normalized.focus.offset,
-      registry,
-      mergedItems: merged,
+      anchorOffset: startOffset,
+      focusOffset: endOffset,
       embedContentIds,
+      removedBookmarks,
     };
   }
 
@@ -412,22 +415,22 @@ export function planDeleteRange(
   // as the span's owning tree. The cross-parent refusal below guarantees both
   // endpoints share a parent (so a single `kind` covers the whole span);
   // `assertSameTree` re-verifies the focus + neighbors before any write.
-  const anchorResolved = resolveBlock(state, normalized.anchor.blockId);
+  const anchorResolved = resolveBlock(document, normalized.anchor.blockId);
   if (!anchorResolved) {
     throw new Error(`deleteRange: anchor block "${normalized.anchor.blockId}" not found`);
   }
   const { block: anchorBlock, kind } = anchorResolved;
-  const focusBlock = resolveBlock(state, normalized.focus.blockId)?.block ?? null;
+  const focusBlock = resolveBlock(document, normalized.focus.blockId)?.block ?? null;
   if (!focusBlock) {
     throw new Error(`deleteRange: focus block "${normalized.focus.blockId}" not found`);
   }
 
-  if (!anchorBlock.inlineContent || anchorBlock.firstChildId !== null) {
+  if (!isTextOrObject(anchorBlock)) {
     throw new Error(
       `deleteRange: anchor block "${normalized.anchor.blockId}" is a container, not a leaf`,
     );
   }
-  if (!focusBlock.inlineContent || focusBlock.firstChildId !== null) {
+  if (!isTextOrObject(focusBlock)) {
     throw new Error(
       `deleteRange: focus block "${normalized.focus.blockId}" is a container, not a leaf`,
     );
@@ -442,9 +445,7 @@ export function planDeleteRange(
   }
 
   // Defensive: same-parent + cross-block implies non-null parent (siblings
-  // can't span the root since the root has no siblings). Hoist into a const
-  // so the non-null narrowing survives into the transaction closure (avoids
-  // a non-null assertion when calling getYBlock(parentId)).
+  // can't span the root since the root has no siblings).
   const parentId = anchorBlock.parentId;
   if (parentId === null) {
     throw new Error(
@@ -452,43 +453,33 @@ export function planDeleteRange(
     );
   }
 
-  const anchorLen = inlineContentLength(anchorBlock.inlineContent);
+  const anchorContent = anchorBlock.inlineContent;
+  const focusContent = focusBlock.inlineContent;
+  const anchorLen = anchorContent === null ? 0 : inlineContentLength(anchorContent);
   if (normalized.anchor.offset < 0 || normalized.anchor.offset > anchorLen) {
     throw new Error(
       `deleteRange: anchor offset ${normalized.anchor.offset} out of range [0, ${anchorLen}] for block "${normalized.anchor.blockId}"`,
     );
   }
-  const focusLen = inlineContentLength(focusBlock.inlineContent);
+  const focusLen = focusContent === null ? 0 : inlineContentLength(focusContent);
   if (normalized.focus.offset < 0 || normalized.focus.offset > focusLen) {
     throw new Error(
       `deleteRange: focus offset ${normalized.focus.offset} out of range [0, ${focusLen}] for block "${normalized.focus.blockId}"`,
     );
   }
 
-  // Walk the parent's child sibling chain from anchor to focus, collecting
-  // intervening leaves. Throws if focus is not reachable (which would mean
-  // anchor doesn't precede focus in the chain — impossible after normalization
-  // unless state is corrupt).
-  const interveningIds: BlockId[] = [];
+  // Walk the parent's child sibling chain from anchor to focus, collecting the
+  // blocks removed whole: an object anchor, every intervening sibling (leaf,
+  // object or container — `removeBlockStorage` takes a subtree along), an object
+  // focus. Throws if focus is not reachable (which would mean anchor doesn't
+  // precede focus in the chain — impossible after normalization unless state is
+  // corrupt).
+  const interveningIds: BlockId[] = anchorContent === null ? [anchorBlock.id] : [];
   let cur: BlockId | null = anchorBlock.nextSiblingId;
   while (cur !== null && cur !== focusBlock.id) {
-    const node = resolveBlock(state, cur)?.block ?? null;
+    const node = resolveBlock(document, cur)?.block ?? null;
     if (!node) {
       throw new Error(`deleteRange: intervening sibling "${cur}" not found`);
-    }
-    // Defensive (S-E6): the cross-block delete removes each intervening
-    // sibling via a flat `yTree.delete` — which would ORPHAN a container's
-    // subtree (its descendants are never visited or cascade-deleted). Refuse
-    // a container in the intervening run rather than silently corrupt state;
-    // action handlers must decompose such a span (the same stance as the
-    // cross-parent refusal above). Leaves are `inlineContent !== null` and
-    // `firstChildId === null`.
-    if (node.firstChildId !== null || node.inlineContent === null) {
-      throw new Error(
-        `deleteRange: intervening sibling "${cur}" is a container, not a leaf; ` +
-          `cross-block delete spanning a container is not supported ` +
-          `(action handlers should decompose into per-block operations).`,
-      );
     }
     interveningIds.push(cur);
     cur = node.nextSiblingId;
@@ -498,6 +489,15 @@ export function planDeleteRange(
       `deleteRange: focus block "${focusBlock.id}" is not reachable from anchor "${anchorBlock.id}" in the parent's sibling chain`,
     );
   }
+  if (focusContent === null) interveningIds.push(focusBlock.id);
+
+  // The seam: the surviving focus; the anchor when the end is an object; the first
+  // text block after the span when both endpoints are objects.
+  const seamId =
+    focusContent !== null ? focusBlock.id : anchorContent !== null ? anchorBlock.id : firstTextAfter(document, focusBlock.id)?.blockId ?? null;
+  if (seamId === null) {
+    throw new Error(`deleteRange: no text block follows the objects "${anchorBlock.id}".."${focusBlock.id}" to hold the seam`);
+  }
 
   // Validate the focus's old nextSibling rewire-target now (outside the
   // transaction) so the "focus block's next sibling not found" error
@@ -505,13 +505,13 @@ export function planDeleteRange(
   // last-child rewire branch.
   const focusNextId = focusBlock.nextSiblingId;
   if (focusNextId !== null) {
-    if (resolveBlock(state, focusNextId) === null) {
+    if (resolveBlock(document, focusNextId) === null) {
       throw new Error(
         `deleteRange: focus block's next sibling "${focusNextId}" not found`,
       );
     }
   } else {
-    if (resolveBlock(state, parentId) === null) {
+    if (resolveBlock(document, parentId) === null) {
       throw new Error(
         `deleteRange: parent "${parentId}" of anchor block not found`,
       );
@@ -519,65 +519,62 @@ export function planDeleteRange(
   }
 
   // Dev-only single-tree invariant: every block this op deletes / rewires
-  // (focus, intervening leaves, focus's old next, the parent) must live in the
+  // (focus, intervening blocks, focus's old next, the parent) must live in the
   // same tree as the anchor (`kind`); otherwise the kind-routed writes below
   // would corrupt state. Production no-op.
   assertSameTree(
-    state,
+    document,
     kind,
     [focusBlock.id, focusNextId, parentId, ...interveningIds],
     "deleteRange",
   );
 
-  // Build merged anchor inline content (pure JS — Y materialization happens
-  // inside the transaction via buildYInlineContent).
-  const [anchorPrefix, anchorDeletedSuffix] = splitInlineContentAtOffset(
-    anchorBlock.inlineContent,
-    normalized.anchor.offset,
-  );
-  const [focusDeletedPrefix, focusSuffix] = splitInlineContentAtOffset(
-    focusBlock.inlineContent,
-    normalized.focus.offset,
-  );
-  const mergedItems = mergeAdjacentTextItems([...anchorPrefix, ...focusSuffix], registry);
+  // The anchor keeps [0, anchorOffset); the focus suffix follows it. Both endpoints
+  // are snapped OUT to grapheme boundaries ONCE (anchor backward, focus forward), so
+  // the cuts and the seam agree. An object endpoint has no text: offset 0, nothing cut.
+  const { span: wide, removed: removedBookmarks } = bookmarkDeletionSpan(document, normalized);
+  const anchorOffset = anchorContent === null ? 0 : snapOffset(anchorContent.items, wide.anchor.offset);
+  const focusOffset = focusContent === null ? 0 : snapOffset(focusContent.items, wide.focus.offset, 1);
 
   // Collect embed-content ids referenced by the DELETED inline portion of
   // the cross-block range. The deleted portion is:
   //   - anchor suffix: items[anchor.offset..) of anchorBlock
-  //   - all intervening leaves' items
+  //   - every text block of the blocks removed whole (their subtrees)
   //   - focus prefix: items[..focus.offset) of focusBlock
   // Per the "no orphaned blocks" invariant, dropped EmbedItems own their
   // referenced contentBlockId subtrees and must cascade-delete.
   const embedContentIds = new Set<BlockId>();
-  collectEmbedContentSubtreeFromInlineContent(
-    state,
-    { items: anchorDeletedSuffix },
-    embedContentIds,
-  );
-  for (const id of interveningIds) {
-    const interveningBlock = resolveBlock(state, id)?.block ?? null;
-    if (interveningBlock === null || interveningBlock.inlineContent === null) continue;
-    collectEmbedContentSubtreeFromInlineContent(
-      state,
-      interveningBlock.inlineContent,
-      embedContentIds,
-    );
+  if (anchorContent !== null) {
+    const [, anchorDeletedSuffix] = splitInlineContentAtOffset(anchorContent, anchorOffset);
+    collectEmbedContentSubtreeFromInlineContent(document, { items: anchorDeletedSuffix }, embedContentIds);
   }
-  collectEmbedContentSubtreeFromInlineContent(
-    state,
-    { items: focusDeletedPrefix },
-    embedContentIds,
-  );
+  for (const id of interveningIds) {
+    const after = nextBlockAfterSubtree(document, id);
+    for (let b: BlockId | null = id; b !== null && b !== after; b = nextBlockInDocOrder(document, b)) {
+      const content = resolveBlock(document, b)?.block.inlineContent ?? null;
+      if (content !== null) collectEmbedContentSubtreeFromInlineContent(document, content, embedContentIds);
+    }
+  }
+  if (focusContent !== null) {
+    const [focusDeletedPrefix] = splitInlineContentAtOffset(focusContent, focusOffset);
+    collectEmbedContentSubtreeFromInlineContent(document, { items: focusDeletedPrefix }, embedContentIds);
+  }
 
   return {
     mode: "cross-block",
     kind,
-    anchorId: anchorBlock.id,
-    focusId: focusBlock.id,
+    anchorId: anchorContent === null ? null : anchorBlock.id,
+    focusId: focusContent === null ? null : focusBlock.id,
     interveningIds,
-    focusNextId,
-    parentId,
-    mergedItems,
+    seamId,
+    anchorOffset,
+    focusOffset,
     embedContentIds,
+    removedBookmarks,
   };
+}
+
+/** A span endpoint `deleteRange` accepts: a text leaf, or an object (`isObjectBlock`) covered whole. */
+function isTextOrObject(block: Block): boolean {
+  return (block.inlineContent !== null && block.firstChildId === null) || isObjectBlock(block);
 }

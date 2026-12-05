@@ -15,7 +15,7 @@ void main() {
       [4, 5],
     ]);
     expect(run.unbreakableRunInlineSize, 40);
-    expect(run.breakOpportunities.single.clusterIndex, 4);
+    expect(run.breakOpportunities.map((b) => b.clusterIndex), [1, 4]);
     expect(run.ascent + run.descent + run.lineGap, 20);
   });
 

@@ -1,7 +1,7 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
 import { getBlock, mergeBlockAttrs } from "../../state";
-import type { BlockId } from "../../state";
-import { rebuildTrees } from "./helpers";
+import type { ActionOf } from "../editor-action";
 
 /**
  * `SET_IMAGE_ALT` handler — sets the accessible name (`alt`) on an `image` block;
@@ -24,34 +24,22 @@ import { rebuildTrees } from "./helpers";
  * already-unlabeled image). Selection is UNCHANGED. One undo entry.
  */
 export function handleSetImageAlt(
-  editor: EditorState,
-  blockId: BlockId,
-  alt: string | null,
-  config: EditorConfig,
-): EditorState {
-  const block = getBlock(editor.state, blockId);
-  if (block === null || block.type !== "image") return editor;
+  editor: Editor,
+  { blockId, alt }: ActionOf<"SET_IMAGE_ALT">,
+): Edit | null {
+  const block = getBlock(editor.document, blockId);
+  if (block === null || block.type !== "image") return null;
 
   // A string (incl. "") SETS alt; null CLEARS it. The empty string is a distinct
   // DECORATIVE marker, so it is stored as a present key — never collapsed to
   // absence the way SET_IMAGE_WRAP collapses its "break" default.
   const incoming = alt === null ? { alt: undefined } : { alt };
   const result = mergeBlockAttrs(
-    editor.state,
+    editor.document,
     blockId,
     incoming,
-    config.attrRegistry,
   );
-  if (result.state === editor.state) return editor;
+  if (result.document === editor.document) return null;
 
-  editor.history.commit(result, {
-    before: editor.selection,
-    after: editor.selection,
-  });
-  return rebuildTrees(
-    { ...editor, state: result.state },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  return { change: result };
 }

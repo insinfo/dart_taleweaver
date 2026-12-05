@@ -1,8 +1,8 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
 import { getBlock, mergeBlockAttrs } from "../../state";
 import type { BlockId } from "../../state";
-import type { TabStop } from "../../styles/tab-stops";
-import { rebuildTrees } from "./helpers";
+import type { ActionOf } from "../editor-action";
 
 /**
  * `SET_TAB_STOPS` handler — sets the per-block `tabStops` attr on the target
@@ -24,35 +24,24 @@ import { rebuildTrees } from "./helpers";
  *  - the target block is not a MAIN-tree block — `getBlock` is used intentionally
  *    (main-tree only): a tab-stop edit (from a future ruler UI) targets a main-body
  *    paragraph, so a `blockId` referring to an embed/template-body block (a footnote,
- *    header, or footer body) is silently refused. (Editing tab stops on a paragraph
- *    inside an embed/template body is a named follow-up alongside the ruler UI.)
+ *    header, or footer body) is silently refused — tab stops inside an
+ *    embed/template body cannot be set through this action.
  *  - the merge produced no change (identical stops already present) — the
  *    identity guard, mirroring `handleSetTextAlign`.
  *
  * Selection is UNCHANGED: tab stops are a block-geometry change, not a caret move.
  */
 export function handleSetTabStops(
-  editor: EditorState,
-  blockId: BlockId,
-  tabStops: readonly TabStop[],
-  config: EditorConfig,
-): EditorState {
-  if (getBlock(editor.state, blockId) === null) return editor;
+  editor: Editor,
+  { blockId, tabStops }: ActionOf<"SET_TAB_STOPS">,
+): Edit | null {
+  if (getBlock(editor.document, blockId) === null) return null;
 
-  const result = mergeBlockAttrs(editor.state, blockId, { tabStops }, config.attrRegistry);
+  const result = mergeBlockAttrs(editor.document, blockId, { tabStops });
   // No-op merge (identical stops already present): same state ref → return the
   // input editor unchanged so the "no change → same reference" contract holds.
-  if (result.state === editor.state) return editor;
+  if (result.document === editor.document) return null;
 
   const dirtyIds = new Set<BlockId>(result.dirtyIds);
-  editor.history.commit(
-    { state: result.state, dirtyIds },
-    { before: editor.selection, after: editor.selection },
-  );
-  return rebuildTrees(
-    { ...editor, state: result.state },
-    editor,
-    config,
-    dirtyIds,
-  );
+  return { change: { document: result.document, dirtyIds } };
 }

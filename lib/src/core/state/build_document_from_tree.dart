@@ -5,6 +5,7 @@ library;
 
 import 'attrs.dart';
 import 'block_id.dart';
+import 'break_tags.dart';
 import 'inline_content.dart';
 import 'list_defs.dart';
 import 'state.dart';
@@ -19,6 +20,8 @@ sealed class BlockNode {
   const BlockNode();
   String get type;
   ReadonlyAttrs get attrs;
+  BreakSuggestion? get breakSuggestion;
+  ReadonlyAttrs? get markAttrs;
 }
 
 /// A declarative container node: children, NO inlineContent.
@@ -28,11 +31,17 @@ class ContainerBlockNode extends BlockNode {
   @override
   final ReadonlyAttrs attrs;
   final List<BlockNode> children;
+  @override
+  final BreakSuggestion? breakSuggestion;
+  @override
+  final ReadonlyAttrs? markAttrs;
 
   const ContainerBlockNode({
     required this.type,
     this.attrs = const {},
     required this.children,
+    this.breakSuggestion,
+    this.markAttrs,
   });
 }
 
@@ -43,11 +52,17 @@ class LeafBlockNode extends BlockNode {
   @override
   final ReadonlyAttrs attrs;
   final InlineContent inlineContent;
+  @override
+  final BreakSuggestion? breakSuggestion;
+  @override
+  final ReadonlyAttrs? markAttrs;
 
   const LeafBlockNode({
     required this.type,
     this.attrs = const {},
     required this.inlineContent,
+    this.breakSuggestion,
+    this.markAttrs,
   });
 }
 
@@ -98,6 +113,8 @@ State buildDocumentFromTree(
         prevSiblingId: prevSiblingId,
         nextSiblingId: nextSiblingId,
         inlineContent: node.inlineContent,
+        breakSuggestion: node.breakSuggestion,
+        markAttrs: node.markAttrs,
       );
       return;
     }
@@ -126,6 +143,8 @@ State buildDocumentFromTree(
       nextSiblingId: nextSiblingId,
       firstChildId: childIds.isNotEmpty ? childIds.first : null,
       lastChildId: childIds.isNotEmpty ? childIds.last : null,
+      breakSuggestion: container.breakSuggestion,
+      markAttrs: container.markAttrs,
     );
   }
 

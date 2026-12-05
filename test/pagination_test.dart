@@ -10,7 +10,9 @@ import 'package:taleweaver/src/core/styles/style.dart';
 import 'package:taleweaver/src/core/styles/writing_mode.dart';
 import 'package:taleweaver/src/core/state/block_id.dart';
 import 'package:taleweaver/src/core/footnotes/types.dart';
+import 'package:taleweaver/src/core/render/layout_metadata.dart';
 import 'package:taleweaver/src/core/render/render_node.dart';
+import 'package:taleweaver/src/core/print/layout/page_box.dart';
 import 'package:taleweaver/src/core/components/component_registry.dart';
 import 'package:taleweaver/src/core/state/state.dart';
 import 'package:taleweaver/src/core/state/block_position.dart';
@@ -144,9 +146,24 @@ void main() {
                 PrintPageMargins(top: 20, right: 20, bottom: 20, left: 20)),
         headerSlot: header,
         footerSlot: footer);
-    expect(pages, hasLength(2));
-    expect(pages.every((page) => identical(page.headerSlot, header)), isTrue);
-    expect(pages.every((page) => identical(page.footerSlot, footer)), isTrue);
+    // Growing slots (TS `computeSlotInsets`): the 3-line (60pt) header and
+    // footer exceed the 20pt margins, so each band grows to 60pt and the
+    // body area shrinks to 180 - 60 - 60 = 60pt (3 body lines per page).
+    expect(pages, hasLength(4));
+    for (final page in pages) {
+      expect(page.effectiveTopInset, 60);
+      expect(page.effectiveBottomInset, 60);
+      // Header at (margins.left, 0); footer at (left, pageHeight - inset).
+      expect(page.headerSlot!.key, 'header');
+      expect(page.headerSlot!.x, 20);
+      expect(page.headerSlot!.y, 0);
+      expect(page.footerSlot!.key, 'footer');
+      expect(page.footerSlot!.x, 20);
+      expect(page.footerSlot!.y, 180 - 60);
+      expect(page.children.first.y, 60);
+      expect(page.children.last.y + page.children.last.blockSize,
+          lessThanOrEqualTo(180 - 60));
+    }
     expect(
         pages.every((page) => !page.children.any(
             (child) => identical(child, header) || identical(child, footer))),
@@ -208,6 +225,48 @@ void main() {
     expect(pages.single.headerSlot!.children, hasLength(1));
   });
 
+  test('a shared template binds its page-field atoms per page', () {
+    final style = initialComputedStyle;
+    final block = layoutBlockText(
+        key: 'p',
+        text: 'abcdefghijklmnopqrst',
+        ownerBlockId: const BlockId('p'),
+        shaper: createMockShaper(10, 20),
+        style: style,
+        inlineSize: 25);
+    ElementBox field(String key, String kind) => createElementBox(
+          key,
+          const Style(display: Display.inlineBlock),
+          [createTextBox('$key/0', const Style(), '00')],
+          LayoutBoxMetadata(
+              embedType: 'page-field', fieldKind: kind, numberStyle: 'decimal'),
+        );
+    final header = createElementBox('header', const Style(), [
+      createElementBox('hp', const Style(display: Display.block), [
+        field('hp/inline/0', 'page-number'),
+        createTextBox('hp/inline/1', const Style(), '/'),
+        field('hp/inline/2', 'page-count'),
+      ]),
+    ]);
+    final pages = paginateBlockWithTemplateSlots(
+      block: block,
+      config: const PrintLayoutConfig(
+          pageSize: PrintPageSize(300, 180),
+          margins: PrintPageMargins(top: 20, right: 20, bottom: 20, left: 20)),
+      headerRender: header,
+      shaper: createMockShaper(10, 20),
+      fallbackStyle: style,
+    );
+    expect(pages, hasLength(2));
+    List<String> texts(PageBox page) => [
+          for (final b in page.headerSlot!.children.cast<BlockBox>())
+            for (final l in b.children.cast<LineBox>())
+              for (final r in l.children.cast<TextRunBox>()) r.text,
+        ];
+    expect(texts(pages[0]), ['1', '/', '2']);
+    expect(texts(pages[1]), ['2', '/', '2']);
+  });
+
   test('per-page template slots receive one-based page and count', () {
     final style = initialComputedStyle;
     final block = layoutBlockText(
@@ -237,8 +296,11 @@ void main() {
     expect(pages[0].headerSlot!.children.single, isA<BlockBox>());
     expect(pages[0].headerSlot!.key, 'header-1');
     expect(pages[1].headerSlot!.key, 'header-2');
+    // Page-relative: the 20pt footer fills the 20pt bottom band, ending at
+    // the sheet bottom (page height 180), not at the content-box bottom.
     expect(pages[0].footerSlot!.blockOffset + pages[0].footerSlot!.blockSize,
-        closeTo(140, 0.001));
+        closeTo(180, 0.001));
+    expect(pages[0].footerSlot!.x, 20);
   });
 
   test('state template pagination resolves page-field values per page', () {
@@ -311,7 +373,16 @@ void main() {
     expect(pages, hasLength(1));
     expect(pages.single.footnoteSlot, isNotNull);
     expect(pages.single.footnoteSlot!.children.single.key, 'fn');
-    expect(pages.single.footnoteSlot!.children.single.y, greaterThan(0));
+    // Bodies stack top-down in slot-local coordinates; the slot itself sits
+    // just above the bottom band (page height 180 - 20pt inset).
+    final slot = pages.single.footnoteSlot!;
+    expect(slot.children.single.y, 0);
+    expect(slot.x, 20);
+    expect(slot.y + slot.blockSize, 160);
+    expect(
+        slot.y,
+        greaterThanOrEqualTo(pages.single.children.last.y +
+            pages.single.children.last.blockSize));
   });
 
   test('pagination assigns nested footnote anchors to their host page', () {

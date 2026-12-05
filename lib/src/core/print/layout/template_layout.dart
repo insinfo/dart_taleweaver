@@ -12,17 +12,22 @@ import '../../layout/text_shaper.dart';
 import '../../render/render_node.dart';
 import '../../state/block_id.dart';
 import '../../styles/computed_style.dart';
+import '../../styles/length.dart';
 import '../../styles/style.dart';
 import 'bfc.dart';
 import 'layout_box.dart';
+import 'table_grid.dart';
 import 'table_layout.dart';
 
+/// [fieldWidths] carries grown layout-field reservations by render key into
+/// the leaf paragraphs' [layoutBlockInline] (e.g. TOC page atoms).
 BlockBox layoutTemplateRenderNode({
   required RenderNode root,
   required TextShaper shaper,
   required double inlineSize,
   required ComputedStyle fallbackStyle,
   Hyphenator? hyphenator,
+  Map<String, double>? fieldWidths,
 }) {
   final children = <LayoutBox>[];
   if (root is ElementBox) {
@@ -36,8 +41,16 @@ BlockBox layoutTemplateRenderNode({
       if (child is ElementBox &&
           (child.metadata?.columnWidths != null ||
               child.style.display == Display.table)) {
-        children.add(
-            _layoutTable(child, shaper, inlineSize, fallbackStyle, hyphenator));
+        final table = _layoutTable(
+            child,
+            _FlowContext(
+                shaper: shaper,
+                fallbackStyle: root.computedStyle ?? fallbackStyle,
+                hyphenator: hyphenator,
+                fieldWidths: fieldWidths),
+            inlineSize);
+        children.add(_place(table, 0, flowOffset));
+        flowOffset += table.blockSize;
         continue;
       }
       final image = child is ElementBox ? child.metadata?.image : null;
@@ -112,15 +125,30 @@ BlockBox layoutTemplateRenderNode({
       final availableInline = (inlineSize - leftFloat - rightFloat)
           .clamp(1.0, inlineSize)
           .toDouble();
-      final laidOut = layoutBlockText(
-          key: child.key,
-          text: text,
-          ownerBlockId: BlockId(_ownerKey(child.key)),
-          shaper: shaper,
-          style: style,
-          inlineSize: availableInline,
-          blockOffset: flowOffset,
-          hyphenator: hyphenator);
+      // A leaf paragraph (inline content only) keeps its inline semantics —
+      // atomic embeds (page fields, images, footnote markers), per-run
+      // styles, alignment and tabs — via [layoutBlockInline]. Containers with
+      // nested block children keep the flattened text path.
+      final laidOut = child is ElementBox && _isInlineLeaf(child)
+          ? layoutBlockInline(
+              node: child,
+              key: child.key,
+              ownerBlockId: BlockId(_ownerKey(child.key)),
+              shaper: shaper,
+              style: style,
+              inlineSize: availableInline,
+              blockOffset: flowOffset,
+              hyphenator: hyphenator,
+              fieldWidths: fieldWidths)
+          : layoutBlockText(
+              key: child.key,
+              text: text,
+              ownerBlockId: BlockId(_ownerKey(child.key)),
+              shaper: shaper,
+              style: style,
+              inlineSize: availableInline,
+              blockOffset: flowOffset,
+              hyphenator: hyphenator);
       children.add(_offsetInline(laidOut, leftFloat));
       flowOffset += laidOut.blockSize;
     }
@@ -204,57 +232,434 @@ LayoutBox _offsetInline(LayoutBox source, double delta) {
         endsWithHyphen: source.endsWithHyphen);
   }
   if (source is TextRunBox) {
-    return TextRunBox(
-        key: source.key,
-        inlineOffset: source.inlineOffset + delta,
-        blockOffset: source.blockOffset,
-        inlineSize: source.inlineSize,
-        blockSize: source.blockSize,
-        x: source.x + delta,
-        y: source.y,
-        width: source.width,
-        height: source.height,
-        writingMode: source.writingMode,
-        direction: source.direction,
-        computedStyle: source.computedStyle,
-        usedStyle: source.usedStyle,
-        text: source.text,
-        offsetLength: source.offsetLength);
+    return source.copyWith(
+        inlineOffset: source.inlineOffset + delta, x: source.x + delta);
   }
   return source;
 }
 
-TableBox _layoutTable(ElementBox table, TextShaper shaper, double inlineSize,
-    ComputedStyle fallbackStyle, Hyphenator? hyphenator) {
-  final style = table.computedStyle ?? fallbackStyle;
-  final rows = <List<TableCellInput>>[];
-  for (final row in table.children.whereType<ElementBox>()) {
-    final cells = <TableCellInput>[];
-    for (final cell in row.children.whereType<ElementBox>()) {
-      final cellStyle = cell.computedStyle ?? fallbackStyle;
-      final text = _textContent(cell);
-      final box = layoutBlockText(
-          key: cell.key,
-          text: text,
-          ownerBlockId: BlockId(_ownerKey(cell.key)),
-          shaper: shaper,
-          style: cellStyle,
-          inlineSize: inlineSize,
-          hyphenator: hyphenator);
-      cells.add(
-          TableCellInput(BlockId(_ownerKey(cell.key)), box, cell.metadata));
+/// Shared inputs of the table / cell formatting contexts.
+class _FlowContext {
+  final TextShaper shaper;
+  final ComputedStyle fallbackStyle;
+  final Hyphenator? hyphenator;
+  final Map<String, double>? fieldWidths;
+
+  const _FlowContext({
+    required this.shaper,
+    required this.fallbackStyle,
+    required this.hyphenator,
+    required this.fieldWidths,
+  });
+}
+
+class _RowGroup {
+  final String key;
+  final List<ElementBox> cells;
+  const _RowGroup(this.key, this.cells);
+}
+
+/// TS `anonymousBlockKey`: the key of an anonymous row / cell / block box.
+String _anonymousBlockKey(String parentKey, int positionalIndex) =>
+    '$parentKey/anon[$positionalIndex]';
+
+Display? _displayOf(ElementBox node) =>
+    node.computedStyle?.display ?? node.style.display;
+
+/// A table child is a row when it says so; an UNSTYLED element (no display
+/// at all, e.g. a hand-built uncascaded tree) keeps the legacy row reading.
+bool _isRowElement(RenderNode node) =>
+    node is ElementBox &&
+    (_displayOf(node) == Display.tableRow || _displayOf(node) == null);
+
+bool _isCellElement(RenderNode node) =>
+    node is ElementBox &&
+    (_displayOf(node) == Display.tableCell || _displayOf(node) == null);
+
+/// TS `groupTableRows` + `groupRowCells`: bare cells (and any other non-row
+/// content) directly in the table form anonymous rows; non-cell content in a
+/// row forms anonymous cells (`<parent>/anon[<index>]`).
+List<_RowGroup> _groupTableRows(ElementBox table, ComputedStyle tableStyle) {
+  final out = <_RowGroup>[];
+  List<RenderNode>? pending;
+  void flush() {
+    final content = pending;
+    if (content == null) return;
+    final key = _anonymousBlockKey(table.key, out.length);
+    out.add(_RowGroup(key, _groupRowCells(key, content, tableStyle)));
+    pending = null;
+  }
+
+  for (final child in table.children) {
+    if (_isRowElement(child)) {
+      flush();
+      final row = child as ElementBox;
+      out.add(_RowGroup(
+          row.key,
+          _groupRowCells(
+              row.key, row.children, row.computedStyle ?? tableStyle)));
+    } else {
+      (pending ??= <RenderNode>[]).add(child);
     }
-    if (cells.isNotEmpty) rows.add(cells);
+  }
+  flush();
+  return out;
+}
+
+List<ElementBox> _groupRowCells(
+    String rowKey, List<RenderNode> children, ComputedStyle rowStyle) {
+  final out = <ElementBox>[];
+  List<RenderNode>? pending;
+  void flush() {
+    final content = pending;
+    if (content == null) return;
+    pending = null;
+    // Whitespace-only text between cells produces no anonymous cell.
+    if (content.every((n) => n is TextBox && n.text.trim().isEmpty)) return;
+    out.add(ElementBox(
+        key: _anonymousBlockKey(rowKey, out.length),
+        style: const Style(display: Display.tableCell),
+        computedStyle: rowStyle,
+        children: content));
+  }
+
+  for (final child in children) {
+    if (_isCellElement(child)) {
+      flush();
+      out.add(child as ElementBox);
+    } else {
+      (pending ??= <RenderNode>[]).add(child);
+    }
+  }
+  flush();
+  return out;
+}
+
+/// TS `table-fc.ts` `layoutTable`: every cell is its own block formatting
+/// context laid out at the summed width of the columns it spans. Its block
+/// children stack vertically — leaf paragraphs through the IFC
+/// ([layoutBlockInline], owned by the PARAGRAPH id so caret / hit-test /
+/// selection resolve to paragraph positions and per-run styles, alignment,
+/// atomic embeds and layout-field atoms survive), nested tables
+/// recursively. The cell box is as tall as its stacked content plus its own
+/// padding and borders.
+TableBox _layoutTable(ElementBox table, _FlowContext ctx, double inlineSize) {
+  final style = table.computedStyle ?? ctx.fallbackStyle;
+  final groups = _groupTableRows(table, style);
+  final grid = assignPrintTableGrid([
+    for (final row in groups)
+      [
+        for (final cell in row.cells)
+          GridCellInput(BlockId(cell.key), cell.metadata)
+      ],
+  ]);
+  final widths = resolveTableColumnWidths(
+      table.metadata?.columnWidths, grid.columnCount, inlineSize);
+  final placements = {for (final p in grid.cells) p.cellId.value: p};
+  final rows = <List<TableCellInput>>[];
+  final rowKeys = <String>[];
+  for (final row in groups) {
+    final cells = <TableCellInput>[];
+    for (final cell in row.cells) {
+      final placement = placements[cell.key];
+      var cellInline = 0.0;
+      if (placement != null) {
+        for (var c = placement.gridCol;
+            c < placement.gridCol + placement.colSpan && c < widths.length;
+            c++) {
+          cellInline += widths[c];
+        }
+      }
+      final cellCtx = _FlowContext(
+          shaper: ctx.shaper,
+          fallbackStyle: style,
+          hyphenator: ctx.hyphenator,
+          fieldWidths: ctx.fieldWidths);
+      final box = _layoutContainer(cell, cellInline, cellCtx, isCell: true);
+      cells.add(TableCellInput(BlockId(cell.key), box, cell.metadata));
+    }
+    rows.add(cells);
+    rowKeys.add(row.key);
   }
   return composeTableLayout(
       key: table.key,
       rows: rows,
+      rowKeys: rowKeys,
       inlineSize: inlineSize,
       writingMode: style.writingMode,
       direction: style.direction,
-      columnWidths: table.metadata?.columnWidths,
+      columnWidths: widths,
+      columnWidthsResolved: true,
       headerRowCount: table.metadata?.headerRowCount ?? 0,
       computedStyle: style);
+}
+
+/// Border + padding of a block container, resolved against [inlineSize].
+({double inlineStart, double inlineEnd, double blockStart, double blockEnd})
+    _chrome(ComputedStyle style, double inlineSize) {
+  double len(ComputedLength value) => switch (value) {
+        ComputedPxLength(:final value) => value,
+        ComputedPercentLength(:final value) => inlineSize * value / 100.0,
+      };
+  double border(BorderStyle s, double width) =>
+      s == BorderStyle.none ? 0.0 : width;
+  return (
+    inlineStart: len(style.paddingInlineStart) +
+        border(style.borderInlineStartStyle, style.borderInlineStartWidth),
+    inlineEnd: len(style.paddingInlineEnd) +
+        border(style.borderInlineEndStyle, style.borderInlineEndWidth),
+    blockStart: len(style.paddingBlockStart) +
+        border(style.borderBlockStartStyle, style.borderBlockStartWidth),
+    blockEnd: len(style.paddingBlockEnd) +
+        border(style.borderBlockEndStyle, style.borderBlockEndWidth),
+  );
+}
+
+/// Lay out a block container (a table cell, or a nested container inside
+/// one) as a BFC: its border + padding inset the content box, then its
+/// children flow vertically ([_layoutFlow]). A container holding only inline
+/// content (a cell whose text sits directly in it) is its own IFC, owned by
+/// the container's id.
+BlockBox _layoutContainer(ElementBox node, double inlineSize, _FlowContext ctx,
+    {bool isCell = false}) {
+  final style = node.computedStyle ?? ctx.fallbackStyle;
+  final chrome = _chrome(style, inlineSize);
+  final contentInline = (inlineSize - chrome.inlineStart - chrome.inlineEnd)
+      .clamp(0.0, double.infinity)
+      .toDouble();
+  final children = <LayoutBox>[];
+  double contentHeight;
+  if (_isInlineLeaf(node)) {
+    final laid = layoutBlockInline(
+        node: node,
+        key: node.key,
+        ownerBlockId: BlockId(_ownerKey(node.key)),
+        shaper: ctx.shaper,
+        style: style,
+        inlineSize: contentInline,
+        hyphenator: ctx.hyphenator,
+        fieldWidths: ctx.fieldWidths);
+    for (final line in laid.children) {
+      children.add(_place(
+          line, chrome.inlineStart + line.x, chrome.blockStart + line.y));
+    }
+    contentHeight = laid.blockSize;
+  } else {
+    final childCtx = _FlowContext(
+        shaper: ctx.shaper,
+        fallbackStyle: style,
+        hyphenator: ctx.hyphenator,
+        fieldWidths: ctx.fieldWidths);
+    contentHeight = _layoutFlow(node, contentInline, childCtx,
+        chrome.inlineStart, chrome.blockStart, children);
+  }
+  final blockSize = chrome.blockStart + contentHeight + chrome.blockEnd;
+  return BlockBox(
+      key: node.key,
+      inlineOffset: 0,
+      blockOffset: 0,
+      inlineSize: inlineSize,
+      blockSize: blockSize,
+      x: 0,
+      y: 0,
+      width: inlineSize,
+      height: blockSize,
+      writingMode: style.writingMode,
+      direction: style.direction,
+      computedStyle: style,
+      children: children,
+      ownerBlockId: isCell ? null : BlockId(_ownerKey(node.key)));
+}
+
+/// Stack [parent]'s block-level children vertically at ([originX],
+/// [originY]) into [out]; returns the stacked content height. Consecutive
+/// inline-level children (text / inline elements next to blocks) are wrapped
+/// in an anonymous block (`<parent>/anon[<i>]`, TS `group-children`) owned
+/// by the parent.
+double _layoutFlow(ElementBox parent, double inlineSize, _FlowContext ctx,
+    double originX, double originY, List<LayoutBox> out) {
+  var cursor = originY;
+  var anonymousIndex = 0;
+  List<RenderNode>? pendingInline;
+
+  void add(LayoutBox box) {
+    out.add(_place(box, originX + box.x, cursor));
+    cursor += box.blockSize;
+  }
+
+  void flushInline() {
+    final content = pendingInline;
+    pendingInline = null;
+    if (content == null ||
+        content.every((n) => n is TextBox && n.text.trim().isEmpty)) {
+      return;
+    }
+    final anonymous = ElementBox(
+        key: _anonymousBlockKey(parent.key, anonymousIndex++),
+        style: const Style(),
+        computedStyle: ctx.fallbackStyle,
+        children: content);
+    add(layoutBlockInline(
+        node: anonymous,
+        key: anonymous.key,
+        ownerBlockId: BlockId(_ownerKey(parent.key)),
+        shaper: ctx.shaper,
+        style: ctx.fallbackStyle,
+        inlineSize: inlineSize,
+        hyphenator: ctx.hyphenator,
+        fieldWidths: ctx.fieldWidths));
+  }
+
+  for (final child in parent.children) {
+    if (child is! ElementBox || _isInlineLevel(child)) {
+      (pendingInline ??= <RenderNode>[]).add(child);
+      continue;
+    }
+    flushInline();
+    final display = _displayOf(child);
+    if (display == Display.none) continue;
+    final style = child.computedStyle ?? ctx.fallbackStyle;
+    final meta = child.metadata;
+    if (meta?.columnWidths != null || display == Display.table) {
+      add(_layoutTable(child, ctx, inlineSize));
+    } else if (meta?.image != null) {
+      final image = meta!.image!;
+      add(ImageBox(
+          key: child.key,
+          inlineOffset: 0,
+          blockOffset: 0,
+          inlineSize: image.width,
+          blockSize: image.height,
+          x: 0,
+          y: 0,
+          width: image.width,
+          height: image.height,
+          writingMode: style.writingMode,
+          direction: style.direction,
+          computedStyle: style,
+          src: image.src,
+          alt: image.alt));
+    } else if (meta?.horizontalLine == true) {
+      add(BlockBox(
+          key: child.key,
+          inlineOffset: 0,
+          blockOffset: 0,
+          inlineSize: inlineSize,
+          blockSize: 1,
+          x: 0,
+          y: 0,
+          width: inlineSize,
+          height: 1,
+          writingMode: style.writingMode,
+          direction: style.direction,
+          computedStyle: style,
+          ownerBlockId: BlockId(_ownerKey(child.key))));
+    } else if (_isInlineLeaf(child)) {
+      add(layoutBlockInline(
+          node: child,
+          key: child.key,
+          ownerBlockId: BlockId(_ownerKey(child.key)),
+          shaper: ctx.shaper,
+          style: style,
+          inlineSize: inlineSize,
+          hyphenator: ctx.hyphenator,
+          fieldWidths: ctx.fieldWidths));
+    } else {
+      add(_layoutContainer(child, inlineSize, ctx));
+    }
+  }
+  flushInline();
+  return cursor - originY;
+}
+
+/// Whether [node] participates in its parent's inline formatting context
+/// (TS `isInlineChild`): text, inline embeds, inline / inline-block boxes.
+bool _isInlineLevel(ElementBox node) {
+  if (node.metadata?.embedType != null) return true;
+  return switch (_displayOf(node)) {
+    Display.inline || Display.inlineBlock || Display.contents => true,
+    _ => false,
+  };
+}
+
+/// [box] moved to ([x], [y]) in its parent's coordinate space. Descendants
+/// are parent-relative, so only the box itself is rewritten.
+LayoutBox _place(LayoutBox box, double x, double y) {
+  if (box.x == x && box.y == y) return box;
+  final dx = x - box.x;
+  final dy = y - box.y;
+  return switch (box) {
+    BlockBox() => BlockBox(
+        key: box.key,
+        inlineOffset: box.inlineOffset + dx,
+        blockOffset: box.blockOffset + dy,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: box.children,
+        ownerBlockId: box.ownerBlockId),
+    LineBox() => LineBox(
+        key: box.key,
+        inlineOffset: box.inlineOffset + dx,
+        blockOffset: box.blockOffset + dy,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: box.children,
+        baseline: box.baseline,
+        ownerBlockId: box.ownerBlockId,
+        offsetStart: box.offsetStart,
+        endsWithHyphen: box.endsWithHyphen),
+    TableBox() => TableBox(
+        key: box.key,
+        inlineOffset: box.inlineOffset + dx,
+        blockOffset: box.blockOffset + dy,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: box.children,
+        columnWidths: box.columnWidths,
+        rowHeights: box.rowHeights,
+        headerRowCount: box.headerRowCount),
+    ImageBox() => ImageBox(
+        key: box.key,
+        inlineOffset: box.inlineOffset + dx,
+        blockOffset: box.blockOffset + dy,
+        inlineSize: box.inlineSize,
+        blockSize: box.blockSize,
+        x: x,
+        y: y,
+        width: box.width,
+        height: box.height,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        src: box.src,
+        alt: box.alt),
+    _ => box,
+  };
 }
 
 String _textContent(RenderNode node) {
@@ -271,6 +676,27 @@ String _textContent(RenderNode node) {
     return parts.join(hasElementChild ? '\n' : '');
   }
   return '';
+}
+
+/// Whether [node] holds only inline content (text runs and inline/atomic
+/// elements) — i.e. it is a leaf paragraph, not a block container.
+bool _isInlineLeaf(ElementBox node) {
+  for (final child in node.children) {
+    if (child is! ElementBox) continue;
+    if (child.metadata?.embedType != null) continue;
+    // TS `isInlineChild`: an uncascaded display-less element is block-level.
+    final display = child.computedStyle?.display ?? child.style.display;
+    switch (display) {
+      case Display.inline ||
+            Display.inlineBlock ||
+            Display.none ||
+            Display.contents:
+        continue;
+      default:
+        return false;
+    }
+  }
+  return true;
 }
 
 String _ownerKey(String key) {

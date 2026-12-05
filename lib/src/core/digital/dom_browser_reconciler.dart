@@ -6,6 +6,7 @@ import 'package:web/web.dart' as web;
 
 import '../cascade/attr_registry.dart';
 import '../components/component_registry.dart';
+import '../decorations/decorations.dart';
 import '../state/block_id.dart';
 import '../state/state.dart';
 import '../state/suggestions.dart';
@@ -27,6 +28,7 @@ class DigitalDomReconciler {
   SuggestionView suggestionView;
   web.Element? _root;
   State? _state;
+  DecorationSet _decorations = emptyDecorationSet;
   web.ResizeObserver? _tabLayoutResizeObserver;
   int? _tabLayoutFrame;
 
@@ -43,6 +45,9 @@ class DigitalDomReconciler {
 
   web.Element? get root => _root;
   State? get state => _state;
+
+  /// The view-only decorations drawn by the last [mount] / [reconcile].
+  DecorationSet get decorations => _decorations;
 
   /// Re-renders a template projection with concrete PAGE/NUMPAGES values.
   ///
@@ -63,8 +68,10 @@ class DigitalDomReconciler {
     if (current != null) reconcile(current);
   }
 
-  void mount(State state) {
+  /// Renders [state] (with [decorations], when given) below [host].
+  void mount(State state, {DecorationSet? decorations}) {
     destroy();
+    if (decorations != null) _decorations = decorations;
     final next = _render(state);
     host.appendChild(next);
     _root = next;
@@ -74,7 +81,10 @@ class DigitalDomReconciler {
     _scheduleTabLayout();
   }
 
-  void reconcile(State state) {
+  /// Brings the DOM in line with [state] and [decorations] (default: the
+  /// decorations drawn last), keeping keyed block elements.
+  void reconcile(State state, {DecorationSet? decorations}) {
+    if (decorations != null) _decorations = decorations;
     if (_root == null) {
       mount(state);
       return;
@@ -143,10 +153,11 @@ class DigitalDomReconciler {
         suggestionView: suggestionView,
         pageNumber: templatePageNumber,
         pageCount: templatePageCount,
+        decorations: _decorations,
       );
     }
     return renderDocumentToDom(state, components, attrs, document,
-        suggestionView: suggestionView);
+        suggestionView: suggestionView, decorations: _decorations);
   }
 }
 

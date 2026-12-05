@@ -119,6 +119,8 @@ class YItem extends YStruct {
   @override
   bool get deleted => isDeleted;
 
+  YId get lastId => YId(id.client, id.clock + length - 1);
+
   void delete() => isDeleted = true;
 
   @override
@@ -152,6 +154,15 @@ class YStructStore {
 
   /// Delete ranges received before their corresponding structs.
   final YIdSet pendingDeletes = YIdSet();
+
+  /// Invoked after a live item holding a shared type ([YTypeContent]) is
+  /// deleted, so the owner can delete the type's children as Yjs
+  /// `ContentType.delete` does.
+  void Function(YId typeItem)? onTypeItemDeleted;
+
+  /// Maps deleted item IDs to their redone replacement IDs (Yjs `Item.redone`),
+  /// allowing relative positions to follow items across collaborative undo/redo.
+  final Map<YId, YId> redone = {};
 
   YIdSet get deleteSet {
     final result = YIdSet();
@@ -214,11 +225,14 @@ class YStructStore {
             !_equivalent(value, struct)) {
           if (value is YItem &&
               struct is YItem &&
-              struct.deleted &&
-              !value.deleted &&
               _equivalentIgnoringDeleted(value, struct)) {
-            value.delete();
-            return [value];
+            if (struct.deleted && !value.deleted) {
+              value.delete();
+              return [value];
+            }
+            if (value.deleted && !struct.deleted) {
+              return const [];
+            }
           }
           throw StateError('Conflicting struct payload at ${struct.id}');
         }
@@ -233,7 +247,11 @@ class YStructStore {
       }
       throw StateError('Conflicting struct at ${struct.id}');
     }
-    if (getClock(struct.id.client) < struct.id.clock) {
+    if (getClock(struct.id.client) < struct.id.clock ||
+        _missingDependency(struct) != null) {
+      // Like Yjs `getMissing`: a struct is only integrated once its own
+      // client clock is contiguous and every causal reference (origin,
+      // rightOrigin, parent item) is known locally.
       final queue = pending.putIfAbsent(struct.id.client, () => []);
       if (queue.any((value) => value.id == struct.id)) return const [];
       queue.add(struct);
@@ -245,15 +263,56 @@ class YStructStore {
     }
     final added = <YStruct>[struct];
     add(struct);
-    final queue = pending[struct.id.client];
-    while (queue != null &&
-        queue.isNotEmpty &&
-        queue.first.id.clock == getClock(struct.id.client)) {
-      final next = queue.removeAt(0);
-      add(next);
-      added.add(next);
+    added.addAll(_drainPending());
+    return added;
+  }
+
+  /// First causal reference of [struct] that is not yet in this store.
+  YId? _missingDependency(YStruct struct) {
+    if (struct is! YItem) return null;
+    bool missing(YId? dep) =>
+        dep != null &&
+        dep.client != struct.id.client &&
+        dep.clock >= getClock(dep.client);
+    if (missing(struct.origin)) return struct.origin;
+    if (missing(struct.rightOrigin)) return struct.rightOrigin;
+    final parent = struct.parent;
+    if (parent is YId && missing(parent)) return parent;
+    return null;
+  }
+
+  /// Integrates pending structs whose clock gap and causal references are
+  /// now satisfied, repeating until no queue makes progress.
+  List<YStruct> _drainPending() {
+    final added = <YStruct>[];
+    var progressed = true;
+    while (progressed && pending.isNotEmpty) {
+      progressed = false;
+      for (final client in pending.keys.toList()) {
+        final queue = pending[client]!;
+        while (queue.isNotEmpty) {
+          final next = queue.first;
+          final clock = getClock(client);
+          final nextEnd = next.id.clock + next.length;
+          if (nextEnd <= clock) {
+            // Already integrated through another update.
+            queue.removeAt(0);
+            continue;
+          }
+          if (next.id.clock > clock || _missingDependency(next) != null) {
+            break;
+          }
+          queue.removeAt(0);
+          final integrated = next.id.clock < clock
+              ? _sliceStruct(next, clock - next.id.clock, nextEnd - clock)
+              : next;
+          add(integrated);
+          added.add(integrated);
+          progressed = true;
+        }
+        if (queue.isEmpty) pending.remove(client);
+      }
     }
-    if (queue != null && queue.isEmpty) pending.remove(struct.id.client);
     return added;
   }
 
@@ -271,6 +330,11 @@ class YStructStore {
       final take = remaining.clamp(1, current.length - offset);
       final before = offset;
       final after = current.length - offset - take;
+      final deletedType = current is YItem &&
+              !current.deleted &&
+              current.content is YTypeContent
+          ? current.id
+          : null;
       final replacement = <YStruct>[
         if (before > 0) _sliceStruct(current, 0, before),
         _deletedSlice(current, offset, take),
@@ -281,6 +345,7 @@ class YStructStore {
         ..insertAll(entry.index, replacement);
       clock += take;
       remaining -= take;
+      if (deletedType != null) onTypeItemDeleted?.call(deletedType);
     }
   }
 
@@ -300,17 +365,36 @@ class YStructStore {
     if (struct is YGC) return YGC(id, length);
     if (struct is YSkip) return YSkip(id, length);
     if (struct is YItem) {
-      final content = switch (struct.content) {
-        String value => value.substring(offset, offset + length),
-        List value => value.sublist(offset, offset + length),
-        YBinaryContent value =>
-          YBinaryContent(value.bytes.sublist(offset, offset + length)),
-        YDeletedContent() => YDeletedContent(length),
-        _ => throw StateError('Cannot split ${struct.content.runtimeType}'),
-      };
+      final dynamic content;
+      if (offset == 0 && length == struct.length) {
+        content = switch (struct.content) {
+          String value => value,
+          List value => List<dynamic>.of(value),
+          YBinaryContent value => YBinaryContent(List<int>.of(value.bytes)),
+          YDeletedContent() => YDeletedContent(length),
+          YEmbedContent() ||
+          YFormatContent() ||
+          YTypeContent() ||
+          YDocContent() =>
+            struct.content,
+          _ => throw StateError('Cannot split ${struct.content.runtimeType}'),
+        };
+      } else {
+        content = switch (struct.content) {
+          String value =>
+            sliceStringSplittingSurrogates(value, offset, offset + length),
+          List value => value.sublist(offset, offset + length),
+          YBinaryContent value =>
+            YBinaryContent(value.bytes.sublist(offset, offset + length)),
+          YDeletedContent() => YDeletedContent(length),
+          _ => throw StateError('Cannot split ${struct.content.runtimeType}'),
+        };
+      }
+      // Yjs `splitItem`: the right part's origin is the last id of the left
+      // part, so a sliced tail integrates directly after its own prefix.
       return YItem(id, length, content,
           isDeleted: struct.isDeleted,
-          origin: struct.origin,
+          origin: offset > 0 ? YId(id.client, id.clock - 1) : struct.origin,
           rightOrigin: struct.rightOrigin,
           parent: struct.parent,
           parentSub: struct.parentSub);
@@ -326,21 +410,20 @@ class YStructStore {
     }
     if (left is YItem && right is YItem) {
       return left.isDeleted == right.isDeleted &&
-          left.parent == right.parent &&
-          left.parentSub == right.parentSub &&
-          left.origin == right.origin &&
-          left.rightOrigin == right.rightOrigin &&
-          _deepEqual(left.content, right.content);
+          _equivalentIgnoringDeleted(left, right);
     }
     return false;
   }
 
+  /// Duplicate-delivery check. Only the payload identifies a struct: the
+  /// origin of a split tail and the implicit parent of an item that carries
+  /// an origin legitimately differ between encoders (Yjs skips duplicates
+  /// without comparing them at all). Deleted content (ContentDeleted) is
+  /// compatible with any payload of the same length.
   static bool _equivalentIgnoringDeleted(YItem left, YItem right) =>
-      left.parent == right.parent &&
-      left.parentSub == right.parentSub &&
-      left.origin == right.origin &&
-      left.rightOrigin == right.rightOrigin &&
-      _deepEqual(left.content, right.content);
+      (left.content is YDeletedContent ||
+          right.content is YDeletedContent ||
+          _deepEqual(left.content, right.content));
 
   static bool _deepEqual(dynamic left, dynamic right) {
     if (left is List && right is List) {
@@ -348,12 +431,22 @@ class YStructStore {
           List.generate(left.length, (i) => _deepEqual(left[i], right[i]))
               .every((value) => value);
     }
+    if (left is Map && right is Map) {
+      return left.length == right.length &&
+          left.entries.every((e) =>
+              right.containsKey(e.key) && _deepEqual(e.value, right[e.key]));
+    }
     if (left is YDeletedContent && right is YDeletedContent)
       return left.length == right.length;
     if (left is YBinaryContent && right is YBinaryContent)
       return _deepEqual(left.bytes, right.bytes);
     if (left is YEmbedContent && right is YEmbedContent)
       return _deepEqual(left.value, right.value);
+    if (left is YFormatContent && right is YFormatContent)
+      return left.key == right.key && _deepEqual(left.value, right.value);
+    if (left is YTypeContent && right is YTypeContent) return left == right;
+    if (left is YDocContent && right is YDocContent)
+      return left.guid == right.guid && _deepEqual(left.options, right.options);
     return left == right;
   }
 
@@ -421,4 +514,26 @@ class YStructStore {
     }
     return -1;
   }
+}
+
+/// `value.substring(start, end)`, but a surrogate pair cut by either
+/// boundary is replaced by U+FFFD on that side, like Yjs
+/// `ContentString.splice` (lone surrogates cannot be UTF-8 encoded, so every
+/// peer must agree on the replacement).
+String sliceStringSplittingSurrogates(String value, int start, int end) {
+  var result = value.substring(start, end);
+  if (result.isEmpty) return result;
+  bool isHigh(int c) => c >= 0xD800 && c <= 0xDBFF;
+  bool isLow(int c) => c >= 0xDC00 && c <= 0xDFFF;
+  if (start > 0 &&
+      isHigh(value.codeUnitAt(start - 1)) &&
+      isLow(value.codeUnitAt(start))) {
+    result = '\uFFFD${result.substring(1)}';
+  }
+  if (end < value.length &&
+      isHigh(value.codeUnitAt(end - 1)) &&
+      isLow(value.codeUnitAt(end))) {
+    result = '${result.substring(0, result.length - 1)}\uFFFD';
+  }
+  return result;
 }

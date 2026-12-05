@@ -2,7 +2,7 @@
  * Behavior-regression lock: caret / hit-test / selection around a FLOATED image
  * (image text-wrap, Task 5). The spec's named load-bearing risk is that there is
  * zero existing coverage for editor interaction around a float — this file closes
- * that gap by driving the REAL editor (`createEditorStateFromState` →
+ * that gap by driving the REAL editor (`createEditor` →
  * `reduceEditor`) end-to-end (render → cascade → layout → cursor/hit-test/
  * selection), NOT internal units.
  *
@@ -39,12 +39,8 @@
  * untested.
  */
 import { describe, it, expect } from "vitest";
-import {
-  createEditorStateFromState,
-  reduceEditor,
-  type EditorConfig,
-  type EditorState,
-} from "./editor-state";
+import { createEditor, type Editor } from "./editor";
+import { type EditorConfig } from "./editor-config";
 import { createMockShaper } from "../layout/mock-shaper";
 import { createDefaultComponentRegistry } from "../components/component-registry";
 import { createDefaultAttrRegistry } from "../cascade/attr-registry";
@@ -52,11 +48,11 @@ import { render } from "../render/render";
 import { cascadePass } from "../cascade/cascade-pass";
 import { layoutTree } from "@taleweaver/print";
 import {
-  buildState,
+  buildDocument,
   buildBlock,
   inlineContent,
   text,
-} from "../test-utils/state-builders";
+} from "../test-utils/document-builders";
 import { createPosition, createSpan, getBlock } from "../state";
 import type { BlockId, Selection } from "../state";
 import type { LayoutBox } from "@taleweaver/print";
@@ -84,17 +80,21 @@ const H = 32; // image block-size (float height) = two line-heights.
 // (packages/print/src/nav/image-wrap-nav.test.ts).
 const measurer = createMockShaper(CHAR_W, LINE_H);
 
+// One editor's registries are fixed for its lifetime (`Editor.setConfig`): every config here shares them.
+const COMPONENT_REGISTRY = createDefaultComponentRegistry();
+const ATTR_REGISTRY = createDefaultAttrRegistry();
+
 function makeConfig(): EditorConfig {
   return {
-    componentRegistry: createDefaultComponentRegistry(),
-    attrRegistry: createDefaultAttrRegistry(),
+    componentRegistry: COMPONENT_REGISTRY,
+    attrRegistry: ATTR_REGISTRY,
     containerWidth: CONTAINER_W,
   };
 }
 
 /** Build the layout tree the backend driver would (render → cascade → layout). */
-function layoutOf(editor: EditorState, config: EditorConfig): LayoutBox {
-  const rendered = render(editor.state, config.componentRegistry, config.attrRegistry);
+function layoutOf(editor: Editor, config: EditorConfig): LayoutBox {
+  const rendered = render(editor.document, config.componentRegistry, config.attrRegistry);
   const cascaded = cascadePass(rendered.root);
   const tree = layoutTree(cascaded, config.containerWidth, measurer, config.pageConfig);
   if (tree.type === "virtual-root") {
@@ -124,7 +124,7 @@ function seed(wrap?: string, direction?: string) {
   if (direction !== undefined) imgAttrs.direction = direction;
   const paraAttrs: Record<string, unknown> = { whiteSpace: "normal" };
   if (direction !== undefined) paraAttrs.direction = direction;
-  return buildState({
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "img", lastChildId: "para" }),
@@ -154,7 +154,7 @@ function seed(wrap?: string, direction?: string) {
  * side (the image-first seed has no such position; doc-start is the para).
  */
 function seedWithPredecessor(wrap = "left") {
-  return buildState({
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "pre", lastChildId: "para" }),
@@ -187,12 +187,12 @@ function seedWithPredecessor(wrap = "left") {
   });
 }
 
-function editorFrom(state: ReturnType<typeof seed>, sel: Selection): EditorState {
-  return createEditorStateFromState(state, sel, makeConfig());
+function editorFrom(document: ReturnType<typeof seed>, sel: Selection): Editor {
+  return createEditor(makeConfig(), { document: document, selection: sel });
 }
 
 /** The editor's (non-paginated) plain LayoutBox tree, built via the driver recipe. */
-function plainTree(editor: EditorState): LayoutBox {
+function plainTree(editor: Editor): LayoutBox {
   return layoutOf(editor, makeConfig());
 }
 
@@ -259,7 +259,7 @@ describe("image-wrap behavior — float geometry (the load-bearing layout claim,
 describe("image-wrap behavior — caret positions & arrow-nav across the floated image", () => {
   it("document order is unchanged by floating: pre → img → para chain intact", () => {
     const editor = editorFrom(seedWithPredecessor("left"), createSpan(para(0), para(0)));
-    const s = editor.state;
+    const s = editor.document;
     expect(getBlock(s, "pre" as BlockId)?.nextSiblingId).toBe("img");
     expect(getBlock(s, "img" as BlockId)?.prevSiblingId).toBe("pre");
     expect(getBlock(s, "img" as BlockId)?.nextSiblingId).toBe("para");
@@ -283,14 +283,14 @@ describe("image-wrap behavior — hit-test around the floated image", () => {
     const clickX = first.absoluteX + 3 * CHAR_W + 2;
     const y = first.absoluteY + LINE_H / 2;
 
-    const hit = resolveHitPosition(editor.state, tree, measurer, clickX, y, 0);
+    const hit = resolveHitPosition(editor.document, tree, measurer, clickX, y, 0);
     expect(hit).not.toBeNull();
     if (hit === null) return;
     expect(hit.blockId).toBe("para");
     expect(hit.offset).toBe(3);
 
     // Round-trip: the caret for the resolved offset lands back at the click x.
-    const caret = resolvePixelPosition(editor.state, para(hit.offset), tree, measurer);
+    const caret = resolvePixelPosition(editor.document, para(hit.offset), tree, measurer);
     expect(caret).not.toBeNull();
     if (caret === null) return;
     expect(caret.x).toBe(first.absoluteX + 3 * CHAR_W); // 100 + 24 = 124
@@ -304,7 +304,7 @@ describe("image-wrap behavior — hit-test around the floated image", () => {
     expect(fImg).not.toBeNull();
     if (fImg === null) return;
     const fHit = resolveHitPosition(
-      floated.state, fTree, measurer,
+      floated.document, fTree, measurer,
       fImg.x + fImg.inlineSize / 2, fImg.y + fImg.blockSize / 2, 0,
     );
     // Atomic-leaf blocks produce no LineBox; hit-test is line-based, so the click
@@ -321,7 +321,7 @@ describe("image-wrap behavior — hit-test around the floated image", () => {
     expect(pImg).not.toBeNull();
     if (pImg === null) return;
     const pHit = resolveHitPosition(
-      plain.state, pTree, measurer,
+      plain.document, pTree, measurer,
       pImg.x + pImg.inlineSize / 2, pImg.y + pImg.blockSize / 2, 0,
     );
     expect(pHit?.blockId).toBe("para");
@@ -333,13 +333,19 @@ describe("image-wrap behavior — selection across the floated image", () => {
     const editor = editorFrom(seedWithPredecessor("left"), createSpan(para(0), para(0)));
     // Anchor at the start of the preceding text, focus inside the wrapped para.
     const span = createSpan(createPosition("pre" as BlockId, 0), para(5));
-    const rects = computeSelectionRects(editor.state, span, plainTree(editor), measurer);
+    const tree = plainTree(editor);
+    const all = computeSelectionRects(editor.document, span, tree, measurer);
 
-    // The range spans two text blocks (pre + para) across the image → at least
-    // two highlight rects, ordered top-to-bottom (document order). The image
-    // contributes no rect of its own (no line), but the range stays contiguous:
-    // it does not skip the image's document position — pre and para are adjacent
-    // in the chain with only the (lineless) image between them.
+    // The range covers the image whole (an object block between its endpoints), so
+    // the image's box is highlighted after the text rects.
+    const img = findBoxByKey(tree, "img");
+    if (img === null) throw new Error("no image box");
+    expect(all[all.length - 1]).toMatchObject({ width: img.width, height: img.height });
+    const rects = all.slice(0, -1);
+    // The text spans two text blocks (pre + para) across the image → at least
+    // two highlight rects, ordered top-to-bottom (document order): the range
+    // stays contiguous — pre and para are adjacent in the chain with only the
+    // image between them.
     expect(rects.length).toBeGreaterThanOrEqual(2);
     const ys = rects.map((r) => r.y);
     const sortedYs = [...ys].sort((a, b) => a - b);
@@ -355,7 +361,7 @@ describe("image-wrap behavior — selection across the floated image", () => {
     const first = nth(lines, 0, "line");
     // Select the first 4 chars of the first (narrowed) line.
     const span = createSpan(para(0), para(4));
-    const rects = computeSelectionRects(editor.state, span, tree, measurer);
+    const rects = computeSelectionRects(editor.document, span, tree, measurer);
     expect(rects.length).toBeGreaterThanOrEqual(1);
     const r0 = nth(rects, 0, "rect");
     // The highlight begins at the narrowed line's inset edge (x = W = 100), proving
@@ -411,21 +417,22 @@ describe("image-wrap behavior — delete + undo restores the wrap attr", () => {
     const start = createPosition("pre" as BlockId, "PRE".length);
     const seeded = editorFrom(seedWithPredecessor("left"), createSpan(start, start));
 
-    const deleted = reduceEditor(seeded, { type: "DELETE_FORWARD" }, config);
-    expect(getBlock(deleted.state, "img" as BlockId)).toBeNull();
+    seeded.setConfig(config);
+    seeded.dispatch({ type: "DELETE_FORWARD" });
+    expect(getBlock(seeded.document, "img" as BlockId)).toBeNull();
     // With the float gone, the paragraph reflows full-width (no inset line).
-    const afterLines = paraLines(plainTree(deleted));
+    const afterLines = paraLines(plainTree(seeded));
     expect(afterLines.length).toBeGreaterThanOrEqual(1);
     expect(afterLines[0]?.x).toBe(0);
     expect(afterLines[0]?.inlineSize).toBe(CONTAINER_W);
 
     // UNDO restores the image as a unit, INCLUDING its wrap attr…
-    const undone = reduceEditor(deleted, { type: "UNDO" }, config);
-    const restored = getBlock(undone.state, "img" as BlockId);
+    seeded.dispatch({ type: "UNDO" });
+    const restored = getBlock(seeded.document, "img" as BlockId);
     expect(restored?.type).toBe("image");
     expect(restored?.attrs.wrap).toBe("left");
     // …and the restored image floats again (real box: x=0, W×H, inline-start)…
-    const reImg = findBoxByKey(plainTree(undone), "img");
+    const reImg = findBoxByKey(plainTree(seeded), "img");
     expect(reImg).not.toBeNull();
     expect(reImg?.x).toBe(0);
     expect(reImg?.inlineSize).toBe(W);
@@ -436,7 +443,7 @@ describe("image-wrap behavior — delete + undo restores the wrap attr", () => {
     // load-bearing fact is that the exclusion re-applies after undo. Verified
     // identical to a fresh rebuild from the restored state — this is the correct
     // post-undo layout, not an incremental-relayout artifact.)
-    const reLines = paraLines(plainTree(undone));
+    const reLines = paraLines(plainTree(seeded));
     const reNarrowed = reLines.filter((l) => l.x === W && l.inlineSize === CONTAINER_W - W);
     expect(reNarrowed.length).toBeGreaterThanOrEqual(1);
   });
@@ -445,11 +452,12 @@ describe("image-wrap behavior — delete + undo restores the wrap attr", () => {
     const config = makeConfig();
     const seeded = editorFrom(seedWithPredecessor("left"), createSpan(para(0), para(0)));
 
-    const deleted = reduceEditor(seeded, { type: "DELETE_BACKWARD" }, config);
-    expect(getBlock(deleted.state, "img" as BlockId)).toBeNull();
-    expect(getBlock(deleted.state, "para" as BlockId)?.type).toBe("paragraph");
+    seeded.setConfig(config);
+    seeded.dispatch({ type: "DELETE_BACKWARD" });
+    expect(getBlock(seeded.document, "img" as BlockId)).toBeNull();
+    expect(getBlock(seeded.document, "para" as BlockId)?.type).toBe("paragraph");
     // pre and para close up around the removed image.
-    expect(getBlock(deleted.state, "pre" as BlockId)?.nextSiblingId).toBe("para");
-    expect(getBlock(deleted.state, "para" as BlockId)?.prevSiblingId).toBe("pre");
+    expect(getBlock(seeded.document, "pre" as BlockId)?.nextSiblingId).toBe("para");
+    expect(getBlock(seeded.document, "para" as BlockId)?.prevSiblingId).toBe("pre");
   });
 });

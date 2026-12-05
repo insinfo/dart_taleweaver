@@ -15,19 +15,19 @@
  *  - a comment spanning a soft line-break → ≥2 rects (multi-rect emission).
  *  - comment highlight paints UNDER the find-match highlight when both present.
  */
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import {
   paintCanvas,
   paintPage,
   createPaintCache,
-  COMMENT_HIGHLIGHT_FILL,
-  ACTIVE_COMMENT_HIGHLIGHT_FILL,
-  MATCH_HIGHLIGHT_FILL,
   createEditorController,
-  type CommentHighlightRect,
 } from "./index";
+import { commentBand, findBand, type TestBand } from "./test-utils/highlight-bands";
 import * as core from "@taleweaver/core";
 import * as printPkg from "./index";
+import { finalSection } from "./test-utils/final-section"; // body blocks live in the final section
+
+const { COMMENT_HIGHLIGHT_FILL, ACTIVE_COMMENT_HIGHLIGHT_FILL, FIND_HIGHLIGHT_FILL: MATCH_HIGHLIGHT_FILL } = core;
 
 type Op =
   | { kind: "fillRect"; x: number; y: number; w: number; h: number; fillStyle: string }
@@ -74,18 +74,18 @@ const isMatch = (o: Op): boolean =>
 const isGlyph = (o: Op): boolean => o.kind === "fillText";
 
 /** Seed an editor with `text` in one paragraph and return it + that block's id. */
-function seededEditorState(text: string): { editor: core.EditorState; blockId: core.BlockId; config: core.EditorConfig } {
+function seededEditorState(text: string): { editor: core.Editor; blockId: core.BlockId } {
   const config: core.EditorConfig = {
     componentRegistry: core.createDefaultComponentRegistry(),
     attrRegistry: core.createDefaultAttrRegistry(),
     containerWidth: 600,
   };
-  let editor = core.createInitialEditorState(config);
-  editor = core.reduceEditor(editor, { type: "INSERT_TEXT", text }, config);
-  const block = core.getBlock(editor.state, editor.state.rootId);
+  let editor = core.createEditor(config);
+  editor.dispatch({ type: "INSERT_TEXT", text });
+  const block = finalSection(editor.document);
   const blockId = block?.firstChildId;
   if (blockId === null || blockId === undefined) throw new Error("no paragraph block");
-  return { editor, blockId, config };
+  return { editor, blockId };
 }
 
 /**
@@ -94,29 +94,21 @@ function seededEditorState(text: string): { editor: core.EditorState; blockId: c
  * resolves to a live (non-orphaned) range straddling the original selection.
  */
 function addComment(
-  editor: core.EditorState,
-  config: core.EditorConfig,
+  editor: core.Editor,
   blockId: core.BlockId,
   start: number,
   end: number,
   id: string,
-): core.EditorState {
-  let e = core.reduceEditor(
-    editor,
-    {
+): core.Editor {
+  editor.dispatch({
       type: "SET_SELECTION",
       selection: core.createSpan(
         core.createPosition(blockId, start),
         core.createPosition(blockId, end),
       ),
-    },
-    config,
-  );
-  e = core.reduceEditor(
-    e,
-    { type: "ADD_COMMENT", id: id as core.CommentId, author: "tester", body: "note", createdAt: 1 },
-    config,
-  );
+    });
+    let e = editor;
+  e.dispatch({ type: "ADD_COMMENT", id: id as core.CommentId, author: "tester", body: "note", createdAt: 1 });
   return e;
 }
 
@@ -168,14 +160,13 @@ describe("controller setCommentHighlights / clearCommentHighlights (comments sli
   }
 
   it("setCommentHighlights([{ active:false }]) over an existing comment → inactive bands painted", () => {
-    const { editor, blockId, config } = seededEditorState("hello world foo");
-    const withComment = addComment(editor, config, blockId, 0, 5, "c1");
+    const { editor, blockId } = seededEditorState("hello world foo");
+    const withComment = addComment(editor, blockId, 0, 5, "c1");
     // The comment is live (not orphaned).
-    expect(core.resolveCommentRange(withComment.state, "c1" as core.CommentId)?.orphaned).toBe(false);
+    expect(core.resolveCommentRange(withComment.document, "c1" as core.CommentId)?.orphaned).toBe(false);
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(withComment);
+    const controller = createEditorController(container, { measurer, editor: withComment });
 
     controller.setCommentHighlights([{ commentId: "c1" as core.CommentId, active: false }]);
     const { inactive, active } = commentOps(lastCtx());
@@ -186,15 +177,14 @@ describe("controller setCommentHighlights / clearCommentHighlights (comments sli
   });
 
   it("an ACTIVE comment paints the active colour; an inactive one the inactive colour", () => {
-    const { editor, blockId, config } = seededEditorState("hello world foo bar");
-    let e = addComment(editor, config, blockId, 0, 5, "c1");
+    const { editor, blockId } = seededEditorState("hello world foo bar");
+    let e = addComment(editor, blockId, 0, 5, "c1");
     // Re-resolve blockId offsets shift after the first comment's markers; mint the
     // second comment over a later range that is still inside the (now-longer) text.
-    e = addComment(e, config, blockId, 9, 12, "c2");
+    e = addComment(e, blockId, 9, 12, "c2");
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(e);
+    const controller = createEditorController(container, { measurer, editor: e });
 
     controller.setCommentHighlights([
       { commentId: "c1" as core.CommentId, active: false },
@@ -208,32 +198,28 @@ describe("controller setCommentHighlights / clearCommentHighlights (comments sli
   });
 
   it("a comment that resolves ORPHANED (one marker deleted) → no band", () => {
-    const { editor, blockId, config } = seededEditorState("hello world foo");
-    const withComment = addComment(editor, config, blockId, 0, 5, "c1");
+    const { editor, blockId } = seededEditorState("hello world foo");
+    const withComment = addComment(editor, blockId, 0, 5, "c1");
 
     // Delete the comment's start marker by deleting the whole range that contains
     // it (offsets [0, 1) — the comment-start embed sits at the leading edge). The
     // resulting range has only the end marker → orphaned.
-    const range = core.resolveCommentRange(withComment.state, "c1" as core.CommentId);
+    const range = core.resolveCommentRange(withComment.document, "c1" as core.CommentId);
     expect(range).not.toBeNull();
     if (range === null) throw new Error("no range");
-    let e = core.reduceEditor(
-      withComment,
-      {
+    withComment.dispatch({
         type: "SET_SELECTION",
         selection: core.createSpan(
           core.createPosition(range.start.blockId, range.start.offset),
           core.createPosition(range.start.blockId, range.start.offset + 1),
         ),
-      },
-      config,
-    );
-    e = core.reduceEditor(e, { type: "DELETE_FORWARD" }, config);
-    expect(core.resolveCommentRange(e.state, "c1" as core.CommentId)?.orphaned).toBe(true);
+      });
+    let e = withComment;
+    e.dispatch({ type: "DELETE_FORWARD" });
+    expect(core.resolveCommentRange(e.document, "c1" as core.CommentId)?.orphaned).toBe(true);
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(e);
+    const controller = createEditorController(container, { measurer, editor: e });
 
     controller.setCommentHighlights([{ commentId: "c1" as core.CommentId, active: false }]);
     const { inactive, active } = commentOps(lastCtx());
@@ -244,12 +230,11 @@ describe("controller setCommentHighlights / clearCommentHighlights (comments sli
   });
 
   it("clearCommentHighlights() → no bands afterward, and is idempotent", () => {
-    const { editor, blockId, config } = seededEditorState("hello world foo");
-    const withComment = addComment(editor, config, blockId, 0, 5, "c1");
+    const { editor, blockId } = seededEditorState("hello world foo");
+    const withComment = addComment(editor, blockId, 0, 5, "c1");
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(withComment);
+    const controller = createEditorController(container, { measurer, editor: withComment });
 
     controller.setCommentHighlights([{ commentId: "c1" as core.CommentId, active: false }]);
     expect(commentOps(lastCtx()).inactive.length).toBeGreaterThan(0);
@@ -275,14 +260,13 @@ describe("controller setCommentHighlights / clearCommentHighlights (comments sli
     // enough that a comment spanning the wrap boundary covers two visual lines.
     const word = "wordword "; // 9 chars
     const text = word.repeat(20).trim(); // ~179 chars → wraps across lines
-    const { editor, blockId, config } = seededEditorState(text);
+    const { editor, blockId } = seededEditorState(text);
     // Comment from offset 40 to 120 — guaranteed to straddle at least one wrap.
-    const withComment = addComment(editor, config, blockId, 40, 120, "c1");
-    expect(core.resolveCommentRange(withComment.state, "c1" as core.CommentId)?.orphaned).toBe(false);
+    const withComment = addComment(editor, blockId, 40, 120, "c1");
+    expect(core.resolveCommentRange(withComment.document, "c1" as core.CommentId)?.orphaned).toBe(false);
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(withComment);
+    const controller = createEditorController(container, { measurer, editor: withComment });
 
     controller.setCommentHighlights([{ commentId: "c1" as core.CommentId, active: false }]);
     expect(commentOps(lastCtx()).inactive.length).toBeGreaterThanOrEqual(2);
@@ -294,41 +278,34 @@ describe("controller setCommentHighlights / clearCommentHighlights (comments sli
     // Type paragraph 1, split (Enter) into a second paragraph, type paragraph 2,
     // then comment across the block boundary. A cross-block comment range
     // (range.start.blockId !== range.end.blockId) must paint a band in EACH block.
-    const { editor, blockId: block1, config } = seededEditorState("first paragraph");
+    const { editor, blockId: block2 } = seededEditorState("first paragraph");
     // Caret sits at the end of "first paragraph" after INSERT_TEXT; Enter there
-    // splits a fresh empty paragraph after it.
-    let e = core.reduceEditor(editor, { type: "SPLIT_NODE" }, config);
-    e = core.reduceEditor(e, { type: "INSERT_TEXT", text: "second paragraph" }, config);
+    // splits. The head ("first paragraph") gets a NEW id; the empty tail
+    // keeps the original id, so typing lands in the original block.
+    editor.dispatch({ type: "SPLIT_NODE" });
+    let e = editor;
+    e.dispatch({ type: "INSERT_TEXT", text: "second paragraph" });
 
-    // The split created a sibling after block1; resolve it as the second block.
-    const block2 = core.getBlock(e.state, block1)?.nextSiblingId;
-    if (block2 === null || block2 === undefined) throw new Error("no second paragraph block");
+    // The split head is the original block's previous sibling.
+    const block1 = core.getBlock(e.document, block2)?.prevSiblingId;
+    if (block1 === null || block1 === undefined) throw new Error("no first paragraph block");
 
     // Select from inside paragraph 1 (offset 6) to inside paragraph 2 (offset 6),
     // a genuine cross-block range, then mint the comment over it.
-    e = core.reduceEditor(
-      e,
-      {
+    e.dispatch({
         type: "SET_SELECTION",
         selection: core.createSpan(
           core.createPosition(block1, 6),
           core.createPosition(block2, 6),
         ),
-      },
-      config,
-    );
-    e = core.reduceEditor(
-      e,
-      { type: "ADD_COMMENT", id: "cx" as core.CommentId, author: "tester", body: "note", createdAt: 1 },
-      config,
-    );
-    const range = core.resolveCommentRange(e.state, "cx" as core.CommentId);
+      });
+    e.dispatch({ type: "ADD_COMMENT", id: "cx" as core.CommentId, author: "tester", body: "note", createdAt: 1 });
+    const range = core.resolveCommentRange(e.document, "cx" as core.CommentId);
     expect(range?.orphaned).toBe(false);
     expect(range?.start.blockId).not.toBe(range?.end.blockId);
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(e);
+    const controller = createEditorController(container, { measurer, editor: e });
 
     controller.setCommentHighlights([{ commentId: "cx" as core.CommentId, active: false }]);
     // One band per spanned block → at least two rects on the single page.
@@ -372,7 +349,7 @@ describe("controller setCommentHighlights / clearCommentHighlights (comments sli
     const matches = [
       { x: 0, y: 0, width: 24, height: RUN_HEIGHT, pageIndex: 0, active: false },
     ];
-    paintCanvas(ctx, run, [], matches, comments, [], { x: 0, y: 0, height: 0 }, "hidden", 600, 800, 0, 800);
+    paintCanvas(ctx, run, [], [...comments.map(commentBand), ...matches.map(findBand)], { x: 0, y: 0, height: 0 }, "hidden", 600, 800, 0, 800);
 
     const comment = ctx._ops.findIndex(isCommentInactive);
     const match = ctx._ops.findIndex(isMatch);
@@ -475,20 +452,20 @@ describe("comment-highlight overlay — incremental clear/erase (slice 5)", () =
     const cache = createPaintCache();
     const page = makePageR();
     const OLD_RECT = { x: 5, y: 7, width: 24, height: RUN_HEIGHT_R };
-    const comments: CommentHighlightRect[] = [
-      { ...OLD_RECT, pageIndex: 0, commentId: "c1" as core.CommentId, active: false },
+    const comments: TestBand[] = [
+      { ...OLD_RECT, pageIndex: 0, active: false },
     ];
 
     // Frame 1: paint WITH a comment highlight so the PaintCache records its rect.
-    paintPage(ctx, page, [], [], comments, [], null, "hidden", undefined, cache);
-    expect(cache.getLastCommentHighlightRects()).not.toBeNull();
+    paintPage(ctx, page, [], comments.map(commentBand), null, "hidden", undefined, cache);
+    expect(cache.getLastDecorationRects()).not.toBeNull();
     expect(ctx._ops.filter(isCommentInactive)).toHaveLength(1);
 
     // Frame 2: SAME (reference-equal) layout tree, but comment highlights cleared to
     // []. The only thing that changed is the highlight set → the repaint MUST be
     // driven purely by addCommentHighlightDirty dirtying the OLD rect.
     ctx._ops.length = 0;
-    const dirty = paintPage(ctx, page, [], [], [], [], null, "hidden", undefined, cache);
+    const dirty = paintPage(ctx, page, [], [], null, "hidden", undefined, cache);
 
     // The OLD comment-highlight rect's region was dirtied (so it gets erased)...
     expect(
@@ -506,6 +483,6 @@ describe("comment-highlight overlay — incremental clear/erase (slice 5)", () =
     // No new comment band is painted after the clear.
     expect(ctx._ops.filter((o) => isCommentInactive(o) || isCommentActive(o))).toHaveLength(0);
     // Cache forgot the old rects (curr=[] recorded).
-    expect(cache.getLastCommentHighlightRects()).toEqual([]);
+    expect(cache.getLastDecorationRects()).toEqual([]);
   });
 });

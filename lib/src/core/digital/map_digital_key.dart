@@ -2,6 +2,20 @@ library;
 
 import '../editor/editor_action.dart';
 
+/// Returns true when the keyboard event represents `Ctrl/Cmd+Shift+V`
+/// (paste without formatting).
+///
+/// Handled at the host level rather than via [mapDigitalKey] because reading
+/// plain text from the browser clipboard is asynchronous (`navigator.clipboard`).
+bool isPasteWithoutFormattingKey({
+  required String key,
+  bool ctrl = false,
+  bool meta = false,
+  bool shift = false,
+}) {
+  return (ctrl || meta) && shift && key.toLowerCase() == 'v';
+}
+
 EditorAction? mapDigitalKey(
     {required String key,
     bool ctrl = false,
@@ -40,6 +54,11 @@ EditorAction? mapDigitalKey(
       return const SelectAllAction();
     case '\\':
       return const ClearFormattingAction();
+    case 'v':
+      // Plain Cmd/Ctrl+V is owned by the `paste` ClipboardEvent;
+      // Cmd/Ctrl+Shift+V is intercepted by the host via
+      // `isPasteWithoutFormattingKey`.
+      return null;
   }
   return null;
 }

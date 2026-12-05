@@ -138,3 +138,9 @@ class LiangHyphenator implements Hyphenator {
     return result;
   }
 }
+
+/// Factory alias matching the reference `createLiangHyphenator(languages)`:
+/// languages are keyed by primary subtag or full BCP-47 tag
+/// (e.g. `{'en': enUsPatternSet}`); unregistered languages yield `[]`.
+Hyphenator createLiangHyphenator(Map<String, PatternSet> languages) =>
+    LiangHyphenator(languages);

@@ -1,15 +1,19 @@
-/// Delete the inline content within a Span.
+/// Delete the content within a Span (text, object endpoints, intervening
+/// containers/tables, bookmark-aware).
 ///
 /// Port of `ops/delete-range.ts`.
 library;
 
 import '../attrs.dart';
+import '../block.dart';
 import '../block_id.dart';
 import '../block_position.dart';
 import '../block_schema.dart';
-import '../document_order.dart';
+import '../bookmarks.dart';
+import '../break_suggestions.dart';
 import '../embed_content_cascade.dart';
 import '../inline_content.dart';
+import '../span_iteration.dart';
 import '../state.dart';
 import '../tw_doc.dart';
 
@@ -17,7 +21,7 @@ import '../tw_doc.dart';
 // Plan
 // ---------------------------------------------------------------------------
 
-/// Pre-computed mutation plan for `deleteRangeInTx`.
+/// Pre-computed mutation plan for [deleteRangeInTx].
 sealed class DeleteRangePlan {
   const DeleteRangePlan();
 }
@@ -38,23 +42,37 @@ class SameBlockDeletePlan extends DeleteRangePlan {
 
 class CrossBlockDeletePlan extends DeleteRangePlan {
   final ResolvedBlockKind kind;
-  final BlockId anchorId;
-  final BlockId focusId;
-  final List<BlockId> interveningIds;
-  final BlockId? focusNextId;
+
+  /// Surviving block ID when at least one endpoint is a text block (anchor when
+  /// anchor is text; focus when anchor is an object and focus is text). Null
+  /// when both endpoints are object blocks and all covered blocks are removed.
+  final BlockId? survivorId;
+  final BlockId? prevSurvivorId;
+  final BlockId? nextSurvivorId;
   final BlockId parentId;
   final List<InlineItem> mergedItems;
+  final List<BlockId> deleteIds;
   final Set<BlockId> embedContentIds;
+
+  /// The text block whose ¶ ends the merged survivor (text-to-text spans: the
+  /// focus block). The survivor takes its tracked-change keys
+  /// (`Block.breakSuggestion`), as the anchor's own ¶ is deleted.
+  final BlockId? breakSourceId;
+
+  /// Backwards-compatible getters for anchor/focus/intervening.
+  BlockId get anchorId => survivorId ?? deleteIds.first;
+  BlockId get focusId => deleteIds.last;
 
   const CrossBlockDeletePlan({
     required this.kind,
-    required this.anchorId,
-    required this.focusId,
-    required this.interveningIds,
-    required this.focusNextId,
+    required this.survivorId,
+    required this.prevSurvivorId,
+    required this.nextSurvivorId,
     required this.parentId,
     required this.mergedItems,
+    required this.deleteIds,
     required this.embedContentIds,
+    this.breakSourceId,
   });
 }
 
@@ -62,7 +80,11 @@ class CrossBlockDeletePlan extends DeleteRangePlan {
 // Operation
 // ---------------------------------------------------------------------------
 
-/// Delete the inline content within a Span.
+/// Delete the content within [span].
+///
+/// Preserves anchor survivor polarity for text-to-text spans, supports object
+/// endpoints (`isObjectBlock`) and intervening containers/tables (deleting
+/// their entire subtrees), and keeps partially-covered bookmarks intact.
 OperationResult deleteRange(
   State state,
   Span span, {
@@ -83,6 +105,47 @@ OperationResult deleteRange(
   });
 }
 
+/// Compute the caret seam position where the caret lands after deleting [span].
+Position? deleteRangeSeam(State state, Span span) {
+  final normalized = normalizeSpan(state, span);
+  final anchor = resolveBlock(state, normalized.anchor.blockId)?.block;
+  final focus = resolveBlock(state, normalized.focus.blockId)?.block;
+  if (anchor == null || focus == null) return null;
+
+  if (anchor.id == focus.id) {
+    if (anchor.inlineContent == null) return firstTextAfter(state, anchor.id);
+    final items = anchor.inlineContent!.items;
+    final removed = bookmarksRemovedBy([
+      DeletedPart(
+        items: items,
+        from: normalized.anchor.offset,
+        to: normalized.focus.offset,
+        id: anchor.id.value,
+      ),
+    ]);
+    final deletedUnits = unitsDeletedBy(
+      items,
+      normalized.anchor.offset,
+      normalized.focus.offset,
+      removed,
+    );
+    final deletedBefore =
+        deletedUnits.where((u) => u < normalized.anchor.offset).length;
+    return Position(
+      blockId: anchor.id,
+      offset: normalized.anchor.offset - deletedBefore,
+    );
+  }
+
+  if (anchor.inlineContent != null) {
+    return Position(blockId: anchor.id, offset: normalized.anchor.offset);
+  }
+  if (focus.inlineContent != null) {
+    return Position(blockId: focus.id, offset: 0);
+  }
+  return firstTextAfter(state, focus.id);
+}
+
 void deleteRangeInTx(TwDoc doc, DeleteRangePlan plan) {
   if (plan is SameBlockDeletePlan) {
     final map = _getMap(doc, plan.blockId, plan.kind);
@@ -94,36 +157,108 @@ void deleteRangeInTx(TwDoc doc, DeleteRangePlan plan) {
       doc.deleteEmbedContent(id.value);
     }
   } else if (plan is CrossBlockDeletePlan) {
-    // 1. Update anchor
-    final anchorMap = _getMap(doc, plan.anchorId, plan.kind);
-    if (anchorMap != null) {
-      anchorMap[BlockFields.inlineContent] = InlineContent(plan.mergedItems);
-      anchorMap[BlockFields.nextSiblingId] = plan.focusNextId?.value;
-      doc.markDirty(plan.anchorId.value);
-    }
+    if (plan.survivorId != null) {
+      final survivorMap = _getMap(doc, plan.survivorId!, plan.kind);
+      if (survivorMap != null) {
+        survivorMap[BlockFields.inlineContent] =
+            InlineContent(plan.mergedItems);
+        if (plan.prevSurvivorId != null) {
+          survivorMap[BlockFields.prevSiblingId] = plan.prevSurvivorId!.value;
+        } else {
+          survivorMap.remove(BlockFields.prevSiblingId);
+        }
+        if (plan.nextSurvivorId != null) {
+          survivorMap[BlockFields.nextSiblingId] = plan.nextSurvivorId!.value;
+        } else {
+          survivorMap.remove(BlockFields.nextSiblingId);
+        }
+        final breakSource = plan.breakSourceId == null
+            ? null
+            : _getMap(doc, plan.breakSourceId!, plan.kind);
+        if (breakSource != null) {
+          takeBreakSuggestionOf(survivorMap, breakSource);
+        }
+        doc.markDirty(plan.survivorId!.value);
+      }
 
-    // 2. Rewire sibling/parent
-    if (plan.focusNextId != null) {
-      final nextMap = _getMap(doc, plan.focusNextId!, plan.kind);
-      if (nextMap != null) {
-        nextMap[BlockFields.prevSiblingId] = plan.anchorId.value;
-        doc.markDirty(plan.focusNextId!.value);
+      if (plan.prevSurvivorId != null) {
+        final prevMap = _getMap(doc, plan.prevSurvivorId!, plan.kind);
+        if (prevMap != null) {
+          prevMap[BlockFields.nextSiblingId] = plan.survivorId!.value;
+          doc.markDirty(plan.prevSurvivorId!.value);
+        }
+      } else {
+        final parentMap = _getMap(doc, plan.parentId, plan.kind);
+        if (parentMap != null) {
+          parentMap[BlockFields.firstChildId] = plan.survivorId!.value;
+          doc.markDirty(plan.parentId.value);
+        }
+      }
+
+      if (plan.nextSurvivorId != null) {
+        final nextMap = _getMap(doc, plan.nextSurvivorId!, plan.kind);
+        if (nextMap != null) {
+          nextMap[BlockFields.prevSiblingId] = plan.survivorId!.value;
+          doc.markDirty(plan.nextSurvivorId!.value);
+        }
+      } else {
+        final parentMap = _getMap(doc, plan.parentId, plan.kind);
+        if (parentMap != null) {
+          parentMap[BlockFields.lastChildId] = plan.survivorId!.value;
+          doc.markDirty(plan.parentId.value);
+        }
       }
     } else {
-      final parentMap = _getMap(doc, plan.parentId, plan.kind);
-      if (parentMap != null) {
-        parentMap[BlockFields.lastChildId] = plan.anchorId.value;
-        doc.markDirty(plan.parentId.value);
+      // No survivor: link prevSurvivorId <-> nextSurvivorId directly.
+      if (plan.prevSurvivorId != null) {
+        final prevMap = _getMap(doc, plan.prevSurvivorId!, plan.kind);
+        if (prevMap != null) {
+          if (plan.nextSurvivorId != null) {
+            prevMap[BlockFields.nextSiblingId] = plan.nextSurvivorId!.value;
+          } else {
+            prevMap.remove(BlockFields.nextSiblingId);
+          }
+          doc.markDirty(plan.prevSurvivorId!.value);
+        }
+      } else {
+        final parentMap = _getMap(doc, plan.parentId, plan.kind);
+        if (parentMap != null) {
+          if (plan.nextSurvivorId != null) {
+            parentMap[BlockFields.firstChildId] = plan.nextSurvivorId!.value;
+          } else {
+            parentMap.remove(BlockFields.firstChildId);
+          }
+          doc.markDirty(plan.parentId.value);
+        }
+      }
+
+      if (plan.nextSurvivorId != null) {
+        final nextMap = _getMap(doc, plan.nextSurvivorId!, plan.kind);
+        if (nextMap != null) {
+          if (plan.prevSurvivorId != null) {
+            nextMap[BlockFields.prevSiblingId] = plan.prevSurvivorId!.value;
+          } else {
+            nextMap.remove(BlockFields.prevSiblingId);
+          }
+          doc.markDirty(plan.nextSurvivorId!.value);
+        }
+      } else {
+        final parentMap = _getMap(doc, plan.parentId, plan.kind);
+        if (parentMap != null) {
+          if (plan.prevSurvivorId != null) {
+            parentMap[BlockFields.lastChildId] = plan.prevSurvivorId!.value;
+          } else {
+            parentMap.remove(BlockFields.lastChildId);
+          }
+          doc.markDirty(plan.parentId.value);
+        }
       }
     }
 
-    // 3. Delete focus + intervening
-    _deleteFromTree(doc, plan.focusId, plan.kind);
-    for (final id in plan.interveningIds) {
+    for (final id in plan.deleteIds) {
       _deleteFromTree(doc, id, plan.kind);
     }
 
-    // 4. Cascade delete embed contents
     for (final id in plan.embedContentIds) {
       doc.deleteEmbedContent(id.value);
     }
@@ -144,7 +279,7 @@ void assertDeleteRangeEndpoints(State state, Span span) {
           : 'deleteRange: anchor block "${span.anchor.blockId}" not found',
     );
   }
-  if (rawAnchor.inlineContent == null || rawAnchor.firstChildId != null) {
+  if (rawAnchor.inlineContent == null && !isObjectBlock(rawAnchor)) {
     throw StateError(
       sameBlock
           ? 'deleteRange: block "${span.anchor.blockId}" is a container, not a leaf'
@@ -157,11 +292,57 @@ void assertDeleteRangeEndpoints(State state, Span span) {
       throw StateError(
           'deleteRange: focus block "${span.focus.blockId}" not found');
     }
-    if (rawFocus.inlineContent == null || rawFocus.firstChildId != null) {
+    if (rawFocus.inlineContent == null && !isObjectBlock(rawFocus)) {
       throw StateError(
         'deleteRange: focus block "${span.focus.blockId}" is a container, not a leaf',
       );
     }
+  }
+}
+
+void _collectSubtreeIds(
+  State state,
+  Block root,
+  List<BlockId> outIds,
+  Set<BlockId> embedContentIds,
+) {
+  outIds.add(root.id);
+  if (root.inlineContent != null) {
+    collectEmbedContentSubtreeFromInlineContent(
+      state,
+      root.inlineContent!,
+      embedContentIds,
+    );
+  }
+  var childId = root.firstChildId;
+  while (childId != null) {
+    final child = resolveBlock(state, childId)?.block;
+    if (child == null) break;
+    _collectSubtreeIds(state, child, outIds, embedContentIds);
+    childId = child.nextSiblingId;
+  }
+}
+
+void _collectDeletedPartsFromSubtree(
+  State state,
+  Block root,
+  List<DeletedPart> parts,
+) {
+  if (root.inlineContent != null) {
+    final items = root.inlineContent!.items;
+    parts.add(DeletedPart(
+      items: items,
+      from: 0,
+      to: inlineContentLength(root.inlineContent!),
+      id: root.id.value,
+    ));
+  }
+  var childId = root.firstChildId;
+  while (childId != null) {
+    final child = resolveBlock(state, childId)?.block;
+    if (child == null) break;
+    _collectDeletedPartsFromSubtree(state, child, parts);
+    childId = child.nextSiblingId;
   }
 }
 
@@ -176,29 +357,32 @@ DeleteRangePlan? planDeleteRange(
   if (normalized.anchor.blockId == normalized.focus.blockId) {
     final resolved = resolveBlock(state, normalized.anchor.blockId)!;
     final block = resolved.block;
-
+    if (block.inlineContent == null) return null;
     if (normalized.anchor.offset == normalized.focus.offset) return null;
 
-    final (prefix, afterPrefix) = splitInlineContentAtOffset(
-      block.inlineContent!,
-      normalized.anchor.offset,
-    );
-    final (_, suffix) = splitInlineContentAtOffset(
-      block.inlineContent!,
-      normalized.focus.offset,
-    );
-    final merged = mergeAdjacentTextItems([...prefix, ...suffix],
-        customEquals: customEquals);
+    final items = block.inlineContent!.items;
+    final removedBookmarks = bookmarksRemovedBy([
+      DeletedPart(
+        items: items,
+        from: normalized.anchor.offset,
+        to: normalized.focus.offset,
+        id: block.id.value,
+      ),
+    ]);
 
-    final deletedLength = normalized.focus.offset - normalized.anchor.offset;
-    final (deletedItems, _) = splitInlineContentAtOffset(
-      InlineContent(afterPrefix),
-      deletedLength,
+    final res = deleteKeepingBookmarksItems(
+      items,
+      normalized.anchor.offset,
+      normalized.focus.offset,
+      removedBookmarks,
     );
+    final merged =
+        mergeAdjacentTextItems(res.remaining, customEquals: customEquals);
+
     final embedContentIds = <BlockId>{};
     collectEmbedContentSubtreeFromInlineContent(
       state,
-      InlineContent(deletedItems),
+      InlineContent(res.deleted),
       embedContentIds,
     );
 
@@ -221,17 +405,14 @@ DeleteRangePlan? planDeleteRange(
   final parentId = anchorBlock.parentId;
   if (parentId == null) throw StateError('deleteRange: null parent (corrupt)');
 
-  final interveningIds = <BlockId>[];
+  final interveningBlocks = <Block>[];
   var cur = anchorBlock.nextSiblingId;
   while (cur != null && cur != focusBlock.id) {
     final node = resolveBlock(state, cur)?.block;
-    if (node == null)
+    if (node == null) {
       throw StateError('deleteRange: intervening sibling "$cur" not found');
-    if (node.firstChildId != null || node.inlineContent == null) {
-      throw StateError(
-          'deleteRange: intervening sibling "$cur" is a container');
     }
-    interveningIds.add(cur);
+    interveningBlocks.add(node);
     cur = node.nextSiblingId;
   }
 
@@ -239,46 +420,147 @@ DeleteRangePlan? planDeleteRange(
     throw StateError('deleteRange: focus not reachable from anchor');
   }
 
-  final focusNextId = focusBlock.nextSiblingId;
-
-  final (anchorPrefix, anchorDeletedSuffix) = splitInlineContentAtOffset(
-    anchorBlock.inlineContent!,
-    normalized.anchor.offset,
-  );
-  final (focusDeletedPrefix, focusSuffix) = splitInlineContentAtOffset(
-    focusBlock.inlineContent!,
-    normalized.focus.offset,
-  );
-  final mergedItems = mergeAdjacentTextItems([...anchorPrefix, ...focusSuffix],
-      customEquals: customEquals);
-
-  final embedContentIds = <BlockId>{};
-  collectEmbedContentSubtreeFromInlineContent(
-    state,
-    InlineContent(anchorDeletedSuffix),
-    embedContentIds,
-  );
-  for (final id in interveningIds) {
-    final block = resolveBlock(state, id)?.block;
-    if (block?.inlineContent != null) {
-      collectEmbedContentSubtreeFromInlineContent(
-          state, block!.inlineContent!, embedContentIds);
-    }
+  // Collect deleted parts for bookmark removal analysis.
+  final deletedParts = <DeletedPart>[];
+  if (anchorBlock.inlineContent != null) {
+    deletedParts.add(DeletedPart(
+      items: anchorBlock.inlineContent!.items,
+      from: normalized.anchor.offset,
+      to: inlineContentLength(anchorBlock.inlineContent!),
+      id: anchorBlock.id.value,
+    ));
+  } else {
+    _collectDeletedPartsFromSubtree(state, anchorBlock, deletedParts);
   }
-  collectEmbedContentSubtreeFromInlineContent(
-    state,
-    InlineContent(focusDeletedPrefix),
-    embedContentIds,
-  );
+  for (final mid in interveningBlocks) {
+    _collectDeletedPartsFromSubtree(state, mid, deletedParts);
+  }
+  if (focusBlock.inlineContent != null) {
+    deletedParts.add(DeletedPart(
+      items: focusBlock.inlineContent!.items,
+      from: 0,
+      to: normalized.focus.offset,
+      id: focusBlock.id.value,
+    ));
+  } else {
+    _collectDeletedPartsFromSubtree(state, focusBlock, deletedParts);
+  }
+  final removedBookmarks = bookmarksRemovedBy(deletedParts);
 
+  final deleteIds = <BlockId>[];
+  final embedContentIds = <BlockId>{};
+
+  for (final mid in interveningBlocks) {
+    _collectSubtreeIds(state, mid, deleteIds, embedContentIds);
+  }
+
+  final anchorIsText = anchorBlock.inlineContent != null;
+  final focusIsText = focusBlock.inlineContent != null;
+
+  if (anchorIsText && focusIsText) {
+    // Anchor survives with merged [anchorRemaining, focusRemaining].
+    final aItems = anchorBlock.inlineContent!.items;
+    final aLen = inlineContentLength(anchorBlock.inlineContent!);
+    final aRes = deleteKeepingBookmarksItems(
+      aItems,
+      normalized.anchor.offset,
+      aLen,
+      removedBookmarks,
+    );
+    final fItems = focusBlock.inlineContent!.items;
+    final fRes = deleteKeepingBookmarksItems(
+      fItems,
+      0,
+      normalized.focus.offset,
+      removedBookmarks,
+    );
+    collectEmbedContentSubtreeFromInlineContent(
+        state, InlineContent(aRes.deleted), embedContentIds);
+    collectEmbedContentSubtreeFromInlineContent(
+        state, InlineContent(fRes.deleted), embedContentIds);
+    deleteIds.add(focusBlock.id);
+
+    final mergedItems = mergeAdjacentTextItems(
+      [...aRes.remaining, ...fRes.remaining],
+      customEquals: customEquals,
+    );
+    return CrossBlockDeletePlan(
+      kind: anchorResolved.kind,
+      survivorId: anchorBlock.id,
+      prevSurvivorId: anchorBlock.prevSiblingId,
+      nextSurvivorId: focusBlock.nextSiblingId,
+      parentId: parentId,
+      mergedItems: mergedItems,
+      deleteIds: deleteIds,
+      embedContentIds: embedContentIds,
+      breakSourceId: focusBlock.id,
+    );
+  }
+
+  if (anchorIsText && !focusIsText) {
+    // Anchor survives with its kept prefix; focus object subtree is deleted.
+    final aItems = anchorBlock.inlineContent!.items;
+    final aLen = inlineContentLength(anchorBlock.inlineContent!);
+    final aRes = deleteKeepingBookmarksItems(
+      aItems,
+      normalized.anchor.offset,
+      aLen,
+      removedBookmarks,
+    );
+    collectEmbedContentSubtreeFromInlineContent(
+        state, InlineContent(aRes.deleted), embedContentIds);
+    _collectSubtreeIds(state, focusBlock, deleteIds, embedContentIds);
+    final mergedItems =
+        mergeAdjacentTextItems(aRes.remaining, customEquals: customEquals);
+    return CrossBlockDeletePlan(
+      kind: anchorResolved.kind,
+      survivorId: anchorBlock.id,
+      prevSurvivorId: anchorBlock.prevSiblingId,
+      nextSurvivorId: focusBlock.nextSiblingId,
+      parentId: parentId,
+      mergedItems: mergedItems,
+      deleteIds: deleteIds,
+      embedContentIds: embedContentIds,
+    );
+  }
+
+  if (!anchorIsText && focusIsText) {
+    // Focus survives with its kept suffix; anchor object subtree is deleted.
+    _collectSubtreeIds(state, anchorBlock, deleteIds, embedContentIds);
+    final fItems = focusBlock.inlineContent!.items;
+    final fRes = deleteKeepingBookmarksItems(
+      fItems,
+      0,
+      normalized.focus.offset,
+      removedBookmarks,
+    );
+    collectEmbedContentSubtreeFromInlineContent(
+        state, InlineContent(fRes.deleted), embedContentIds);
+    final mergedItems =
+        mergeAdjacentTextItems(fRes.remaining, customEquals: customEquals);
+    return CrossBlockDeletePlan(
+      kind: anchorResolved.kind,
+      survivorId: focusBlock.id,
+      prevSurvivorId: anchorBlock.prevSiblingId,
+      nextSurvivorId: focusBlock.nextSiblingId,
+      parentId: parentId,
+      mergedItems: mergedItems,
+      deleteIds: deleteIds,
+      embedContentIds: embedContentIds,
+    );
+  }
+
+  // Both endpoints are objects: delete anchor, intervening, and focus whole.
+  _collectSubtreeIds(state, anchorBlock, deleteIds, embedContentIds);
+  _collectSubtreeIds(state, focusBlock, deleteIds, embedContentIds);
   return CrossBlockDeletePlan(
     kind: anchorResolved.kind,
-    anchorId: anchorBlock.id,
-    focusId: focusBlock.id,
-    interveningIds: interveningIds,
-    focusNextId: focusNextId,
+    survivorId: null,
+    prevSurvivorId: anchorBlock.prevSiblingId,
+    nextSurvivorId: focusBlock.nextSiblingId,
     parentId: parentId,
-    mergedItems: mergedItems,
+    mergedItems: const [],
+    deleteIds: deleteIds,
     embedContentIds: embedContentIds,
   );
 }

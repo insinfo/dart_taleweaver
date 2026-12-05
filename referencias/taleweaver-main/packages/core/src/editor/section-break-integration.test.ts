@@ -17,18 +17,18 @@
  *      start).
  */
 import { describe, it, expect } from "vitest";
-import { config, measurer, reduceEditor } from "./actions/test-helpers";
-import type { EditorState } from "./editor-state";
-import { getBlock, firstLeafBlock, createHistory } from "../state";
-import type { State, BlockId } from "../state";
+import { config, measurer } from "./actions/test-helpers";
+import { createEditor, type Editor } from "./editor";
+import { getBlock, firstLeafBlock, topLevelBlockIds } from "../state";
+import type { Document, BlockId } from "../state";
 import { positionTreeForTest } from "@taleweaver/print";
 import type { LayoutBox } from "@taleweaver/print";
 import {
-  buildState,
+  buildDocument,
   buildBlock,
   inlineContent,
   text,
-} from "../test-utils/state-builders";
+} from "../test-utils/document-builders";
 import { render } from "../render/render";
 import { cascadePass } from "../cascade";
 import { layoutTree } from "@taleweaver/print";
@@ -42,11 +42,11 @@ function nth<T>(arr: readonly T[], i: number, what = "element"): T {
 /**
  * Build a multi-paragraph editor `document → [p1, p2, p3, p4]` with the
  * cursor collapsed at the start of `cursorBlock`. Mirrors the up-front
- * render/cascade/layout the real `createInitialEditorState` performs.
+ * render/cascade/layout the real `createEditor` performs.
  * (Copied verbatim from `actions/section-break.test.ts`.)
  */
-function makeEditor(cursorBlock: BlockId): EditorState {
-  const initialState = buildState({
+function makeEditor(cursorBlock: BlockId): Editor {
+  const initialDocument = buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({
@@ -88,28 +88,18 @@ function makeEditor(cursorBlock: BlockId): EditorState {
     ],
   });
   const cursor = { blockId: cursorBlock, offset: 0 };
-  return {
-    state: initialState,
-    selection: { anchor: cursor, focus: cursor },
-    history: createHistory(initialState),
-    lastDirtyIds: null,
-    containerWidth: config.containerWidth,
-    targetX: null,
-    caretPageHint: undefined,
-    caretAffinity: undefined,
-    anchorAffinity: undefined,
-  };
+  return createEditor(config, { document: initialDocument, selection: { anchor: cursor, focus: cursor } });
 }
 
 /**
  * Materialize the editor's layout tree to a fully-positioned `LayoutBox`.
  * Phase 0b: core is geometry-free, so the test builds the layout tree itself
  * (render → cascade → layout, exactly what the backend driver does) from the
- * editor's `state` rather than reading a now-absent `editor.layoutTree`.
+ * editor's `document` rather than reading a now-absent `editor.layoutTree`.
  */
-function materialize(editor: EditorState): LayoutBox {
+function materialize(editor: Editor): LayoutBox {
   const rendered = render(
-    editor.state,
+    editor.document,
     config.componentRegistry,
     config.attrRegistry,
   );
@@ -165,14 +155,14 @@ function anyBoxHasKey(box: LayoutBox, key: string): boolean {
 }
 
 /** Ordered list of the document root's direct children. */
-function rootChildIds(state: State): BlockId[] {
-  const root = getBlock(state, state.rootId);
+function rootChildIds(document: Document): BlockId[] {
+  const root = getBlock(document, document.rootId);
   if (root === null) return [];
   const ids: BlockId[] = [];
   let cur: BlockId | null = root.firstChildId;
   while (cur !== null) {
     ids.push(cur);
-    const b = getBlock(state, cur);
+    const b = getBlock(document, cur);
     if (b === null) break;
     cur = b.nextSiblingId;
   }
@@ -189,14 +179,14 @@ function paraGeometry(root: LayoutBox): Record<string, AbsBox | null> {
 }
 
 describe("SECTION_BREAK — editor-level transparency + undo/redo integration", () => {
-  it("lays out paragraphs geometry-identically before/after the break, collapses the cursor, and round-trips through undo/redo", () => {
+  it("lays out the sections transparently (only the break's empty head paragraph is new), keeps the cursor, and round-trips through undo/redo", () => {
     // ----- Setup: doc [p1,p2,p3,p4], cursor at start of p3 -----
     const before = makeEditor("p3" as BlockId);
     const beforeSelection = before.selection;
 
     // Boundary p3 is a leaf, so firstLeaf(p3) === p3.
     const boundary = "p3" as BlockId;
-    expect(firstLeafBlock(before.state, boundary)).toBe("p3");
+    expect(firstLeafBlock(before.document, boundary)).toBe("p3");
 
     const beforeLayout = materialize(before);
     const beforeGeom = paraGeometry(beforeLayout);
@@ -216,26 +206,36 @@ describe("SECTION_BREAK — editor-level transparency + undo/redo integration", 
     expect(p4Geom.y).toBeGreaterThan(p1Geom.y);
 
     // ----- 1. Dispatch SECTION_BREAK -----
-    const after = reduceEditor(before, { type: "SECTION_BREAK" }, config);
+    const before2 = before.snapshot();
+    before.dispatch({ type: "SECTION_BREAK" });
 
     // A real break produced a new state reference.
-    expect(after.state).not.toBe(before.state);
+    expect(before.document).not.toBe(before2.document);
 
     // Root now has exactly two `section` children.
-    const sectionIds = rootChildIds(after.state);
+    const sectionIds = rootChildIds(before.document);
     expect(sectionIds).toHaveLength(2);
     for (const id of sectionIds) {
-      expect(getBlock(after.state, id)?.type).toBe("section");
+      expect(getBlock(before.document, id)?.type).toBe("section");
     }
     const secA = nth(sectionIds, 0, "section");
     const secB = nth(sectionIds, 1, "section");
 
-    // ----- TRANSPARENCY: paragraph geometry identical before vs after -----
-    const afterLayout = materialize(after);
+    // ----- GEOMETRY: the sections are transparent; the only new box is the break's
+    // empty head paragraph H before p3 (Word: a break at a paragraph
+    // start leaves an empty paragraph carrying it), so p1 / p2 are unchanged and p3 / p4
+    // move down by exactly one line pitch.
+    const afterLayout = materialize(before);
     const afterGeom = paraGeometry(afterLayout);
+    const p2Geom = beforeGeom["p2"];
+    if (p2Geom == null) throw new Error("section-break integration: no p2 geometry");
+    const pitch = p2Geom.y - p1Geom.y;
+    expect(pitch).toBeGreaterThan(0);
     for (const k of PARA_KEYS) {
+      const b = beforeGeom[k];
       expect(afterGeom[k]).not.toBeNull();
-      expect(afterGeom[k]).toEqual(beforeGeom[k]);
+      if (b == null) continue;
+      expect(afterGeom[k]).toEqual(k === "p1" || k === "p2" ? b : { ...b, y: b.y + pitch });
     }
 
     // The created sections (display: contents) generate NO layout box.
@@ -244,18 +244,19 @@ describe("SECTION_BREAK — editor-level transparency + undo/redo integration", 
 
     // ----- 2. CURSOR collapses to { firstLeaf(boundary)=p3, 0 } -----
     const expectedCursor = {
-      blockId: firstLeafBlock(after.state, boundary) ?? boundary,
+      blockId: firstLeafBlock(before.document, boundary) ?? boundary,
       offset: 0,
     };
     expect(expectedCursor).toEqual({ blockId: "p3" as BlockId, offset: 0 });
-    expect(after.selection.focus).toEqual(expectedCursor);
-    expect(after.selection.anchor).toEqual(expectedCursor);
+    expect(before.selection.focus).toEqual(expectedCursor);
+    expect(before.selection.anchor).toEqual(expectedCursor);
 
     // ----- 3. UNDO: restore original structure + selection + geometry -----
-    const undone = reduceEditor(after, { type: "UNDO" }, config);
+    before.dispatch({ type: "UNDO" });
 
-    // Root children are the original paragraphs again — no sections remain.
-    const undoneRootChildren = rootChildIds(undone.state);
+    // One (final) section again, holding the original paragraphs.
+    expect(rootChildIds(before.document)).toHaveLength(1);
+    const undoneRootChildren = topLevelBlockIds(before.document);
     expect(undoneRootChildren).toEqual([
       "p1" as BlockId,
       "p2" as BlockId,
@@ -263,44 +264,44 @@ describe("SECTION_BREAK — editor-level transparency + undo/redo integration", 
       "p4" as BlockId,
     ]);
     for (const id of undoneRootChildren) {
-      expect(getBlock(undone.state, id)?.type).not.toBe("section");
-      expect(getBlock(undone.state, id)?.type).toBe("paragraph");
+      expect(getBlock(before.document, id)?.type).not.toBe("section");
+      expect(getBlock(before.document, id)?.type).toBe("paragraph");
     }
     // The section blocks are gone from the doc-root chain.
     expect(undoneRootChildren).not.toContain(secA);
     expect(undoneRootChildren).not.toContain(secB);
 
     // Pre-break selection restored (cursor in p3 at offset 0).
-    expect(undone.selection).toEqual(beforeSelection);
-    expect(undone.selection.focus).toEqual({ blockId: "p3" as BlockId, offset: 0 });
+    expect(before.selection).toEqual(beforeSelection);
+    expect(before.selection.focus).toEqual({ blockId: "p3" as BlockId, offset: 0 });
 
     // Geometry returns to the original.
-    const undoneGeom = paraGeometry(materialize(undone));
+    const undoneGeom = paraGeometry(materialize(before));
     for (const k of PARA_KEYS) {
       expect(undoneGeom[k]).toEqual(beforeGeom[k]);
     }
 
     // ----- 4. REDO: sections back, cursor at the new section start -----
-    const redone = reduceEditor(undone, { type: "REDO" }, config);
+    before.dispatch({ type: "REDO" });
 
-    const redoneRootChildren = rootChildIds(redone.state);
+    const redoneRootChildren = rootChildIds(before.document);
     expect(redoneRootChildren).toHaveLength(2);
     for (const id of redoneRootChildren) {
-      expect(getBlock(redone.state, id)?.type).toBe("section");
+      expect(getBlock(before.document, id)?.type).toBe("section");
     }
     // Cursor back at { firstLeaf(p3)=p3, 0 }.
     const redoneCursor = {
-      blockId: firstLeafBlock(redone.state, boundary) ?? boundary,
+      blockId: firstLeafBlock(before.document, boundary) ?? boundary,
       offset: 0,
     };
     expect(redoneCursor).toEqual({ blockId: "p3" as BlockId, offset: 0 });
-    expect(redone.selection.focus).toEqual(redoneCursor);
-    expect(redone.selection.anchor).toEqual(redoneCursor);
+    expect(before.selection.focus).toEqual(redoneCursor);
+    expect(before.selection.anchor).toEqual(redoneCursor);
 
-    // Transparency holds again after redo.
-    const redoneGeom = paraGeometry(materialize(redone));
+    // The post-break geometry holds again after redo.
+    const redoneGeom = paraGeometry(materialize(before));
     for (const k of PARA_KEYS) {
-      expect(redoneGeom[k]).toEqual(beforeGeom[k]);
+      expect(redoneGeom[k]).toEqual(afterGeom[k]);
     }
   });
 });

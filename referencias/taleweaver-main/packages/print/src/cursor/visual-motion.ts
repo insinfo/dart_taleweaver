@@ -1,4 +1,4 @@
-import type { State, Position, InlineContent } from "@taleweaver/core";
+import type { Document, Position, InlineContent } from "@taleweaver/core";
 import { resolveBlock } from "@taleweaver/core";
 import type { LayoutBox } from "../layout/layout-node";
 import type { VirtualLayoutTree } from "../layout/virtual-layout-tree";
@@ -28,15 +28,15 @@ const EMBED_CHAR = "￼";
  * `handleExpandSelection`, and `MOVE_LINE_BOUNDARY`) — the position is the moving
  * head (the collapsed caret, or the selection focus) in each case.
  *
- * `caretAffinity` (CUR-1): at a soft-wrap boundary the picked line must MATCH the
+ * `caretAffinity`: at a soft-wrap boundary the picked line must MATCH the
  * line `cursor-position` renders the caret on for the same affinity — otherwise
  * `moveVisually` builds its `LineBidiView` from the wrong line (a bidi warp at the
- * line seam, the #502 class at the wrap edge). Threaded down to the shared
+ * line seam, the same class of bug at the wrap edge). Threaded down to the shared
  * {@link pickSoftWrapLine} so the picker honors the `"before"` stay-on-current-line
  * opt-out exactly as the cursor-position pickers do.
  */
 export function resolveLineForPosition(
-  state: State,
+  document: Document,
   position: Position,
   layoutTree: LayoutBox | VirtualLayoutTree,
   measurer: TextMeasurer,
@@ -45,7 +45,7 @@ export function resolveLineForPosition(
 ): AbsoluteLineBox | null {
   if (layoutTree.type === "virtual-root") {
     const pixel = resolvePixelPosition(
-      state,
+      document,
       position,
       layoutTree,
       measurer,
@@ -65,9 +65,9 @@ export function resolveLineForPosition(
 /**
  * Pick the line owning `position` from the block's own lines (in document
  * order), honoring `caretAffinity` at a soft-wrap boundary. Delegates to the
- * shared {@link pickSoftWrapLine} (CUR-3) so this matches the line
+ * shared {@link pickSoftWrapLine} so this matches the line
  * `resolvePositionInOwnLines` renders the caret on — `moveVisually` then operates
- * on the same line the caret is drawn on (CUR-1).
+ * on the same line the caret is drawn on.
  */
 function pickLine(
   ownLines: readonly AbsoluteLineBox[],
@@ -91,8 +91,8 @@ function pickLine(
  * index directly into this string, so a grapheme step over it is exactly the
  * within-block ±1-grapheme step (embeds are atomic single-unit graphemes).
  */
-function blockStateText(state: State, blockId: Position["blockId"]): string {
-  const block = resolveBlock(state, blockId)?.block ?? null;
+function blockDocumentText(document: Document, blockId: Position["blockId"]): string {
+  const block = resolveBlock(document, blockId)?.block ?? null;
   if (block === null || block.inlineContent === null) return "";
   const content: InlineContent = block.inlineContent;
   let out = "";
@@ -103,15 +103,15 @@ function blockStateText(state: State, blockId: Position["blockId"]): string {
 }
 
 /**
- * A `GraphemeStepper` over the block's STATE-indexed text (see `blockStateText`).
+ * A `GraphemeStepper` over the block's STATE-indexed text (see `blockDocumentText`).
  * The returned stepper walks grapheme boundaries within the block, treating each
  * embed as one atomic unit.
  */
 export function buildBlockGraphemeStepper(
-  state: State,
+  document: Document,
   blockId: Position["blockId"],
 ): GraphemeStepper {
-  const blockText = blockStateText(state, blockId);
+  const blockText = blockDocumentText(document, blockId);
   return (offset, direction) =>
     direction === "forward"
       ? nextGraphemeBoundary(blockText, offset)

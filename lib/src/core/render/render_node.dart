@@ -3,6 +3,7 @@
 /// Port of `render/render-node.ts`.
 library;
 
+import '../cascade/attr_registry.dart';
 import '../styles/computed_style.dart';
 import '../styles/style.dart';
 import 'layout_metadata.dart';
@@ -61,6 +62,7 @@ class TextBox implements RenderNode {
 
   final String text;
   final String? link;
+  final List<MarkDom>? marks;
 
   const TextBox({
     required this.key,
@@ -68,10 +70,12 @@ class TextBox implements RenderNode {
     required this.text,
     this.computedStyle,
     this.link,
+    this.marks,
   });
 
   TextBox copyWith({
     ComputedStyle? computedStyle,
+    List<MarkDom>? marks,
   }) {
     return TextBox(
       key: key,
@@ -79,6 +83,7 @@ class TextBox implements RenderNode {
       text: text,
       computedStyle: computedStyle ?? this.computedStyle,
       link: link,
+      marks: marks ?? this.marks,
     );
   }
 }
@@ -102,11 +107,13 @@ TextBox createTextBox(
   Style style,
   String text, [
   String? link,
+  List<MarkDom>? marks,
 ]) {
   return TextBox(
     key: key,
     style: style,
     text: text,
     link: link,
+    marks: marks == null ? null : List.unmodifiable(marks),
   );
 }

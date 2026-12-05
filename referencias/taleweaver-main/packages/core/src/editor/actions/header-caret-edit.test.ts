@@ -5,7 +5,7 @@
 // and mutate the templateContents header body.
 //
 // Before T7d the handlers read the cursor/anchor/focus/prev/next block with
-// `getBlock(editor.state, id)` (MAIN map only) to make their merge/split
+// `getBlock(editor.document, id)` (MAIN map only) to make their merge/split
 // decisions. For a header caret `getBlock` returned null, so the handler
 // short-circuited to a no-op BEFORE reaching the Layer-3 op — for DELETE_FORWARD
 // at any offset, for Enter/SPLIT, and for DELETE_BACKWARD at offset 0 (the
@@ -25,18 +25,18 @@
 // (editor-flows.test.ts + the section-* suites) — those must stay green.
 
 import { describe, it, expect } from "vitest";
-import { reduceEditor, type EditorState, type EditorConfig } from "../editor-state";
+import { type Editor, createEditor } from "../editor";
+import { type EditorConfig } from "../editor-config";
 import { createDefaultComponentRegistry } from "../../components/component-registry";
 import { createDefaultAttrRegistry } from "../../cascade/attr-registry";
 import {
-  createHistory,
   createPosition,
   createSpan,
   getBlock,
   getTemplateContent,
 } from "../../state";
-import type { State, BlockId } from "../../state";
-import { buildState, buildBlock, inlineContent, text } from "../../test-utils/state-builders";
+import type { Document, BlockId } from "../../state";
+import { buildDocument, buildBlock, inlineContent, text } from "../../test-utils/document-builders";
 
 const componentRegistry = createDefaultComponentRegistry();
 const attrRegistry = createDefaultAttrRegistry();
@@ -61,8 +61,8 @@ const BODY_P = "p" as BlockId;
  * editor-behavior test renders through the full pipeline (the state-level
  * structural-ops test could use a bare `"header"` type since it never renders).
  */
-function buildStateWithHeaderBody(): State {
-  return buildState({
+function buildDocumentWithHeaderBody(): Document {
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
@@ -100,21 +100,14 @@ function buildStateWithHeaderBody(): State {
 }
 
 /**
- * Build a geometry-free EditorState from a State with the caret at `caret`.
+ * Build a geometry-free Editor from a Document with the caret at `caret`.
  * Phase 0b: the structural caret-edit handlers (split/merge inside a header
  * body) read only caret/selection/context state — no layout — so the synthetic
  * state needs only the geometry-free fields.
  */
-function buildEditor(state: State, caret: { blockId: BlockId; offset: number }): EditorState {
+function buildEditor(document: Document, caret: { blockId: BlockId; offset: number }): Editor {
   const cursor = createPosition(caret.blockId, caret.offset);
-  return {
-    state,
-    selection: createSpan(cursor, cursor),
-    history: createHistory(state),
-    lastDirtyIds: null,
-    containerWidth: config.containerWidth,
-    targetX: null,
-  };
+  return createEditor(config, { document, selection: createSpan(cursor, cursor) });
 }
 
 function joinText(
@@ -125,23 +118,24 @@ function joinText(
     .join("");
 }
 
-function headerText(state: State, id: BlockId): string {
-  return joinText(getTemplateContent(state, id)?.inlineContent?.items);
+function headerText(document: Document, id: BlockId): string {
+  return joinText(getTemplateContent(document, id)?.inlineContent?.items);
 }
 
 describe("C.2c T7d — mid-header DELETE_BACKWARD reaches the op", () => {
   it("backspace after a char in a header paragraph deletes the preceding grapheme (in templateContents)", () => {
-    const editor = buildEditor(buildStateWithHeaderBody(), { blockId: HDR_P1, offset: 3 });
+    const editor = buildEditor(buildDocumentWithHeaderBody(), { blockId: HDR_P1, offset: 3 });
     // "alpha", caret after "alp" → backspace removes "p".
-    const next = reduceEditor(editor, { type: "DELETE_BACKWARD" }, config);
+    const before = editor.snapshot();
+    editor.dispatch({ type: "DELETE_BACKWARD" });
 
     // The header body block shrank — observable via getTemplateContent.
-    expect(headerText(next.state, HDR_P1)).toBe("alha");
+    expect(headerText(editor.document, HDR_P1)).toBe("alha");
     // Caret moved back one grapheme, stayed in the header paragraph.
-    expect(next.selection.focus.blockId).toBe(HDR_P1);
-    expect(next.selection.focus.offset).toBe(2);
+    expect(editor.selection.focus.blockId).toBe(HDR_P1);
+    expect(editor.selection.focus.offset).toBe(2);
     // It actually mutated (not a no-op).
-    expect(next.state).not.toBe(editor.state);
+    expect(editor.document).not.toBe(before.document);
   });
 
   it("does NOT trigger the section-boundary merge for a header caret (routes to a content delete)", () => {
@@ -150,69 +144,71 @@ describe("C.2c T7d — mid-header DELETE_BACKWARD reaches the op", () => {
     // the normal same-parent path — NOT fire the doc-root section-merge branch
     // (the header root is not a doc-root `section`). So the two header
     // paragraphs join in templateContents, and no main-tree section is touched.
-    const editor = buildEditor(buildStateWithHeaderBody(), { blockId: HDR_P2, offset: 0 });
-    const next = reduceEditor(editor, { type: "DELETE_BACKWARD" }, config);
+    const editor = buildEditor(buildDocumentWithHeaderBody(), { blockId: HDR_P2, offset: 0 });
+    editor.dispatch({ type: "DELETE_BACKWARD" });
 
-    // The two header paragraphs merged: "alpha" + "beta" = "alphabeta" in c1.
-    expect(headerText(next.state, HDR_P1)).toBe("alphabeta");
-    // c2 was consumed by the merge.
-    expect(getTemplateContent(next.state, HDR_P2)).toBeNull();
+    // The two header paragraphs merged: "alpha" + "beta" = "alphabeta"; ¶c1 goes and
+    // c2 survives.
+    expect(headerText(editor.document, HDR_P2)).toBe("alphabeta");
+    expect(getTemplateContent(editor.document, HDR_P1)).toBeNull();
     // Caret sits at the join point (end of original "alpha").
-    expect(next.selection.focus.blockId).toBe(HDR_P1);
-    expect(next.selection.focus.offset).toBe(5);
+    expect(editor.selection.focus.blockId).toBe(HDR_P2);
+    expect(editor.selection.focus.offset).toBe(5);
     // Main body paragraph is untouched (no spurious section op).
-    expect(joinText(getBlock(next.state, BODY_P)?.inlineContent?.items)).toBe("body text");
+    expect(joinText(getBlock(editor.document, BODY_P)?.inlineContent?.items)).toBe("body text");
   });
 });
 
 describe("C.2c T7d — mid-header DELETE_FORWARD reaches the op", () => {
   it("forward-delete before a char in a header paragraph removes that grapheme (in templateContents)", () => {
-    const editor = buildEditor(buildStateWithHeaderBody(), { blockId: HDR_P1, offset: 2 });
+    const editor = buildEditor(buildDocumentWithHeaderBody(), { blockId: HDR_P1, offset: 2 });
     // "alpha", caret after "al" → forward-delete removes "p".
-    const next = reduceEditor(editor, { type: "DELETE_FORWARD" }, config);
+    const before = editor.snapshot();
+    editor.dispatch({ type: "DELETE_FORWARD" });
 
-    expect(headerText(next.state, HDR_P1)).toBe("alha");
+    expect(headerText(editor.document, HDR_P1)).toBe("alha");
     // Caret stays put.
-    expect(next.selection.focus.blockId).toBe(HDR_P1);
-    expect(next.selection.focus.offset).toBe(2);
-    expect(next.state).not.toBe(editor.state);
+    expect(editor.selection.focus.blockId).toBe(HDR_P1);
+    expect(editor.selection.focus.offset).toBe(2);
+    expect(editor.document).not.toBe(before.document);
   });
 
   it("forward-delete at end of a header paragraph merges the next header paragraph in (not a section op)", () => {
     // Caret at end of the FIRST header child → forward-delete merges c2 into c1.
-    const editor = buildEditor(buildStateWithHeaderBody(), { blockId: HDR_P1, offset: 5 });
-    const next = reduceEditor(editor, { type: "DELETE_FORWARD" }, config);
+    const editor = buildEditor(buildDocumentWithHeaderBody(), { blockId: HDR_P1, offset: 5 });
+    editor.dispatch({ type: "DELETE_FORWARD" });
 
-    expect(headerText(next.state, HDR_P1)).toBe("alphabeta");
-    expect(getTemplateContent(next.state, HDR_P2)).toBeNull();
-    expect(next.selection.focus.blockId).toBe(HDR_P1);
-    expect(next.selection.focus.offset).toBe(5);
+    // ¶c1 goes; c2 survives.
+    expect(headerText(editor.document, HDR_P2)).toBe("alphabeta");
+    expect(getTemplateContent(editor.document, HDR_P1)).toBeNull();
+    expect(editor.selection.focus.blockId).toBe(HDR_P2);
+    expect(editor.selection.focus.offset).toBe(5);
     // Main body untouched.
-    expect(joinText(getBlock(next.state, BODY_P)?.inlineContent?.items)).toBe("body text");
+    expect(joinText(getBlock(editor.document, BODY_P)?.inlineContent?.items)).toBe("body text");
   });
 });
 
 describe("C.2c T7d — mid-header SPLIT_NODE (Enter) reaches the op", () => {
-  it("Enter mid-header-paragraph splits into two header paragraphs in templateContents; caret moves into the new one", () => {
-    const editor = buildEditor(buildStateWithHeaderBody(), { blockId: HDR_P1, offset: 3 });
+  it("Enter mid-header-paragraph splits into two header paragraphs in templateContents; caret moves to the tail", () => {
+    const editor = buildEditor(buildDocumentWithHeaderBody(), { blockId: HDR_P1, offset: 3 });
     // "alpha", caret after "alp" → split into "alp" | "ha".
-    const next = reduceEditor(editor, { type: "SPLIT_NODE" }, config);
+    editor.dispatch({ type: "SPLIT_NODE" });
 
-    // Original block keeps id + left half.
-    expect(headerText(next.state, HDR_P1)).toBe("alp");
-    // A NEW block was created in templateContents with the right half.
-    const newId = getTemplateContent(next.state, HDR_P1)?.nextSiblingId;
+    // the original block keeps its id + the right half (and its ¶);
+    // a NEW head block in templateContents takes the left half.
+    expect(headerText(editor.document, HDR_P1)).toBe("ha");
+    const newId = getTemplateContent(editor.document, HDR_P1)?.prevSiblingId;
     expect(newId).not.toBeNull();
     expect(newId).toBeDefined();
     if (newId === null || newId === undefined) return;
     // The new block lives in templateContents, NOT the main map.
-    expect(getTemplateContent(next.state, newId)).not.toBeNull();
-    expect(getBlock(next.state, newId)).toBeNull();
-    expect(headerText(next.state, newId)).toBe("ha");
+    expect(getTemplateContent(editor.document, newId)).not.toBeNull();
+    expect(getBlock(editor.document, newId)).toBeNull();
+    expect(headerText(editor.document, newId)).toBe("alp");
     // The new header paragraph's parent is the header root.
-    expect(getTemplateContent(next.state, newId)?.parentId).toBe(HDR_ROOT);
-    // Caret moved to the start of the new paragraph.
-    expect(next.selection.focus.blockId).toBe(newId);
-    expect(next.selection.focus.offset).toBe(0);
+    expect(getTemplateContent(editor.document, newId)?.parentId).toBe(HDR_ROOT);
+    // Caret moved to the start of the tail paragraph.
+    expect(editor.selection.focus.blockId).toBe(HDR_P1);
+    expect(editor.selection.focus.offset).toBe(0);
   });
 });

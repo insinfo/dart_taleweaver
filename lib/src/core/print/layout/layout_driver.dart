@@ -1,0 +1,464 @@
+/// Print layout driver: bridges `State` -> `renderCascadedIncremental` ->
+/// BFC/IFC/table/template layout -> pagination -> `List<PageBox>` with
+/// block-level layout cache reuse across edits.
+library;
+
+import '../../components/component_registry.dart';
+import '../../editor/block_parent_lookup.dart';
+import '../../layout/hyphenator.dart';
+import '../../layout/text_shaper.dart';
+import '../../render/render.dart';
+import '../../render/render_node.dart';
+import '../../render/render_pipeline.dart';
+import '../../state/block_id.dart';
+import '../../state/state.dart';
+import '../../state/suggestions.dart';
+import '../../styles/computed_style.dart';
+import '../../styles/property_meta.dart';
+import '../../styles/style.dart';
+import 'bfc.dart';
+import 'collect_page_fields.dart';
+import 'layout_field_convergence.dart';
+import 'layout_box.dart';
+import 'page_box.dart';
+import 'page_config.dart';
+import 'page_of_field_target.dart';
+import 'pagination.dart';
+import 'resolve_page_fields.dart';
+import 'substitute_layout_fields.dart';
+import 'template_layout.dart';
+
+/// Configuration for [LayoutDriver].
+class LayoutConfig {
+  final PrintLayoutConfig pageConfig;
+  final TextShaper shaper;
+  final ComponentRegistry registry;
+  final ComputedStyle fallbackStyle;
+  final Hyphenator? hyphenator;
+  final SuggestionView suggestionView;
+
+  LayoutConfig({
+    this.pageConfig = const PrintLayoutConfig(),
+    required this.shaper,
+    required this.registry,
+    ComputedStyle? fallbackStyle,
+    this.hyphenator,
+    this.suggestionView = SuggestionView.suggesting,
+  }) : fallbackStyle = fallbackStyle ?? initialComputedStyle;
+}
+
+class _CachedBlockLayout {
+  final RenderNode cascadedNode;
+  final double inlineSize;
+  final LayoutBox box;
+
+  const _CachedBlockLayout({
+    required this.cascadedNode,
+    required this.inlineSize,
+    required this.box,
+  });
+}
+
+/// Stateful incremental layout driver for print pagination.
+///
+/// Caches the prior raw render tree, cascaded render tree, and per-block
+/// [LayoutBox] geometry so edits to one block only re-render and re-measure
+/// the affected blocks while reusing unchanged block geometry by reference.
+class LayoutDriver {
+  final LayoutConfig config;
+
+  RenderNode? _prevRender;
+  RenderNode? _prevCascaded;
+  final Map<String, _CachedBlockLayout> _blockCache = {};
+  List<PageBox> _pages = const [];
+  int _cacheHits = 0;
+  int _cacheMisses = 0;
+
+  LayoutDriver(this.config);
+
+  /// The most recently computed pages.
+  List<PageBox> get pages => _pages;
+
+  /// The most recently computed cascaded render tree, if any.
+  RenderNode? get lastCascaded => _prevCascaded;
+
+  /// Cumulative block-level layout cache hits across [layout] calls.
+  int get cacheHits => _cacheHits;
+
+  /// Cumulative block-level layout cache misses across [layout] calls.
+  int get cacheMisses => _cacheMisses;
+
+  /// Clear all render and block-level layout caches.
+  void invalidateAll() {
+    _prevRender = null;
+    _prevCascaded = null;
+    _blockCache.clear();
+  }
+
+  /// Render, lay out, and paginate [state] into [List<PageBox>].
+  ///
+  /// Pass [dirtyIds] from the state operation result to enable incremental
+  /// render and block-level layout cache reuse.
+  List<PageBox> layout(State state, {Set<BlockId>? dirtyIds}) {
+    if (dirtyIds != null && dirtyIds.isEmpty && _pages.isNotEmpty) {
+      return _pages;
+    }
+
+    final rawNext = dirtyIds != null && _prevRender != null
+        ? renderStateIncremental(
+            state,
+            config.registry,
+            prevRoot: _prevRender,
+            dirtyIds: dirtyIds,
+            suggestionView: config.suggestionView,
+          ).root
+        : renderState(
+            state,
+            config.registry,
+            suggestionView: config.suggestionView,
+          ).root;
+
+    final cascaded = renderCascadedIncremental(
+      state: state,
+      registry: config.registry,
+      oldRender: _prevRender,
+      oldCascaded: _prevCascaded,
+      dirtyIds: dirtyIds,
+      suggestionView: config.suggestionView,
+    );
+
+    _prevRender = rawNext;
+    _prevCascaded = cascaded;
+
+    final contentWidth = config.pageConfig.contentWidth;
+    final flowNodes = <ElementBox>[];
+
+    BlockId? headerBodyId;
+    BlockId? footerBodyId;
+
+    void collectBodyNodes(RenderNode node) {
+      if (node is! ElementBox) return;
+      final meta = node.metadata;
+      if (meta?.headerBlockId is String) {
+        headerBodyId ??= BlockId(meta!.headerBlockId as String);
+      } else if (meta?.headerBlockId is BlockId) {
+        headerBodyId ??= meta!.headerBlockId as BlockId;
+      }
+      if (meta?.footerBlockId is String) {
+        footerBodyId ??= BlockId(meta!.footerBlockId as String);
+      } else if (meta?.footerBlockId is BlockId) {
+        footerBodyId ??= meta!.footerBlockId as BlockId;
+      }
+
+      // Unwrap document / section containers into their flow children.
+      final isContainer =
+          node.key == state.rootId.value || meta?.blockType == 'section';
+      if (isContainer) {
+        for (final child in node.children) {
+          collectBodyNodes(child);
+        }
+        return;
+      }
+      flowNodes.add(node);
+    }
+
+    collectBodyNodes(cascaded);
+
+    // Prune deleted blocks from the cache.
+    final activeKeys = {for (final node in flowNodes) node.key};
+    _blockCache.removeWhere((key, _) => !activeKeys.contains(key));
+
+    // Layout-dependent fields hosted by the body (page-mode cross-references,
+    // TOC page atoms), keyed per top-level flow block.
+    final fieldSpecs = <FieldSpec>[];
+    final fieldKeysByNode = <String, Set<String>>{};
+    for (final node in flowNodes) {
+      final specs = collectFieldSpecs(const {}, [node]);
+      if (specs.isEmpty) continue;
+      fieldSpecs.addAll(specs);
+      fieldKeysByNode[node.key] = {for (final s in specs) s.embedKey};
+    }
+
+    final rootStyle = cascaded.computedStyle ?? config.fallbackStyle;
+
+    List<PageBox> layoutAndPaginate(Map<String, double> fieldWidths) {
+      final bodyChildren = <LayoutBox>[];
+      for (final node in flowNodes) {
+        final keys = fieldKeysByNode[node.key];
+        final grown = fieldWidths.isEmpty || keys == null
+            ? null
+            : {
+                for (final key in keys)
+                  if (fieldWidths[key] != null) key: fieldWidths[key]!,
+              };
+        if (grown != null && grown.isNotEmpty) {
+          // A grown field reservation re-wraps the host block; the cached
+          // (reservation-free) geometry stays valid for the next layout.
+          _cacheMisses++;
+          bodyChildren.add(_layoutBlockNode(node, contentWidth, grown));
+          continue;
+        }
+        final cached = _blockCache[node.key];
+        if (cached != null &&
+            identical(cached.cascadedNode, node) &&
+            cached.inlineSize == contentWidth) {
+          _cacheHits++;
+          bodyChildren.add(cached.box);
+        } else {
+          _cacheMisses++;
+          final laidOut = _layoutBlockNode(node, contentWidth);
+          _blockCache[node.key] = _CachedBlockLayout(
+            cascadedNode: node,
+            inlineSize: contentWidth,
+            box: laidOut,
+          );
+          bodyChildren.add(laidOut);
+        }
+      }
+
+      // Stack flow children vertically into a single document BlockBox.
+      var cursorY = 0.0;
+      final positioned = <LayoutBox>[];
+      for (final child in bodyChildren) {
+        positioned.add(_shiftBlockOffset(child, cursorY));
+        cursorY += child.blockSize;
+      }
+
+      final documentBox = BlockBox(
+        key: state.rootId.value,
+        inlineOffset: 0,
+        blockOffset: 0,
+        inlineSize: contentWidth,
+        blockSize: cursorY,
+        x: 0,
+        y: 0,
+        width: contentWidth,
+        height: cursorY,
+        writingMode: rootStyle.writingMode,
+        direction: rootStyle.direction,
+        computedStyle: rootStyle,
+        children: positioned,
+        ownerBlockId: state.rootId,
+      );
+
+      if (headerBodyId != null || footerBodyId != null) {
+        return paginateBlockWithStateTemplateSlots(
+          block: documentBox,
+          config: config.pageConfig,
+          state: state,
+          registry: config.registry,
+          headerBodyId: headerBodyId,
+          footerBodyId: footerBodyId,
+          shaper: config.shaper,
+          fallbackStyle: config.fallbackStyle,
+          hyphenator: config.hyphenator,
+          computedStyle: rootStyle,
+        );
+      }
+      return paginateBlock(
+        block: documentBox,
+        config: config.pageConfig,
+        computedStyle: rootStyle,
+      );
+    }
+
+    final parentOf = makeBlockParentLookup(state);
+    List<PageBox> pages;
+    PageSpanIndex index;
+    var globalFieldValues = const <String, String>{};
+    if (fieldSpecs.isEmpty) {
+      pages = layoutAndPaginate(const {});
+      final laid = pages;
+      index = LazyPageSpanIndex(() => pageSpanIndexFromPages(laid));
+    } else {
+      final outcome = convergeLayoutFields<List<PageBox>>(
+        specs: fieldSpecs,
+        measureWidth: fieldMeasurerFromShaper(config.shaper),
+        parentOf: parentOf,
+        layoutPass: (fieldWidths) {
+          final laid = layoutAndPaginate(fieldWidths);
+          return LayoutFieldPass(
+            layout: laid,
+            pageCount: laid.length,
+            index: pageSpanIndexFromPages(laid),
+          );
+        },
+      );
+      pages = outcome.result.pass.layout;
+      index = outcome.result.pass.index;
+      globalFieldValues = outcome.result.globalFieldValues;
+    }
+
+    // Late binding: page-mode cross-references (body, TOC, templates) and
+    // page fields take their values from the converged pagination.
+    _pages = substituteFieldRuns(
+      pages,
+      layoutFieldRunResolver(
+        plan: index,
+        totalPages: pages.length,
+        parentOf: parentOf,
+        globalFieldValues: globalFieldValues,
+      ),
+      shaper: config.shaper,
+    );
+    return _pages;
+  }
+
+  LayoutBox _layoutBlockNode(ElementBox node, double inlineSize,
+      [Map<String, double>? fieldWidths]) {
+    final style = node.computedStyle ?? config.fallbackStyle;
+    final meta = node.metadata;
+
+    // Table block
+    if (meta?.columnWidths != null || node.style.display == Display.table) {
+      final wrapped = createElementBox(
+        '${node.key}-table-host',
+        const Style(display: Display.block),
+        [node],
+      );
+      // Cell paragraphs are laid out through the IFC, so grown layout-field
+      // reservations (page-mode cross-references in cells) apply here too.
+      final laid = layoutTemplateRenderNode(
+        root: wrapped,
+        shaper: config.shaper,
+        inlineSize: inlineSize,
+        fallbackStyle: style,
+        hyphenator: config.hyphenator,
+        fieldWidths: fieldWidths,
+      );
+      return laid.children.isNotEmpty ? laid.children.first : laid;
+    }
+
+    // Image block
+    if (meta?.image != null) {
+      final img = meta!.image!;
+      return ImageBox(
+        key: node.key,
+        inlineOffset: 0,
+        blockOffset: 0,
+        inlineSize: img.width,
+        blockSize: img.height,
+        x: 0,
+        y: 0,
+        width: img.width,
+        height: img.height,
+        writingMode: style.writingMode,
+        direction: style.direction,
+        computedStyle: style,
+        src: img.src,
+        alt: img.alt,
+      );
+    }
+
+    // Horizontal line block
+    if (meta?.horizontalLine == true) {
+      const height = 1.0;
+      return BlockBox(
+        key: node.key,
+        inlineOffset: 0,
+        blockOffset: 0,
+        inlineSize: inlineSize,
+        blockSize: height,
+        x: 0,
+        y: 0,
+        width: inlineSize,
+        height: height,
+        writingMode: style.writingMode,
+        direction: style.direction,
+        computedStyle: style,
+        ownerBlockId: BlockId(node.key),
+      );
+    }
+
+    // Table of contents / nested container of block entries
+    if (meta?.tableOfContents == true) {
+      return layoutTemplateRenderNode(
+        root: node,
+        shaper: config.shaper,
+        inlineSize: inlineSize,
+        fallbackStyle: style,
+        hyphenator: config.hyphenator,
+        fieldWidths: fieldWidths,
+      );
+    }
+
+    // Standard text-bearing block (paragraph, heading, list-item, etc.)
+    return layoutBlockInline(
+      node: node,
+      key: node.key,
+      ownerBlockId: BlockId(node.key),
+      shaper: config.shaper,
+      style: style,
+      inlineSize: inlineSize,
+      hyphenator: config.hyphenator,
+      fieldWidths: fieldWidths,
+    );
+  }
+}
+
+/// Factory creating a [LayoutDriver] for [config].
+LayoutDriver createLayoutDriver(LayoutConfig config) => LayoutDriver(config);
+
+LayoutBox _shiftBlockOffset(LayoutBox box, double y) {
+  if (box.blockOffset == y && box.y == y) return box;
+  if (box is BlockBox) {
+    return BlockBox(
+      key: box.key,
+      inlineOffset: box.inlineOffset,
+      blockOffset: y,
+      inlineSize: box.inlineSize,
+      blockSize: box.blockSize,
+      x: box.x,
+      y: y,
+      width: box.width,
+      height: box.height,
+      writingMode: box.writingMode,
+      direction: box.direction,
+      computedStyle: box.computedStyle,
+      usedStyle: box.usedStyle,
+      children: box.children,
+      ownerBlockId: box.ownerBlockId,
+    );
+  }
+  if (box is TableBox) {
+    return TableBox(
+      key: box.key,
+      inlineOffset: box.inlineOffset,
+      blockOffset: y,
+      inlineSize: box.inlineSize,
+      blockSize: box.blockSize,
+      x: box.x,
+      y: y,
+      width: box.width,
+      height: box.height,
+      writingMode: box.writingMode,
+      direction: box.direction,
+      computedStyle: box.computedStyle,
+      usedStyle: box.usedStyle,
+      children: box.children,
+      columnWidths: box.columnWidths,
+      rowHeights: box.rowHeights,
+      headerRowCount: box.headerRowCount,
+    );
+  }
+  if (box is ImageBox) {
+    return ImageBox(
+      key: box.key,
+      inlineOffset: box.inlineOffset,
+      blockOffset: y,
+      inlineSize: box.inlineSize,
+      blockSize: box.blockSize,
+      x: box.x,
+      y: y,
+      width: box.width,
+      height: box.height,
+      writingMode: box.writingMode,
+      direction: box.direction,
+      computedStyle: box.computedStyle,
+      usedStyle: box.usedStyle,
+      src: box.src,
+      alt: box.alt,
+    );
+  }
+  return box;
+}

@@ -1,8 +1,11 @@
-import type { EditorState, EditorConfig } from "../editor-state";
-import type { Span } from "../../state";
-import { createPosition, createSpan, normalizeSpan, spanStart } from "../../state";
-import { deleteRangeOrSuggest } from "./suggestion-mode";
-import { rebuildTrees } from "./helpers";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
+import { expandSpanOverAtomicMarks } from "../atomic-marks";
+import { createPosition, createSpan, spanStart, bookmarkDeletionSpan, clipSpanToText } from "../../state";
+import { deleteRangeOrSuggest } from "./helpers/delete-range-or-suggest";
+import { isSuggestingInBlock } from "./helpers/is-suggesting-in-block";
+import { expandedSpanCollapsePoint } from "./helpers/expanded-span-collapse-point";
+import type { ActionOf } from "../editor-action";
 
 /**
  * Delete a geometry-free `Span` in a SINGLE history commit, collapsing the caret
@@ -12,29 +15,23 @@ import { rebuildTrees } from "./helpers";
  * lifted `DELETE_LINE` collapsed-tail (`before: original-selection`,
  * `after: collapsed-to-start`) byte-for-byte.
  *
- * DELETE_RANGE is PUBLIC (Phase 2 dispatches arbitrary spans), so it NORMALIZES
+ * DELETE_RANGE is PUBLIC (any caller may dispatch an arbitrary span), so it NORMALIZES
  * the span first: the caret always collapses to the document-order start
  * regardless of the caller's anchor/focus direction (a backward span — anchor
  * AFTER focus — deletes the same text and collapses to the document-order start,
  * NOT the anchor). In suggesting mode this SOFT-deletes (markDeletion stamps the
  * runs, struck text stays).
  */
-export function handleDeleteRange(
-  editor: EditorState,
-  span: Span,
-  config: EditorConfig,
-): EditorState {
-  const norm = normalizeSpan(editor.state, span);
-  const result = deleteRangeOrSuggest(editor.state, norm, config);
-  if (result.state === editor.state) return editor;
-  const start = spanStart(editor.state, norm);
+export function handleDeleteRange(editor: Editor, { span }: ActionOf<"DELETE_RANGE">): Edit | null {
+  // Normalized, and grown over any atomic mark it only partly covers.
+  const norm = expandSpanOverAtomicMarks(editor.document, span);
+  const result = deleteRangeOrSuggest(editor, norm);
+  if (result.document === editor.document) return null;
+  // Direct mode: the seam in the survivor R, as Backspace over a selection.
+  const start = isSuggestingInBlock(editor, spanStart(editor.document, norm).blockId)
+    ? clipSpanToText(editor.document, norm).anchor
+    : expandedSpanCollapsePoint(editor.document, norm) ?? bookmarkDeletionSpan(editor.document, norm).span.anchor;
   const newCursor = createPosition(start.blockId, start.offset);
   const newSelection = createSpan(newCursor, newCursor);
-  editor.history.commit(result, { before: editor.selection, after: newSelection });
-  return rebuildTrees(
-    { ...editor, state: result.state, selection: newSelection },
-    editor,
-    config,
-    result.dirtyIds,
-  );
+  return { change: result, selection: newSelection };
 }

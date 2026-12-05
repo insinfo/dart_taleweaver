@@ -15,10 +15,10 @@
  * attrs — proving the render→layout reflow actually fires on a section-attrs
  * change. Harness mirrors `section-pagination.test.ts`.
  */
+import { topLevelBlockIds } from "../../state";
 import { describe, it, expect } from "vitest";
 import {
-  createInitialEditorState,
-  reduceEditor,
+  createEditor,
   createDefaultComponentRegistry,
   createDefaultAttrRegistry,
   createMockShaper,
@@ -26,19 +26,18 @@ import {
   createPosition,
   type EditorConfig,
   type PageConfig,
-  type EditorState,
+  type Editor,
   type BlockId,
 } from "../../index";
 import type { PageBox } from "@taleweaver/print";
 import type { LayoutBox } from "@taleweaver/print";
 import type { VirtualLayoutTree } from "@taleweaver/print";
 import {
-  buildState,
+  buildDocument,
   buildBlock,
   inlineContent,
   text,
-} from "../../test-utils/state-builders";
-import { createHistory } from "../../state";
+} from "../../test-utils/document-builders";
 import { render } from "../../render/render";
 import { cascadePass } from "../../cascade";
 import { layoutTree } from "@taleweaver/print";
@@ -49,8 +48,8 @@ import { layoutTree } from "@taleweaver/print";
 const measurer = createMockShaper(8, 16);
 
 /** Build the layout tree the backend driver would (render → cascade → layout). */
-function layoutOf(editor: EditorState, config: EditorConfig): LayoutBox | VirtualLayoutTree {
-  const rendered = render(editor.state, config.componentRegistry, config.attrRegistry);
+function layoutOf(editor: Editor, config: EditorConfig): LayoutBox | VirtualLayoutTree {
+  const rendered = render(editor.document, config.componentRegistry, config.attrRegistry);
   const cascaded = cascadePass(rendered.root);
   return layoutTree(cascaded, config.containerWidth, measurer, config.pageConfig);
 }
@@ -60,6 +59,10 @@ function nth<T>(arr: readonly T[], i: number, what = "element"): T {
   if (v === undefined) throw new Error(`expected ${what} at index ${i}`);
   return v;
 }
+
+// One editor's registries are fixed for its lifetime (`Editor.setConfig`): every config here shares them.
+const COMPONENT_REGISTRY = createDefaultComponentRegistry();
+const ATTR_REGISTRY = createDefaultAttrRegistry();
 
 /**
  * Doc-wide page geometry: PORTRAIT-ish (inline 480, block 800), 0 margins ⇒ a
@@ -74,8 +77,8 @@ function makeConfig(): EditorConfig {
     pageGap: 24,
   };
   return {
-    componentRegistry: createDefaultComponentRegistry(),
-    attrRegistry: createDefaultAttrRegistry(),
+    componentRegistry: COMPONENT_REGISTRY,
+    attrRegistry: ATTR_REGISTRY,
     containerWidth: 480,
     pageConfig,
   };
@@ -84,34 +87,36 @@ function makeConfig(): EditorConfig {
 /** A config with NO pageConfig (unpaginated harness). */
 function makeUnpaginatedConfig(): EditorConfig {
   return {
-    componentRegistry: createDefaultComponentRegistry(),
-    attrRegistry: createDefaultAttrRegistry(),
+    componentRegistry: COMPONENT_REGISTRY,
+    attrRegistry: ATTR_REGISTRY,
     containerWidth: 480,
   };
 }
 
 /** Build an N-paragraph doc in one O(N) PASTE (one paragraph per line). */
-function buildPasted(config: EditorConfig, n: number): EditorState {
+function buildPasted(config: EditorConfig, n: number): Editor {
   const text = Array.from({ length: n }, (_, i) => `para ${i}`).join("\n");
-  return reduceEditor(createInitialEditorState(config), { type: "PASTE", text }, config);
+  const editor = createEditor(config);
+  editor.dispatch({ type: "PASTE", text });
+  return editor;
 }
 
 /** The document root's direct children, in order. */
-function rootChildIds(editor: EditorState): BlockId[] {
-  const root = getBlock(editor.state, editor.state.rootId);
+function rootChildIds(editor: Editor): BlockId[] {
+  const root = getBlock(editor.document, editor.document.rootId); // the root holds sections
   if (root === null || root.firstChildId === null) return [];
   const ids: BlockId[] = [];
   let id: BlockId | null = root.firstChildId;
   while (id !== null) {
     ids.push(id);
-    id = getBlock(editor.state, id)?.nextSiblingId ?? null;
+    id = getBlock(editor.document, id)?.nextSiblingId ?? null;
   }
   return ids;
 }
 
 /** The nth top-level block id (paragraphs, pre-section-break). */
-function nthBlockId(editor: EditorState, n: number): BlockId {
-  const ids = rootChildIds(editor);
+function nthBlockId(editor: Editor, n: number): BlockId {
+  const ids = topLevelBlockIds(editor.document);
   const id = ids[n];
   if (id === undefined) throw new Error(`no block ${n}`);
   return id;
@@ -138,30 +143,22 @@ function topLevelKeysOnPage(page: PageBox): string[] {
 
 /** Make two sections (section A = [p0], section B = [p1..]) with cursor in B. */
 function twoSectionEditor(config: EditorConfig, n = 4): {
-  editor: EditorState;
+  editor: Editor;
   sectionA: BlockId;
   sectionB: BlockId;
 } {
   let editor = buildPasted(config, n);
   const boundary = nthBlockId(editor, 1);
-  editor = reduceEditor(
-    editor,
-    { type: "SET_SELECTION", selection: { anchor: createPosition(boundary, 0), focus: createPosition(boundary, 0) } },
-    config,
-  );
-  editor = reduceEditor(editor, { type: "SECTION_BREAK" }, config);
+  editor.dispatch({ type: "SET_SELECTION", selection: { anchor: createPosition(boundary, 0), focus: createPosition(boundary, 0) } });
+  editor.dispatch({ type: "SECTION_BREAK" });
   const sectionIds = rootChildIds(editor);
   if (sectionIds.length !== 2) throw new Error(`expected 2 sections, got ${sectionIds.length}`);
   const sectionA = nth(sectionIds, 0, "section");
   const sectionB = nth(sectionIds, 1, "section");
   // Place the cursor inside section B's first paragraph.
-  const firstParaOfB = getBlock(editor.state, sectionB)?.firstChildId;
+  const firstParaOfB = getBlock(editor.document, sectionB)?.firstChildId;
   if (firstParaOfB == null) throw new Error("section B has no first child");
-  editor = reduceEditor(
-    editor,
-    { type: "SET_SELECTION", selection: { anchor: createPosition(firstParaOfB, 0), focus: createPosition(firstParaOfB, 0) } },
-    config,
-  );
+  editor.dispatch({ type: "SET_SELECTION", selection: { anchor: createPosition(firstParaOfB, 0), focus: createPosition(firstParaOfB, 0) } });
   return { editor, sectionA, sectionB };
 }
 
@@ -171,20 +168,20 @@ function twoSectionEditor(config: EditorConfig, n = 4): {
  * section's child set. Asserts the section's pages all share one geometry.
  */
 function sectionPageGeometry(
-  editor: EditorState,
+  editor: Editor,
   config: EditorConfig,
   sectionId: BlockId,
 ): { inlineSize: number; blockSize: number } {
   const tree = layoutOf(editor, config);
   if (tree.type !== "virtual-root") throw new Error("expected a VirtualLayoutTree");
-  const section = getBlock(editor.state, sectionId);
+  const section = getBlock(editor.document, sectionId);
   if (section === null) throw new Error("section not found");
   // Collect the section's direct child paragraph ids.
   const childIds = new Set<string>();
   let c: BlockId | null = section.firstChildId;
   while (c !== null) {
     childIds.add(c);
-    c = getBlock(editor.state, c)?.nextSiblingId ?? null;
+    c = getBlock(editor.document, c)?.nextSiblingId ?? null;
   }
   let geom: { inlineSize: number; blockSize: number } | null = null;
   for (let i = 0; i < tree.plan.entries.length; i++) {
@@ -214,26 +211,27 @@ describe("handleToggleSectionLandscape — TOGGLE_SECTION_LANDSCAPE action", () 
     expect(sectionPageGeometry(initial, config, sectionA)).toEqual(docWide);
     expect(sectionPageGeometry(initial, config, sectionB)).toEqual(docWide);
 
-    const next = reduceEditor(initial, { type: "TOGGLE_SECTION_LANDSCAPE" }, config);
+    const before = initial.snapshot();
+    initial.dispatch({ type: "TOGGLE_SECTION_LANDSCAPE" });
 
     // A real change produces a NEW state reference.
-    expect(next.state).not.toBe(initial.state);
+    expect(initial.document).not.toBe(before.document);
 
     // Section B's attrs: doc-wide dims SWAPPED.
-    const secBBlock = getBlock(next.state, sectionB);
+    const secBBlock = getBlock(initial.document, sectionB);
     expect(secBBlock?.attrs.pageInlineSize).toBe(config.pageConfig.pageBlockSize);
     expect(secBBlock?.attrs.pageBlockSize).toBe(config.pageConfig.pageInlineSize);
 
     // Section A's attrs untouched (no override).
-    const secABlock = getBlock(next.state, sectionA);
+    const secABlock = getBlock(initial.document, sectionA);
     expect(secABlock?.attrs.pageInlineSize).toBeUndefined();
     expect(secABlock?.attrs.pageBlockSize).toBeUndefined();
 
     // GEOMETRY: section B's pages are WIDER (larger inlineSize) + SHORTER
     // (smaller blockSize) than section A's. This proves the render→layout
     // reflow fired on the section-attrs change.
-    const geomA = sectionPageGeometry(next, config, sectionA);
-    const geomB = sectionPageGeometry(next, config, sectionB);
+    const geomA = sectionPageGeometry(initial, config, sectionA);
+    const geomB = sectionPageGeometry(initial, config, sectionB);
     expect(geomA).toEqual(docWide);
     expect(geomB.inlineSize).toBeGreaterThan(geomA.inlineSize);
     expect(geomB.blockSize).toBeLessThan(geomA.blockSize);
@@ -249,17 +247,17 @@ describe("handleToggleSectionLandscape — TOGGLE_SECTION_LANDSCAPE action", () 
     const { editor: initial, sectionA, sectionB } = twoSectionEditor(config);
     const docWide = { inlineSize: config.pageConfig.pageInlineSize, blockSize: config.pageConfig.pageBlockSize };
 
-    const landscape = reduceEditor(initial, { type: "TOGGLE_SECTION_LANDSCAPE" }, config);
-    const restored = reduceEditor(landscape, { type: "TOGGLE_SECTION_LANDSCAPE" }, config);
+    initial.dispatch({ type: "TOGGLE_SECTION_LANDSCAPE" });
+    initial.dispatch({ type: "TOGGLE_SECTION_LANDSCAPE" });
 
     // Override cleared (keys removed).
-    const secBBlock = getBlock(restored.state, sectionB);
+    const secBBlock = getBlock(initial.document, sectionB);
     expect(secBBlock?.attrs.pageInlineSize).toBeUndefined();
     expect(secBBlock?.attrs.pageBlockSize).toBeUndefined();
 
     // Geometry back to doc-wide for both sections.
-    expect(sectionPageGeometry(restored, config, sectionA)).toEqual(docWide);
-    expect(sectionPageGeometry(restored, config, sectionB)).toEqual(docWide);
+    expect(sectionPageGeometry(initial, config, sectionA)).toEqual(docWide);
+    expect(sectionPageGeometry(initial, config, sectionB)).toEqual(docWide);
   });
 
   it("resolves the section when the cursor is in a block nested DEEPER than a direct child (section → table → row → cell → paragraph)", () => {
@@ -272,7 +270,7 @@ describe("handleToggleSectionLandscape — TOGGLE_SECTION_LANDSCAPE action", () 
     const config = makeConfig();
     if (config.pageConfig === undefined) throw new Error("config.pageConfig required");
 
-    const initialState = buildState({
+    const initialDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "sec", lastChildId: "sec" }),
@@ -289,20 +287,10 @@ describe("handleToggleSectionLandscape — TOGGLE_SECTION_LANDSCAPE action", () 
       ],
     });
     const cursor = createPosition("li" as BlockId, 0);
-    const editor: EditorState = {
-      state: initialState,
-      selection: { anchor: cursor, focus: cursor },
-      history: createHistory(initialState),
-      lastDirtyIds: null,
-      containerWidth: config.containerWidth,
-      targetX: null,
-      caretPageHint: undefined,
-      caretAffinity: undefined,
-      anchorAffinity: undefined,
-    };
+    const editor: Editor = createEditor(config, { document: initialDocument, selection: { anchor: cursor, focus: cursor } });
 
     // Sanity: the cursor's block is NOT a direct child of the section.
-    const focusBlock = getBlock(editor.state, editor.selection.focus.blockId);
+    const focusBlock = getBlock(editor.document, editor.selection.focus.blockId);
     expect(focusBlock?.parentId).not.toBe("sec");
 
     const docWide = { inlineSize: config.pageConfig.pageInlineSize, blockSize: config.pageConfig.pageBlockSize };
@@ -310,18 +298,18 @@ describe("handleToggleSectionLandscape — TOGGLE_SECTION_LANDSCAPE action", () 
     // Baseline: before the toggle the nested section is doc-wide (portrait).
     expect(sectionPageGeometry(editor, config, "sec" as BlockId)).toEqual(docWide);
 
-    const next = reduceEditor(editor, { type: "TOGGLE_SECTION_LANDSCAPE" }, config);
+    editor.dispatch({ type: "TOGGLE_SECTION_LANDSCAPE" });
 
     // The walk resolves the section ("sec", two hops up) and applies the override there.
-    const secBlock = getBlock(next.state, "sec" as BlockId);
+    const secBlock = getBlock(editor.document, "sec" as BlockId);
     expect(secBlock?.attrs.pageInlineSize).toBe(config.pageConfig.pageBlockSize);
     expect(secBlock?.attrs.pageBlockSize).toBe(config.pageConfig.pageInlineSize);
 
     // GEOMETRY (not just attrs): the nested section's pages became WIDER +
     // SHORTER (landscape) than doc-wide. This proves the multi-hop walk
-    // produces a dirty set that actually flows through rebuildTrees→reflow —
+    // produces a dirty set that actually flows through applyEdit→reflow —
     // the attrs write alone would not move the page box dims.
-    const geom = sectionPageGeometry(next, config, "sec" as BlockId);
+    const geom = sectionPageGeometry(editor, config, "sec" as BlockId);
     expect(geom.inlineSize).toBeGreaterThan(docWide.inlineSize);
     expect(geom.blockSize).toBeLessThan(docWide.blockSize);
     expect(geom).toEqual({
@@ -336,25 +324,29 @@ describe("handleToggleSectionLandscape — TOGGLE_SECTION_LANDSCAPE action", () 
     const { editor: initial, sectionB } = twoSectionEditor(config);
     const docWide = { inlineSize: config.pageConfig.pageInlineSize, blockSize: config.pageConfig.pageBlockSize };
 
-    const toggled = reduceEditor(initial, { type: "TOGGLE_SECTION_LANDSCAPE" }, config);
-    expect(getBlock(toggled.state, sectionB)?.attrs.pageInlineSize).toBe(config.pageConfig.pageBlockSize);
+    initial.dispatch({ type: "TOGGLE_SECTION_LANDSCAPE" });
+    expect(getBlock(initial.document, sectionB)?.attrs.pageInlineSize).toBe(config.pageConfig.pageBlockSize);
 
-    const undone = reduceEditor(toggled, { type: "UNDO" }, config);
+    initial.dispatch({ type: "UNDO" });
 
     // Attrs cleared by undo.
-    expect(getBlock(undone.state, sectionB)?.attrs.pageInlineSize).toBeUndefined();
+    expect(getBlock(initial.document, sectionB)?.attrs.pageInlineSize).toBeUndefined();
     // Geometry restored to doc-wide.
-    expect(sectionPageGeometry(undone, config, sectionB)).toEqual(docWide);
+    expect(sectionPageGeometry(initial, config, sectionB)).toEqual(docWide);
   });
 
-  it("is a no-op in a section-less doc (no SECTION_BREAK made)", () => {
+  it("a break-less doc toggles its FINAL section (there is always a section)", () => {
     const config = makeConfig();
     const editor = buildPasted(config, 3);
+    const finalSection = getBlock(editor.document, editor.document.rootId)?.lastChildId ?? null;
+    if (finalSection === null) throw new Error("no final section");
 
-    const next = reduceEditor(editor, { type: "TOGGLE_SECTION_LANDSCAPE" }, config);
+    const before = editor.snapshot();
+    editor.dispatch({ type: "TOGGLE_SECTION_LANDSCAPE" });
 
-    // Same state reference (no-op; reducer entry-clears lastDirtyIds).
-    expect(next.state).toBe(editor.state);
+    expect(editor.document).not.toBe(before.document);
+    expect(getBlock(editor.document, finalSection)?.attrs.pageInlineSize).toBeDefined();
+    expect(getBlock(editor.document, editor.document.rootId)?.attrs.pageInlineSize).toBeUndefined();
   });
 
   it("is a no-op when config.pageConfig is absent (unpaginated harness)", () => {
@@ -364,11 +356,14 @@ describe("handleToggleSectionLandscape — TOGGLE_SECTION_LANDSCAPE action", () 
     // Build a two-section doc with a paginated config so a section exists...
     const { editor } = twoSectionEditor(paginatedConfig);
 
-    // ...then dispatch with an UNPAGINATED config (no pageConfig). Even though a
+    // ...then switch to an UNPAGINATED config (no pageConfig). Even though a
     // section exists, the handler can't determine landscape dims → no-op.
-    const unpaginated = makeUnpaginatedConfig();
-    const next = reduceEditor(editor, { type: "TOGGLE_SECTION_LANDSCAPE" }, unpaginated);
+    const unpaginated = editor;
+    unpaginated.setConfig(makeUnpaginatedConfig());
+    const before = unpaginated.snapshot();
+    unpaginated.dispatch({ type: "TOGGLE_SECTION_LANDSCAPE" });
 
-    expect(next).toBe(editor);
+    expect(unpaginated.document).toBe(before.document);
+    expect(unpaginated.selection).toBe(before.selection);
   });
 });

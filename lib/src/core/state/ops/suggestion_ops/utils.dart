@@ -100,29 +100,5 @@ bool _coalesces(State state, SuggestionId id, CoalescePredicate matches) {
   return record != null && matches(record);
 }
 
-List<SuggestionId> suggestionIdsOnItem(InlineItem item) {
-  final out = <SuggestionId>[];
-  if (item is TextItem) {
-    for (final key in [
-      insertionSuggestionAttr,
-      deletionSuggestionAttr,
-      formattingSuggestionAttr,
-    ]) {
-      final v = item.attrs[key];
-      if (v is String) out.add(SuggestionId(v));
-    }
-    return out;
-  }
-
-  if (item is EmbedItem) {
-    if (item.embedType == blockSplitSuggestionEmbedType ||
-        item.embedType == blockJoinSuggestionEmbedType) {
-      final sid = item.properties['suggestionId'];
-      if (sid is String) out.add(SuggestionId(sid));
-    } else {
-      final v = item.attrs[formattingSuggestionAttr];
-      if (v is String) out.add(SuggestionId(v));
-    }
-  }
-  return out;
-}
+List<SuggestionId> suggestionIdsOnItem(InlineItem item) =>
+    suggestionIdsOnInlineItem(item);

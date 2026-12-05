@@ -2,8 +2,8 @@ library;
 
 import '../cascade/cascade_pass.dart';
 import '../components/component_registry.dart';
-import '../state/state.dart';
 import '../state/block_id.dart';
+import '../state/state.dart';
 import '../state/suggestions.dart';
 import 'render.dart';
 import 'render_node.dart';
@@ -45,8 +45,17 @@ RenderNode renderCascadedIncremental(
   if (dirtyIds != null && dirtyIds.isEmpty && oldCascaded != null) {
     return oldCascaded;
   }
-  final next = renderState(state, registry,
-          suggestionView: suggestionView, pageNumbers: pageNumbers)
-      .root;
+  final next = dirtyIds != null && oldRender != null
+      ? renderStateIncremental(
+          state,
+          registry,
+          prevRoot: oldRender,
+          dirtyIds: dirtyIds,
+          suggestionView: suggestionView,
+          pageNumbers: pageNumbers,
+        ).root
+      : renderState(state, registry,
+              suggestionView: suggestionView, pageNumbers: pageNumbers)
+          .root;
   return cascadePassIncremental(next, oldRender, oldCascaded);
 }

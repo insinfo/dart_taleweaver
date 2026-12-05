@@ -1,50 +1,47 @@
 import type { BlockId } from "../state";
-import { freshState } from "../state";
-import { clearTransientViewState, type EditorState } from "./editor-state";
+import { freshDocument } from "../state";
+import { clearTransientViewState, type Editor } from "./editor";
+import { applyEdit } from "./edit";
 
 /**
- * Apply a PEER's edit to the local `EditorState` (live-collab P1).
+ * Apply a PEER's edit to the local `Editor` (live collab).
  *
  * When a remote peer mutates the shared `Y.Doc`, the local
  * `subscribeForeignChanges` observer fires with the set of block ids that
- * changed. This function consumes that set to produce the next local
- * `EditorState`:
+ * changed. This function consumes that set to apply the peer's change to the
+ * editor in place:
  *
- * - **`freshState(state, dirtyIds)`** mints a new `State` over the same Y.Doc
+ * - **`freshDocument(state, dirtyIds)`** mints a new `Document` over the same Y.Doc
  *   whose snapshot cache is invalidated for `dirtyIds` only. Reads of those
  *   blocks now pick up the live (peer-mutated) Y.Doc; every UNCHANGED block
  *   falls through the overlay to its existing snapshot and stays
  *   reference-equal, so a one-block remote edit doesn't force a full
  *   re-snapshot of a hundred-page document.
  * - **`lastDirtyIds: dirtyIds`** is the layout-driver's incremental hint — the
- *   print backend relayouts only the foreign-dirtied blocks on the next
- *   `update()`, exactly like the post-local-dispatch path.
+ *   print backend relayouts only the foreign-dirtied blocks when it renders the
+ *   change, exactly like the post-local-dispatch path.
  *
- * **Selection and history pass through untouched.** A foreign edit is not in
- * the local undo history (the peer owns it), and selection rebasing under a
- * concurrent remote edit is a deferred rough edge (the eventual fix is Yjs
- * `RelativePosition`). The local caret keeps its `Position`; only a peer
- * editing the SAME block the caret sits in can drift it.
+ * **The selection passes through untouched**, and the change is not a local undo step
+ * (the peer owns it): history only follows it, so a later local undo starts from the
+ * peer-changed document. Selection rebasing under the remote edit is what the
+ * `APPLY_FOREIGN_CHANGE` action adds (`handleApplyForeignChange`).
  *
- * This is an editor-level seam, NOT a controller change: the print controller
- * is a fed-`editorState` renderer, so the host (React hook) calls this and
- * feeds the result back through the controller's normal `update(editorState)`
- * path. Core is geometry-free (Phase 0b), so — like `rebuildTrees` — this
- * carries no `config`/geometry.
+ * This is an editor-level seam, NOT a controller change: a backend controller
+ * that observes a peer's Y.Doc update dispatches `APPLY_FOREIGN_CHANGE` through
+ * `Editor.dispatch`, so the change reaches every subscriber — the print and digital
+ * controllers included. Core is geometry-free, so — like `applyEdit` — this carries no
+ * `config`/geometry.
  */
 export function reconcileForeignChange(
-  editor: EditorState,
+  editor: Editor,
   dirtyIds: ReadonlySet<BlockId>,
-): EditorState {
+): void {
   // A foreign edit is a document mutation, so the transient view fields that go
   // stale on any edit must be reset — `clearTransientViewState` is the single home
   // the reducer also routes through (targetX + bidi affinities, all resolved
   // against the pre-edit structure). `caretPageHint` is deliberately NOT in that
   // set: its lifecycle preserves it through non-undo/redo handlers, and a foreign
   // edit is not undo/redo.
-  return clearTransientViewState({
-    ...editor,
-    state: freshState(editor.state, dirtyIds),
-    lastDirtyIds: dirtyIds,
-  });
+  applyEdit(editor, { change: { document: freshDocument(editor.document, dirtyIds), dirtyIds }, undoable: false });
+  clearTransientViewState(editor);
 }

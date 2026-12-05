@@ -1,12 +1,17 @@
 library;
 
+import '../cursor/selection.dart';
+import '../state/block_id.dart';
 import '../state/block_position.dart';
 import '../state/attrs.dart';
 import '../state/find_matches.dart';
 import '../state/inline_content.dart';
 import '../state/drawing.dart';
+import '../state/state.dart';
 import '../styles/tab_stops.dart';
 import '../styles/column_config.dart';
+import 'extensions.dart';
+import 'proposals.dart';
 
 sealed class EditorAction {
   const EditorAction();
@@ -14,12 +19,21 @@ sealed class EditorAction {
 
 class InsertTextAction extends EditorAction {
   final String text;
-  const InsertTextAction(this.text);
+  final bool userInput;
+  const InsertTextAction(this.text, {this.userInput = false});
 }
 
-class PasteTextAction extends EditorAction {
-  final String text;
-  const PasteTextAction(this.text);
+class PasteAction extends EditorAction {
+  final String? text;
+  final String? html;
+  final String? clip;
+  const PasteAction({this.text, this.html, this.clip});
+}
+
+class PasteTextAction extends PasteAction {
+  @override
+  String get text => super.text!;
+  const PasteTextAction(String text) : super(text: text);
 }
 
 class ApplyFormattingAction extends EditorAction {
@@ -229,7 +243,17 @@ class DeleteForwardAction extends EditorAction {
 
 class SetSelectionAction extends EditorAction {
   final Selection selection;
-  const SetSelectionAction(this.selection);
+  final int? caretPageHint;
+  final CaretAffinity? caretAffinity;
+  final CaretAffinity? anchorAffinity;
+  final double? targetX;
+  const SetSelectionAction(
+    this.selection, {
+    this.caretPageHint,
+    this.caretAffinity,
+    this.anchorAffinity,
+    this.targetX,
+  });
 }
 
 class MoveWordAction extends EditorAction {
@@ -610,4 +634,69 @@ class UndoAction extends EditorAction {
 
 class RedoAction extends EditorAction {
   const RedoAction();
+}
+
+/// Apply an inline mark `key` = `value` on [span] (default: the current
+/// selection). For non-exclusive marks, [replace] swaps an existing instance
+/// value in the same delta.
+class SetMarkAction extends EditorAction {
+  final String key;
+  final dynamic value;
+  final dynamic replace;
+  final Span? span;
+  const SetMarkAction({
+    required this.key,
+    required this.value,
+    this.replace,
+    this.span,
+  });
+}
+
+/// Remove inline mark [key] from [span] (default: the current selection),
+/// optionally restricted to entries equal to [value].
+class RemoveMarkAction extends EditorAction {
+  final String key;
+  final dynamic value;
+  final Span? span;
+  const RemoveMarkAction({
+    required this.key,
+    this.value,
+    this.span,
+  });
+}
+
+/// Run a multi-step host transaction as a single atomic undo entry.
+class TransactionAction extends EditorAction {
+  final void Function(Transaction tx) run;
+  const TransactionAction(this.run);
+}
+
+/// Offer a host [proposal] as a single reviewable suggestion group.
+class ProposeAction extends EditorAction {
+  final Proposal proposal;
+  final Document? basedOn;
+  const ProposeAction(this.proposal, {this.basedOn});
+}
+
+/// Reconcile a remote peer change and rebase the local selection through it.
+class ApplyForeignChangeAction extends EditorAction {
+  final Set<BlockId> dirtyIds;
+  const ApplyForeignChangeAction(this.dirtyIds);
+}
+
+/// Accept every suggestion belonging to [groupId] in a single transaction.
+class AcceptSuggestionGroupAction extends EditorAction {
+  final String groupId;
+  const AcceptSuggestionGroupAction(this.groupId);
+}
+
+/// Reject every suggestion belonging to [groupId] in a single transaction.
+class RejectSuggestionGroupAction extends EditorAction {
+  final String groupId;
+  const RejectSuggestionGroupAction(this.groupId);
+}
+
+/// Insert a soft line break (`hard-break` embed) at the caret.
+class InsertLineBreakAction extends EditorAction {
+  const InsertLineBreakAction();
 }

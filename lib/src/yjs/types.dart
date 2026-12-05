@@ -5,26 +5,249 @@ import 'events.dart';
 import 'id.dart';
 import 'structs.dart';
 
+class _YataNode<T> {
+  YId id;
+  int length;
+  T payload;
+  bool deleted;
+  YId? origin;
+  YId? rightOrigin;
+
+  _YataNode({
+    required this.id,
+    required this.length,
+    required this.payload,
+    this.deleted = false,
+    this.origin,
+    this.rightOrigin,
+  });
+
+  YId get lastId => YId(id.client, id.clock + length - 1);
+}
+
+int _findNodeIndexContaining<T>(List<_YataNode<T>> nodes, YId target) {
+  for (var i = 0; i < nodes.length; i++) {
+    final node = nodes[i];
+    if (node.id.client == target.client &&
+        target.clock >= node.id.clock &&
+        target.clock < node.id.clock + node.length) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void _splitNodeAt<T>(
+  List<_YataNode<T>> nodes,
+  int index,
+  int offset,
+  T Function(T payload, int start, int end) slicePayload,
+) {
+  final node = nodes[index];
+  if (offset <= 0 || offset >= node.length) return;
+  final left = _YataNode<T>(
+    id: node.id,
+    length: offset,
+    payload: slicePayload(node.payload, 0, offset),
+    deleted: node.deleted,
+    origin: node.origin,
+    rightOrigin: node.rightOrigin,
+  );
+  final right = _YataNode<T>(
+    id: YId(node.id.client, node.id.clock + offset),
+    length: node.length - offset,
+    payload: slicePayload(node.payload, offset, node.length),
+    deleted: node.deleted,
+    origin: YId(node.id.client, node.id.clock + offset - 1),
+    rightOrigin: node.rightOrigin,
+  );
+  nodes[index] = left;
+  nodes.insert(index + 1, right);
+}
+
+bool _isRangeCovered<T>(List<_YataNode<T>> nodes, YId id, int length) {
+  var clock = id.clock;
+  final end = id.clock + length;
+  while (clock < end) {
+    final idx = _findNodeIndexContaining(nodes, YId(id.client, clock));
+    if (idx < 0) return false;
+    final node = nodes[idx];
+    clock = node.id.clock + node.length;
+  }
+  return true;
+}
+
+/// Integrates [item] into [nodes] using Yjs's YATA conflict resolution
+/// algorithm. Returns the insertion index in [nodes], or `-1` if [item] was
+/// already integrated.
+int _integrateYata<T>(
+  List<_YataNode<T>> nodes,
+  _YataNode<T> item,
+  T Function(T payload, int start, int end) slicePayload,
+) {
+  if (_isRangeCovered(nodes, item.id, item.length)) return -1;
+
+  var leftIndex = -1;
+  var originFound = false;
+  if (item.origin != null) {
+    final idx = _findNodeIndexContaining(nodes, item.origin!);
+    if (idx >= 0) {
+      originFound = true;
+      final node = nodes[idx];
+      final offset = item.origin!.clock - node.id.clock;
+      if (offset < node.length - 1) {
+        _splitNodeAt(nodes, idx, offset + 1, slicePayload);
+      }
+      leftIndex = idx;
+    }
+  }
+
+  var rightIndex = nodes.length;
+  if (item.rightOrigin != null) {
+    final idx = _findNodeIndexContaining(nodes, item.rightOrigin!);
+    if (idx >= 0) {
+      final node = nodes[idx];
+      final offset = item.rightOrigin!.clock - node.id.clock;
+      if (offset > 0) {
+        _splitNodeAt(nodes, idx, offset, slicePayload);
+        rightIndex = idx + 1;
+      } else {
+        rightIndex = idx;
+      }
+    }
+  }
+
+  if (item.origin != null && !originFound && item.rightOrigin == null) {
+    leftIndex = nodes.length - 1;
+    rightIndex = nodes.length;
+  }
+
+  if (rightIndex <= leftIndex) {
+    rightIndex = leftIndex + 1;
+  }
+
+  var insertPos = leftIndex + 1;
+  final conflictingItems = <YId>{};
+  final itemsBeforeOrigin = <YId>{};
+
+  for (var o = leftIndex + 1; o < rightIndex; o++) {
+    final other = nodes[o];
+    // Hand-crafted format markers with an explicit origin and no rightOrigin
+    // anchor immediately after origin rather than crossing origin's contiguous
+    // successor from the same client.
+    if (item.payload is _FormatPayload &&
+        item.origin != null &&
+        item.rightOrigin == null &&
+        other.id.client == item.origin!.client &&
+        other.id.clock == item.origin!.clock + 1) {
+      break;
+    }
+    itemsBeforeOrigin.add(other.lastId);
+    conflictingItems.add(other.lastId);
+
+    if (other.origin == item.origin) {
+      if (_compareIds(other.id, item.id) < 0) {
+        insertPos = o + 1;
+        conflictingItems.clear();
+      } else if (other.rightOrigin == item.rightOrigin) {
+        break;
+      }
+    } else if (other.origin != null &&
+        itemsBeforeOrigin.contains(other.origin)) {
+      if (!conflictingItems.contains(other.origin)) {
+        insertPos = o + 1;
+        conflictingItems.clear();
+      }
+    } else {
+      break;
+    }
+  }
+
+  nodes.insert(insertPos, item);
+  return insertPos;
+}
+
+bool _deleteYataRange<T>(
+  List<_YataNode<T>> nodes,
+  YId id,
+  int offset,
+  int count,
+  T Function(T payload, int start, int end) slicePayload,
+) {
+  var changed = false;
+  var clock = id.clock + offset;
+  final end = clock + count;
+  while (clock < end) {
+    final idx = _findNodeIndexContaining(nodes, YId(id.client, clock));
+    if (idx < 0) {
+      clock++;
+      continue;
+    }
+    var node = nodes[idx];
+    final startOffset = clock - node.id.clock;
+    if (startOffset > 0) {
+      _splitNodeAt(nodes, idx, startOffset, slicePayload);
+      continue;
+    }
+    final remaining = end - clock;
+    if (remaining < node.length) {
+      _splitNodeAt(nodes, idx, remaining, slicePayload);
+      node = nodes[idx];
+    }
+    if (!node.deleted) {
+      node.deleted = true;
+      changed = true;
+    }
+    clock += node.length;
+  }
+  return changed;
+}
+
 abstract class YType {
   YDoc? _doc;
   YType? _parent;
   String? _parentKey;
   final List<YObserver> _observers = [];
   final List<YDeepObserver> _deepObservers = [];
+  int _localClock = 0;
 
   YDoc? get doc => _doc;
   YType? get parent => _parent;
   String? get parentKey => _parentKey;
 
+  YId _nextLocalId(int length) {
+    final id = YId(-1, _localClock);
+    _localClock += length;
+    return id;
+  }
+
   /// Causal item that owns this nested shared type, when integrated.
   YId? get parentItemId => _parentItemId;
+
+  /// Causal ranges of every child item of this type (including deleted and
+  /// overwritten ones), used to delete the children together with the type
+  /// item like Yjs `ContentType.delete`.
+  List<(YId, int)> childRanges() {
+    final self = this;
+    final Iterable<_YataNode<dynamic>> nodes = switch (self) {
+      YMap() => self._keyNodes.values.expand((nodes) => nodes),
+      YArray() => self._nodes,
+      YText() => self._nodes,
+      _ => const [],
+    };
+    return [
+      for (final node in nodes)
+        if (node.id.client >= 0) (node.id, node.length)
+    ];
+  }
 
   YId? get _parentItemId {
     final owner = _parent;
     if (owner is YMap && _parentKey != null) {
-      return owner._itemIds[_parentKey];
+      return owner._itemIdForKey(_parentKey!);
     }
     if (owner is YArray) return owner._itemIdForValue(this);
+    if (owner is YText) return owner._itemIdForEmbed(this);
     return null;
   }
 
@@ -36,12 +259,29 @@ abstract class YType {
     _parent = parent;
     _parentKey = parentKey;
     if (this is YMap) {
-      for (final value in (this as YMap)._values.values) {
-        if (value is YType) value.integrate(doc, this, null);
+      for (final entry in (this as YMap)._values.entries) {
+        final value = entry.value;
+        if (value is YType) {
+          value.integrate(doc, this, entry.key);
+        } else if (value is YDoc) {
+          doc.registerSubdoc(value);
+        }
       }
     } else if (this is YArray) {
       for (final value in (this as YArray)._values) {
-        if (value is YType) value.integrate(doc, this, null);
+        if (value is YType) {
+          value.integrate(doc, this, null);
+        } else if (value is YDoc) {
+          doc.registerSubdoc(value);
+        }
+      }
+    } else if (this is YText) {
+      for (final node in (this as YText)._nodes) {
+        if (node.deleted) continue;
+        final payload = node.payload;
+        if (payload is _EmbedPayload && payload.embed is YType) {
+          (payload.embed as YType).integrate(doc, this, null);
+        }
       }
     }
   }
@@ -53,84 +293,156 @@ abstract class YType {
     final currentDoc = _doc;
     if (currentDoc == null) return;
     if (this is YText) {
-      final text = (this as YText)._text;
-      if (text.isEmpty) return;
-      final id = currentDoc.recordStruct(
-          length: text.length, content: text, parent: parentId);
-      (this as YText)
-        .._segments[id] = (start: 0, length: text.length)
-        .._causal[id] = (origin: null, rightOrigin: null);
-      final attributes = this as YText;
-      final active = <String, dynamic>{};
-      for (var offset = 0; offset <= text.length; offset++) {
-        final next = offset < attributes._attributes.length
-            ? attributes._attributes[offset]
-            : const <String, dynamic>{};
-        final keys = <String>{...active.keys, ...next.keys};
-        for (final key in keys) {
-          final before = active[key];
-          final after = next[key];
-          if (before == after) continue;
-          final origin =
-              offset == 0 ? null : YId(id.client, id.clock + offset - 1);
-          final right =
-              offset == text.length ? null : YId(id.client, id.clock + offset);
-          currentDoc.recordStruct(
-              length: 1,
-              content: YFormatContent(key, after),
-              parent: parentId,
-              origin: origin,
-              rightOrigin: right);
-          if (after == null) {
-            active.remove(key);
-          } else {
-            active[key] = after;
+      final ytext = this as YText;
+      final liveNodes = ytext._nodes.where((n) => !n.deleted).toList();
+      ytext._nodes.clear();
+      YId? prevId;
+      for (final node in liveNodes) {
+        final payload = node.payload;
+        if (payload is _TextRunPayload) {
+          final id = currentDoc.recordStruct(
+            length: payload.text.length,
+            content: payload.text,
+            parent: parentId,
+            origin: prevId,
+          );
+          final nextNode = _YataNode<_YTextNodePayload>(
+            id: id,
+            length: payload.text.length,
+            payload: payload,
+            origin: prevId,
+          );
+          ytext._nodes.add(nextNode);
+          prevId = nextNode.lastId;
+        } else if (payload is _EmbedPayload) {
+          final embed = payload.embed;
+          final content =
+              embed is YType ? YMap._typeContent(embed) : YEmbedContent(embed);
+          final id = currentDoc.recordStruct(
+            length: 1,
+            content: content,
+            parent: parentId,
+            origin: prevId,
+          );
+          final nextNode = _YataNode<_YTextNodePayload>(
+            id: id,
+            length: 1,
+            payload: payload,
+            origin: prevId,
+          );
+          ytext._nodes.add(nextNode);
+          if (embed is YType) {
+            embed.integrate(currentDoc, ytext, null);
+            embed.emitInitialStructs(id);
           }
+          prevId = nextNode.lastId;
+        } else if (payload is _FormatPayload) {
+          final id = currentDoc.recordStruct(
+            length: 1,
+            content: YFormatContent(payload.key, payload.value),
+            parent: parentId,
+            origin: prevId,
+          );
+          final nextNode = _YataNode<_YTextNodePayload>(
+            id: id,
+            length: 1,
+            payload: payload,
+            origin: prevId,
+          );
+          ytext._nodes.add(nextNode);
+          prevId = nextNode.lastId;
         }
       }
+      ytext._rebuildMaterialized();
       return;
     }
     if (this is YMap) {
       final map = this as YMap;
-      for (final entry in map._values.entries) {
+      final entries = map._values.entries.toList();
+      map._keyNodes.clear();
+      for (final entry in entries) {
         final value = entry.value;
         final content = value is YType
             ? YMap._typeContent(value, key: entry.key)
-            : <dynamic>[value];
+            : value is YDoc
+                ? YMap._docContent(value)
+                : <dynamic>[value];
         final id = currentDoc.recordStruct(
-            length: 1,
-            content: content,
-            parent: parentId,
-            parentSub: entry.key);
-        map._itemIds[entry.key] = id;
-        if (value is YType) value.emitInitialStructs(id);
+          length: 1,
+          content: content,
+          parent: parentId,
+          parentSub: entry.key,
+        );
+        map._keyNodes[entry.key] = [
+          _YataNode<dynamic>(id: id, length: 1, payload: value),
+        ];
+        if (value is YType) {
+          value.integrate(currentDoc, map, entry.key);
+          value.emitInitialStructs(id);
+        } else if (value is YDoc) {
+          currentDoc.registerSubdoc(value);
+        }
       }
       return;
     }
     if (this is YArray) {
       final array = this as YArray;
+      final snapshot = List<dynamic>.of(array._values);
+      array._nodes.clear();
       var index = 0;
-      while (index < array._values.length) {
-        final value = array._values[index];
-        if (value is YType) {
+      YId? prevId;
+      while (index < snapshot.length) {
+        final value = snapshot[index];
+        if (value is YType || value is YDoc) {
+          final content = value is YType
+              ? YMap._typeContent(value)
+              : YMap._docContent(value as YDoc);
           final id = currentDoc.recordStruct(
-              length: 1, content: YMap._typeContent(value), parent: parentId);
-          array._segments[id] = (start: index, length: 1);
-          array._causal[id] = (origin: null, rightOrigin: null);
-          value.emitInitialStructs(id);
+            length: 1,
+            content: content,
+            parent: parentId,
+            origin: prevId,
+          );
+          final node = _YataNode<List<dynamic>>(
+            id: id,
+            length: 1,
+            payload: [value],
+            origin: prevId,
+          );
+          array._nodes.add(node);
+          if (value is YType) {
+            value.integrate(currentDoc, array, null);
+            value.emitInitialStructs(id);
+          } else if (value is YDoc) {
+            currentDoc.registerSubdoc(value);
+          }
+          prevId = node.lastId;
           index++;
           continue;
         }
         final start = index;
-        while (index < array._values.length && array._values[index] is! YType) {
+        while (index < snapshot.length &&
+            snapshot[index] is! YType &&
+            snapshot[index] is! YDoc) {
           index++;
         }
-        final values = array._values.sublist(start, index);
+        final values = snapshot.sublist(start, index);
         final id = currentDoc.recordStruct(
-            length: values.length, content: values, parent: parentId);
-        array._segments[id] = (start: start, length: values.length);
-        array._causal[id] = (origin: null, rightOrigin: null);
+          length: values.length,
+          content: values,
+          parent: parentId,
+          origin: prevId,
+        );
+        final node = _YataNode<List<dynamic>>(
+          id: id,
+          length: values.length,
+          payload: values,
+          origin: prevId,
+        );
+        array._nodes.add(node);
+        prevId = node.lastId;
       }
+      array._rebuildValues();
     }
   }
 
@@ -139,78 +451,203 @@ abstract class YType {
   void observeDeep(YDeepObserver observer) => _deepObservers.add(observer);
   void unobserveDeep(YDeepObserver observer) => _deepObservers.remove(observer);
 
-  void _changed({String? key}) {
-    final event = YEvent(target: this, keysChanged: {
-      if (key != null) key,
-    });
+  void _emitEvent(YEvent event) {
     final currentDoc = _doc;
     if (currentDoc == null) return;
     currentDoc.recordChange(event);
   }
 
+  YType clone();
+
   dynamic toJson();
 
-  void notifyTransaction(List<YEvent> events, Set<YType> deepNotified) {
-    final own = events.where((event) => identical(event.target, this)).toList();
+  static bool _isAncestorOrSelf(YType ancestor, YType node) {
+    YType? current = node;
+    while (current != null) {
+      if (identical(current, ancestor)) return true;
+      current = current.parent;
+    }
+    return false;
+  }
+
+  /// Calls the observers of this type and the deep observers of its
+  /// ancestors. When [errors] is given, observer exceptions are collected
+  /// there and every remaining observer still runs (Yjs `callAll`).
+  void notifyTransaction(List<YEvent> events, Set<YType> deepNotified,
+      {YTransaction? transaction, List<(Object, StackTrace)>? errors}) {
+    void guarded(void Function() call) {
+      if (errors == null) return call();
+      try {
+        call();
+      } catch (error, stack) {
+        errors.add((error, stack));
+      }
+    }
+
+    // Shallow observers get one event per transaction (Yjs semantics);
+    // deep observers keep the per-operation events of the transaction.
+    final own = _observers.isEmpty
+        ? const <YEvent>[]
+        : YEvent.mergeTransactionEvents(
+                events.where((event) => identical(event.target, this)).toList())
+            .map((event) => event.forTarget(this, transaction: transaction))
+            .toList();
     for (final event in own) {
       for (final observer in List<YObserver>.of(_observers)) {
-        observer(event);
+        guarded(() => observer(event));
       }
     }
     if (events.isNotEmpty && deepNotified.add(this)) {
-      for (final observer in List<YDeepObserver>.of(_deepObservers)) {
-        observer(events);
+      final relevant = events
+          .where((event) => _isAncestorOrSelf(this, event.target))
+          .map((event) => event.forTarget(this, transaction: transaction))
+          .toList(growable: false);
+      if (relevant.isNotEmpty) {
+        for (final observer in List<YDeepObserver>.of(_deepObservers)) {
+          guarded(() => observer(relevant));
+        }
       }
     }
-    _parent?.notifyTransaction(events, deepNotified);
+    _parent?.notifyTransaction(events, deepNotified,
+        transaction: transaction, errors: errors);
   }
 }
 
 class YMap extends YType {
   final Map<String, dynamic> _values = {};
-  final Map<String, YId> _itemIds = {};
-  final Map<String, YId> _tombstones = {};
+  final Map<String, List<_YataNode<dynamic>>> _keyNodes = {};
+  final Map<String, Set<YId>> _preTombstones = {};
+  final Set<YId> _unknownKeyTombstones = {};
 
   dynamic get(String key) => _values[key];
   bool containsKey(String key) => _values.containsKey(key);
+  bool has(String key) => _values.containsKey(key);
   int get length => _values.length;
+  int get size => _values.length;
   Iterable<String> get keys => _values.keys;
   Iterable<dynamic> get values => _values.values;
   Iterable<MapEntry<String, dynamic>> get entries => _values.entries;
 
+  void forEach(void Function(String key, dynamic value) f) {
+    for (final entry in _values.entries.toList()) {
+      f(entry.key, entry.value);
+    }
+  }
+
   /// Materialized values used by the document's typed history snapshots.
   Iterable<MapEntry<String, dynamic>> get rawEntries => _values.entries;
+
+  YId? _itemIdForKey(String key) {
+    final nodes = _keyNodes[key];
+    if (nodes == null || nodes.isEmpty) return null;
+    final last = nodes.last;
+    return last.deleted ? null : last.id;
+  }
+
+  /// Ids of every item written under [key], in list order (including
+  /// overwritten and deleted ones).
+  List<YId> keyNodeIds(String key) =>
+      [for (final node in _keyNodes[key] ?? const []) node.id];
+
+  YId? lastNodeIdForKey(String key) {
+    final nodes = _keyNodes[key];
+    if (nodes == null || nodes.isEmpty) return null;
+    return nodes.last.lastId;
+  }
+
+  YType? typeForItemId(YId id) {
+    for (final nodes in _keyNodes.values) {
+      for (final node in nodes) {
+        if (node.id == id && node.payload is YType) {
+          return node.payload as YType;
+        }
+      }
+    }
+    return null;
+  }
 
   dynamic set(String key, dynamic value) {
     if (doc != null && !doc!.inTransaction) {
       return doc!.transact(() => set(key, value));
     }
     _assertValue(value);
+    final hadPrevious = _values.containsKey(key);
     final previous = _values[key];
-    if (identical(previous, value) || previous == value) return previous;
+    // Yjs always creates a new item, even when the value is unchanged: the
+    // write must win/lose concurrent conflicts like any other write.
+    if (hadPrevious && identical(previous, value) && value is YType) {
+      return previous;
+    }
+
+    final nodes = _keyNodes.putIfAbsent(key, () => []);
+    YId? origin;
+    if (nodes.isNotEmpty) {
+      final prevNode = nodes.last;
+      origin = prevNode.id;
+      if (!prevNode.deleted) {
+        prevNode.deleted = true;
+        if (doc != null && prevNode.id.client >= 0) {
+          doc!.store.deleteRange(prevNode.id, 1);
+        }
+      }
+    }
+
     _detach(previous);
+    if (previous is YDoc) doc?.unregisterSubdoc(previous);
     _values[key] = value;
     if (value is YType && doc != null) value.integrate(doc!, this, key);
+    if (value is YDoc) doc?.registerSubdoc(value);
+
+    final content = value is YType
+        ? _typeContent(value, key: key)
+        : value is YDoc
+            ? _docContent(value)
+            : <dynamic>[value];
     final id = doc?.recordStruct(
-        length: 1,
-        content: value is YType ? _typeContent(value, key: key) : [value],
-        parent: _parentItemId ?? parentKey ?? '',
-        parentSub: key);
-    if (id != null) {
-      _itemIds[key] = id;
-      if (value is YType) value.emitInitialStructs(id);
-    }
-    _tombstones.remove(key);
-    _changed(key: key);
+          length: 1,
+          content: content,
+          parent: _parentItemId ?? parentKey ?? '',
+          parentSub: key,
+          origin: origin,
+        ) ??
+        _nextLocalId(1);
+    nodes.add(_YataNode<dynamic>(
+      id: id,
+      length: 1,
+      payload: value,
+      origin: origin,
+    ));
+    if (doc != null && value is YType) value.emitInitialStructs(id);
+
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: {key},
+      keys: {
+        key: YKeyChange(
+          action: hadPrevious ? 'update' : 'add',
+          oldValue: hadPrevious ? previous : null,
+        ),
+      },
+      added: {value},
+      deleted: {if (hadPrevious) previous},
+    ));
     return value;
   }
 
   static YTypeContent _typeContent(YType value, {String? key}) {
     if (value is YArray) return const YTypeContent(0);
     if (value is YMap) return const YTypeContent(1);
-    if (value is YText) return YTypeContent(3, key: key ?? '');
+    // Yjs YTextRefID (2). Ref 3 is YXmlElement and carries a node name.
+    if (value is YText) return const YTypeContent(2);
     throw StateError('Unsupported nested YType ${value.runtimeType}');
   }
+
+  static YDocContent _docContent(YDoc value) => YDocContent(value.guid, {
+        'autoLoad': value.autoLoad,
+        if (value.meta != null) 'meta': value.meta,
+      });
+
+  dynamic delete(String key) => remove(key);
 
   dynamic remove(String key) {
     if (doc != null && !doc!.inTransaction) {
@@ -219,58 +656,123 @@ class YMap extends YType {
     if (!_values.containsKey(key)) return null;
     final old = _values.remove(key);
     _detach(old);
-    final id = _itemIds.remove(key);
-    if (id != null) {
-      _tombstones[key] = id;
-      doc?.store.deleteRange(id, 1);
+    if (old is YDoc) doc?.unregisterSubdoc(old);
+    final nodes = _keyNodes[key];
+    if (nodes != null && nodes.isNotEmpty) {
+      final last = nodes.last;
+      if (!last.deleted) {
+        last.deleted = true;
+        if (doc != null && last.id.client >= 0) {
+          doc!.store.deleteRange(last.id, 1);
+        }
+      }
     }
-    _changed(key: key);
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: {key},
+      keys: {key: YKeyChange(action: 'delete', oldValue: old)},
+      deleted: {old},
+    ));
     return old;
   }
 
-  /// Applies a remote ContentAny map item without creating a local struct.
-  void applyRemote(String key, dynamic value, {YId? id}) {
-    final previousId = _itemIds[key];
-    final tombstone = _tombstones[key];
-    if (id != null && tombstone != null && _compareIds(id, tombstone) <= 0) {
-      return;
-    }
-    if (id != null && previousId != null && _compareIds(id, previousId) <= 0) {
-      return;
-    }
-    _detach(_values[key]);
-    _values[key] = value;
-    if (value is YType && doc != null) value.integrate(doc!, this, key);
-    if (id != null) _itemIds[key] = id;
-    _tombstones.remove(key);
-    _changed(key: key);
-  }
+  /// Applies a remote map item without creating a local struct.
+  void applyRemote(String key, dynamic value,
+      {YId? id, YId? origin, YId? rightOrigin}) {
+    final nodes = _keyNodes.putIfAbsent(key, () => []);
+    final nodeId = id ?? _nextLocalId(1);
+    final preDeleted = (_preTombstones[key]?.remove(nodeId) ?? false) ||
+        _unknownKeyTombstones.remove(nodeId);
+    final node = _YataNode<dynamic>(
+      id: nodeId,
+      length: 1,
+      payload: value,
+      deleted: preDeleted,
+      origin: origin,
+      rightOrigin: rightOrigin,
+    );
+    final insertedAt = _integrateYata<dynamic>(
+      nodes,
+      node,
+      (payload, start, end) => payload,
+    );
+    if (insertedAt < 0) return;
 
-  static int _compareIds(YId a, YId b) {
-    final client = a.client.compareTo(b.client);
-    return client != 0 ? client : a.clock.compareTo(b.clock);
+    if (value is YType && doc != null) value.integrate(doc!, this, key);
+    if (value is YDoc && !node.deleted) doc?.registerSubdoc(value);
+
+    _reconcileKey(key);
   }
 
   void applyRemoteDelete(YId id, {String? key}) {
-    key ??= _itemIds.entries
-        .where((entry) => entry.value == id)
-        .map((entry) => entry.key)
-        .firstOrNull;
-    if (key == null) return;
-    final currentId = _itemIds[key];
-    if (currentId != null &&
-        currentId != id &&
-        _compareIds(id, currentId) < 0) {
+    if (key == null) {
+      for (final entry in _keyNodes.entries) {
+        if (_findNodeIndexContaining(entry.value, id) >= 0) {
+          key = entry.key;
+          break;
+        }
+      }
+    }
+    if (key == null) {
+      _unknownKeyTombstones.add(id);
       return;
     }
-    final value = _values.remove(key);
-    _itemIds.remove(key);
-    final previousTombstone = _tombstones[key];
-    if (previousTombstone == null || _compareIds(id, previousTombstone) > 0) {
-      _tombstones[key] = id;
+    final nodes = _keyNodes[key];
+    if (nodes == null || _findNodeIndexContaining(nodes, id) < 0) {
+      _preTombstones.putIfAbsent(key, () => <YId>{}).add(id);
+      return;
     }
-    _detach(value);
-    if (value != null || currentId != null) _changed(key: key);
+    final changed = _deleteYataRange<dynamic>(
+      nodes,
+      id,
+      0,
+      1,
+      (payload, start, end) => payload,
+    );
+    if (changed) _reconcileKey(key);
+  }
+
+  void _reconcileKey(String key) {
+    final nodes = _keyNodes[key];
+    final hadOld = _values.containsKey(key);
+    final old = _values[key];
+
+    if (nodes == null || nodes.isEmpty || nodes.last.deleted) {
+      if (!hadOld) return;
+      _values.remove(key);
+      _detach(old);
+      if (old is YDoc) doc?.unregisterSubdoc(old);
+      _emitEvent(YEvent(
+        target: this,
+        keysChanged: {key},
+        keys: {key: YKeyChange(action: 'delete', oldValue: old)},
+        deleted: {old},
+      ));
+      return;
+    }
+
+    final next = nodes.last.payload;
+    if (hadOld && identical(old, next)) return;
+    if (hadOld && old == next && old is! YType) return;
+    if (hadOld) {
+      _detach(old);
+      if (old is YDoc) doc?.unregisterSubdoc(old);
+    }
+    _values[key] = next;
+    if (next is YType && doc != null) next.integrate(doc!, this, key);
+    if (next is YDoc) doc?.registerSubdoc(next);
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: {key},
+      keys: {
+        key: YKeyChange(
+          action: hadOld ? 'update' : 'add',
+          oldValue: hadOld ? old : null,
+        ),
+      },
+      added: {next},
+      deleted: {if (hadOld) old},
+    ));
   }
 
   void clear() {
@@ -279,15 +781,42 @@ class YMap extends YType {
       return;
     }
     final changed = _values.keys.toSet();
-    for (final id in _itemIds.values) {
-      doc?.store.deleteRange(id, 1);
+    final oldValues = Map<String, dynamic>.of(_values);
+    for (final entry in _keyNodes.entries) {
+      if (entry.value.isEmpty) continue;
+      final last = entry.value.last;
+      if (!last.deleted) {
+        last.deleted = true;
+        if (doc != null && last.id.client >= 0) {
+          doc!.store.deleteRange(last.id, 1);
+        }
+      }
     }
-    _itemIds.clear();
-    for (final value in _values.values) _detach(value);
+    for (final value in _values.values) {
+      _detach(value);
+      if (value is YDoc) doc?.unregisterSubdoc(value);
+    }
     _values.clear();
     if (changed.isNotEmpty) {
-      _doc?.recordChange(YEvent(target: this, keysChanged: changed));
+      _emitEvent(YEvent(
+        target: this,
+        keysChanged: changed,
+        keys: {
+          for (final k in changed)
+            k: YKeyChange(action: 'delete', oldValue: oldValues[k]),
+        },
+        deleted: oldValues.values.toSet(),
+      ));
     }
+  }
+
+  @override
+  YMap clone() {
+    final copy = YMap();
+    for (final entry in _values.entries) {
+      copy.set(entry.key, _cloneValue(entry.value));
+    }
+    return copy;
   }
 
   @override
@@ -300,16 +829,18 @@ class YMap extends YType {
     _values
       ..clear()
       ..addAll(values);
-    _itemIds.clear();
-    _tombstones.clear();
+    _keyNodes.clear();
+    _preTombstones.clear();
+    _unknownKeyTombstones.clear();
   }
 
   void restoreMaterialized(Map<String, dynamic> values) {
     _values
       ..clear()
       ..addAll(values);
-    _itemIds.clear();
-    _tombstones.clear();
+    _keyNodes.clear();
+    _preTombstones.clear();
+    _unknownKeyTombstones.clear();
     for (final entry in _values.entries) {
       if (entry.value is YType && doc != null) {
         (entry.value as YType).integrate(doc!, this, entry.key);
@@ -327,9 +858,8 @@ class YMap extends YType {
 
 class YArray extends YType {
   final List<dynamic> _values = [];
-  final Map<YId, ({int start, int length})> _segments = {};
-  final Map<YId, ({YId? origin, YId? rightOrigin})> _causal = {};
-  final Set<YId> _tombstones = {};
+  final List<_YataNode<List<dynamic>>> _nodes = [];
+  final Set<YId> _preTombstones = {};
 
   int get length => _values.length;
   dynamic get(int index) => _values[index];
@@ -340,28 +870,93 @@ class YArray extends YType {
   List<dynamic> slice([int start = 0, int? end]) => toArray()
       .sublist(_normalize(start), end == null ? length : _normalize(end));
 
+  List<T> map<T>(T Function(dynamic value) f) =>
+      _values.map(f).toList(growable: false);
+
+  void forEach(void Function(dynamic value) f) {
+    for (final value in List<dynamic>.of(_values)) {
+      f(value);
+    }
+  }
+
+  static List<dynamic> _sliceList(List<dynamic> payload, int start, int end) =>
+      payload.sublist(start, end);
+
   YId? _itemIdForValue(YType value) {
-    final index = _values.indexOf(value);
-    if (index < 0) return null;
-    for (final entry in _segments.entries) {
-      if (index >= entry.value.start &&
-          index < entry.value.start + entry.value.length) {
-        return YId(
-            entry.key.client, entry.key.clock + index - entry.value.start);
+    for (final node in _nodes) {
+      if (node.deleted) continue;
+      for (var i = 0; i < node.payload.length; i++) {
+        if (identical(node.payload[i], value)) {
+          return YId(node.id.client, node.id.clock + i);
+        }
       }
     }
     return null;
   }
 
   YType? typeForItemId(YId id) {
-    final segment = _segments[id];
-    if (segment == null) return null;
-    for (var i = 0; i < segment.length; i++) {
-      final value = _values[segment.start + i];
+    final idx = _findNodeIndexContaining(_nodes, id);
+    if (idx < 0) return null;
+    final node = _nodes[idx];
+    final offset = id.clock - node.id.clock;
+    if (offset >= 0 && offset < node.payload.length) {
+      final value = node.payload[offset];
       if (value is YType) return value;
     }
     return null;
   }
+
+  YId? nextNodeIdAfter(YId id) {
+    final idx = _findNodeIndexContaining(_nodes, id);
+    if (idx < 0 || idx + 1 >= _nodes.length) return null;
+    return _nodes[idx + 1].id;
+  }
+
+  /// Id of the element directly left of [id] in list order (Yjs
+  /// `item.left.lastId`), including deleted elements.
+  YId? prevIdBefore(YId id) {
+    final idx = _findNodeIndexContaining(_nodes, id);
+    if (idx < 0) return null;
+    if (id.clock > _nodes[idx].id.clock) return YId(id.client, id.clock - 1);
+    return idx == 0 ? null : _nodes[idx - 1].lastId;
+  }
+
+  /// Id of the element directly right of [id] in list order, including
+  /// deleted elements.
+  YId? nextIdAfter(YId id) {
+    final idx = _findNodeIndexContaining(_nodes, id);
+    if (idx < 0) return null;
+    if (id.clock < _nodes[idx].lastId.clock)
+      return YId(id.client, id.clock + 1);
+    return idx + 1 >= _nodes.length ? null : _nodes[idx + 1].id;
+  }
+
+  ({int nodeInsertIdx, YId? origin, YId? rightOrigin}) _boundaryAt(int index) {
+    var visible = 0;
+    for (var i = 0; i < _nodes.length; i++) {
+      final node = _nodes[i];
+      if (node.deleted) continue;
+      if (visible == index) {
+        final origin = _prevNodeLastId(i);
+        return (nodeInsertIdx: i, origin: origin, rightOrigin: node.id);
+      }
+      if (visible + node.length > index) {
+        final splitOffset = index - visible;
+        _splitNodeAt(_nodes, i, splitOffset, _sliceList);
+        return (
+          nodeInsertIdx: i + 1,
+          origin: _nodes[i].lastId,
+          rightOrigin: _nodes[i + 1].id,
+        );
+      }
+      visible += node.length;
+    }
+    final origin = _nodes.isEmpty ? null : _nodes.last.lastId;
+    return (nodeInsertIdx: _nodes.length, origin: origin, rightOrigin: null);
+  }
+
+  YId? _prevNodeLastId(int beforeIndex) =>
+      beforeIndex > 0 ? _nodes[beforeIndex - 1].lastId : null;
 
   void insert(int index, Iterable<dynamic> values) {
     if (doc != null && !doc!.inTransaction) {
@@ -372,51 +967,72 @@ class YArray extends YType {
     final additions = values.toList(growable: false);
     if (additions.isEmpty) return;
     for (final value in additions) _assertValue(value);
-    _values.insertAll(index, additions);
-    for (final value in additions) {
-      if (value is YType && doc != null) value.integrate(doc!, this, null);
-    }
-    YId? origin;
-    YId? rightOrigin;
-    for (final entry in _segments.entries) {
-      if (entry.value.start + entry.value.length == index) origin = entry.key;
-      if (entry.value.start == index) rightOrigin = entry.key;
-    }
+
+    final boundary = _boundaryAt(index);
+    var insertNodeIdx = boundary.nodeInsertIdx;
+    var runOrigin = boundary.origin;
+    var runRightOrigin = boundary.rightOrigin;
+
     var runOffset = 0;
-    var runOrigin = origin;
-    var runRightOrigin = rightOrigin;
     while (runOffset < additions.length) {
       final value = additions[runOffset];
       final isType = value is YType;
+      final isDoc = value is YDoc;
       var runLength = 1;
-      if (!isType) {
+      if (!isType && !isDoc) {
         while (runOffset + runLength < additions.length &&
-            additions[runOffset + runLength] is! YType) {
+            additions[runOffset + runLength] is! YType &&
+            additions[runOffset + runLength] is! YDoc) {
           runLength++;
         }
       }
+      final slice = additions.sublist(runOffset, runOffset + runLength);
       final content = isType
           ? YMap._typeContent(value)
-          : additions.sublist(runOffset, runOffset + runLength);
+          : isDoc
+              ? YMap._docContent(value)
+              : slice;
+      if (isType && doc != null) value.integrate(doc!, this, null);
+      if (isDoc) doc?.registerSubdoc(value);
+
       final id = doc?.recordStruct(
-          length: runLength,
-          content: content,
-          parent: _parentItemId ?? parentKey ?? '',
-          origin: runOrigin,
-          rightOrigin: runRightOrigin);
-      if (id != null) {
-        _segments[id] = (start: index + runOffset, length: runLength);
-        _causal[id] = (origin: runOrigin, rightOrigin: runRightOrigin);
-        if (isType) value.emitInitialStructs(id);
-        runOrigin = id;
-        runRightOrigin = null;
-      }
+            length: runLength,
+            content: content,
+            parent: _parentItemId ?? parentKey ?? '',
+            origin: runOrigin,
+            rightOrigin: runRightOrigin,
+          ) ??
+          _nextLocalId(runLength);
+      final node = _YataNode<List<dynamic>>(
+        id: id,
+        length: runLength,
+        payload: slice,
+        origin: runOrigin,
+        rightOrigin: runRightOrigin,
+      );
+      _nodes.insert(insertNodeIdx, node);
+      insertNodeIdx++;
+      if (doc != null && isType) value.emitInitialStructs(id);
+      runOrigin = node.lastId;
+      runRightOrigin = null;
       runOffset += runLength;
     }
-    if (additions.isNotEmpty) _changed();
+
+    _rebuildValues();
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: const {},
+      delta: [
+        if (index > 0) {'retain': index},
+        {'insert': List<dynamic>.of(additions)},
+      ],
+      added: additions.toSet(),
+    ));
   }
 
   void push(Iterable<dynamic> values) => insert(length, values);
+
+  void unshift(Iterable<dynamic> values) => insert(0, values);
 
   void clear() {
     if (doc != null && !doc!.inTransaction) {
@@ -424,17 +1040,7 @@ class YArray extends YType {
       return;
     }
     if (_values.isEmpty) return;
-    for (final entry in _segments.entries) {
-      doc?.store.deleteRange(entry.key, entry.value.length);
-      _tombstones.add(entry.key);
-    }
-    for (final value in _values) {
-      if (value is YType && identical(value.parent, this)) value._parent = null;
-    }
-    _values.clear();
-    _segments.clear();
-    _causal.clear();
-    _changed();
+    delete(0, _values.length);
   }
 
   void applyRemoteDelete(YId id, int count) {
@@ -442,94 +1048,101 @@ class YArray extends YType {
   }
 
   void applyRemoteDeleteRange(YId id, int offset, int count) {
-    final segment = _segments[id];
-    if (segment == null) {
-      for (var i = 0; i < count; i++) {
-        _tombstones.add(YId(id.client, id.clock + offset + i));
+    if (count <= 0) return;
+    var anyMissing = false;
+    for (var i = 0; i < count; i++) {
+      final target = YId(id.client, id.clock + offset + i);
+      if (_findNodeIndexContaining(_nodes, target) < 0) {
+        _preTombstones.add(target);
+        anyMissing = true;
       }
+    }
+    if (anyMissing &&
+        _findNodeIndexContaining(_nodes, YId(id.client, id.clock + offset)) <
+            0) {
       return;
     }
-    final take = count.clamp(0, segment.length - offset);
-    final start = segment.start + offset;
-    final end = start + take;
-    _values.removeRange(start, end);
-    final causal = _causal[id];
-    _segments.remove(id);
-    _causal.remove(id);
-    final leftLength = offset;
-    final rightLength = segment.length - offset - take;
-    if (leftLength > 0) {
-      _segments[id] = (start: segment.start, length: leftLength);
-      if (causal != null) _causal[id] = causal;
-    }
-    if (rightLength > 0) {
-      final rightId = YId(id.client, id.clock + offset + take);
-      _segments[rightId] = (start: segment.start + offset, length: rightLength);
-      if (causal != null) _causal[rightId] = causal;
-    }
-    _tombstones.add(id);
-    for (final entry in _segments.entries.toList()) {
-      if (entry.value.start >= end) {
-        _segments[entry.key] =
-            (start: entry.value.start - take, length: entry.value.length);
+    final oldValues = List<dynamic>.of(_values);
+    final visStart = _visibleOffsetOf(YId(id.client, id.clock + offset));
+    final changed = _deleteYataRange(_nodes, id, offset, count, _sliceList);
+    if (!changed) return;
+    _rebuildValues();
+    final removedCount = oldValues.length - _values.length;
+    if (removedCount > 0) {
+      final removed = oldValues.sublist(
+        visStart.clamp(0, oldValues.length),
+        (visStart + removedCount).clamp(0, oldValues.length),
+      );
+      for (final value in removed) {
+        if (value is YType && identical(value.parent, this)) {
+          value._parent = null;
+        } else if (value is YDoc) {
+          doc?.unregisterSubdoc(value);
+        }
       }
+      _emitEvent(YEvent(
+        target: this,
+        keysChanged: const {},
+        delta: [
+          if (visStart > 0) {'retain': visStart},
+          {'delete': removedCount},
+        ],
+        deleted: removed.toSet(),
+      ));
     }
-    _changed();
   }
 
-  /// Applies an already-integrated remote ContentAny item without allocating
-  /// a second local struct or emitting an update for the remote operation.
+  /// Applies an already-integrated remote ContentAny/ContentType/ContentDoc
+  /// item without allocating a second local struct.
   void applyRemote(Iterable<dynamic> values,
       {YId? id, YId? origin, YId? rightOrigin}) {
     final additions = values.toList(growable: false);
     if (additions.isEmpty) return;
-    if (id != null &&
-        (_segments.containsKey(id) ||
-            _hasTombstone(_tombstones, id, additions.length))) return;
-    final oldLength = length;
-    var start = oldLength;
-    if (origin != null) {
-      final segment = _segments[origin];
-      if (segment != null) start = segment.start + segment.length;
-    } else if (rightOrigin != null) {
-      start = _segments[rightOrigin]?.start ?? start;
-    }
-    if (id != null) {
-      final concurrent = _causal.entries
-          .where((entry) =>
-              entry.value.origin == origin &&
-              entry.value.rightOrigin == rightOrigin)
-          .toList()
-        ..sort((a, b) => _compareIds(a.key, b.key));
-      for (final entry in concurrent) {
-        final segment = _segments[entry.key]!;
-        if (_compareIds(entry.key, id) < 0) {
-          final end = segment.start + segment.length;
-          if (end > start) start = end;
-        } else if (_compareIds(entry.key, id) > 0 && segment.start < start) {
-          start = segment.start;
-          break;
-        }
+    final nodeId = id ?? _nextLocalId(additions.length);
+    if (_isRangeCovered(_nodes, nodeId, additions.length)) return;
+
+    final node = _YataNode<List<dynamic>>(
+      id: nodeId,
+      length: additions.length,
+      payload: additions,
+      origin: origin,
+      rightOrigin: rightOrigin,
+    );
+    final insertedAt = _integrateYata(_nodes, node, _sliceList);
+    if (insertedAt < 0) return;
+
+    // Apply any tombstones that arrived before this item.
+    for (var i = 0; i < additions.length; i++) {
+      final charId = YId(nodeId.client, nodeId.clock + i);
+      if (_preTombstones.remove(charId)) {
+        _deleteYataRange(_nodes, charId, 0, 1, _sliceList);
       }
     }
-    _values.insertAll(start, additions);
-    for (final entry in _segments.entries.toList()) {
-      if (entry.value.start >= start) {
-        _segments[entry.key] = (
-          start: entry.value.start + additions.length,
-          length: entry.value.length
-        );
-      }
-    }
-    if (id != null) {
-      _segments[id] = (start: start, length: additions.length);
-      _causal[id] = (origin: origin, rightOrigin: rightOrigin);
-      _tombstones.remove(id);
-    }
+
     for (final value in additions) {
       if (value is YType && doc != null) value.integrate(doc!, this, null);
+      if (value is YDoc) doc?.registerSubdoc(value);
     }
-    _changed();
+
+    final oldLen = _values.length;
+    _rebuildValues();
+    final addedCount = _values.length - oldLen;
+    if (addedCount > 0) {
+      final visStart = _visibleOffsetOf(nodeId);
+      final inserted = _values.sublist(
+        visStart.clamp(0, _values.length),
+        (visStart + addedCount).clamp(0, _values.length),
+      );
+      _emitEvent(YEvent(
+        target: this,
+        keysChanged: const {},
+        delta: [
+          if (visStart > 0) {'retain': visStart},
+          {'insert': inserted},
+        ],
+        added: inserted.toSet(),
+      ));
+    }
   }
 
   void delete(int index, [int count = 1]) {
@@ -538,53 +1151,97 @@ class YArray extends YType {
       return;
     }
     if (index < 0 || index > length) throw RangeError.index(index, this);
-    if (count < 0 || index + count > length)
+    if (count < 0 || index + count > length) {
       throw RangeError('Invalid delete range');
+    }
     if (count == 0) return;
+
     final removed = _values.sublist(index, index + count);
-    _values.removeRange(index, index + count);
-    for (final value in removed) {
-      if (value is YType && identical(value.parent, this)) value._parent = null;
-    }
+    var visible = 0;
     final end = index + count;
-    for (final entry in _segments.entries.toList()) {
-      final segmentStart = entry.value.start;
-      final segmentEnd = segmentStart + entry.value.length;
-      final overlapStart = index > segmentStart ? index : segmentStart;
-      final overlapEnd = end < segmentEnd ? end : segmentEnd;
-      if (overlapStart < overlapEnd) {
-        doc?.store.deleteRange(
-          YId(entry.key.client, entry.key.clock + overlapStart - segmentStart),
-          overlapEnd - overlapStart,
-        );
-        final causal = _causal[entry.key];
-        _segments.remove(entry.key);
-        _causal.remove(entry.key);
-        final leftLength = overlapStart - segmentStart;
-        final rightLength = segmentEnd - overlapEnd;
-        if (leftLength > 0) {
-          _segments[entry.key] = (start: segmentStart, length: leftLength);
-          if (causal != null) _causal[entry.key] = causal;
-        }
-        if (rightLength > 0) {
-          final rightId = YId(
-              entry.key.client, entry.key.clock + (overlapEnd - segmentStart));
-          _segments[rightId] = (
-            start: segmentStart + leftLength,
-            length: rightLength,
-          );
-          if (causal != null) _causal[rightId] = causal;
-        }
-        _tombstones.add(entry.key);
+    var i = 0;
+    while (i < _nodes.length && visible < end) {
+      final node = _nodes[i];
+      if (node.deleted) {
+        i++;
+        continue;
+      }
+      final nodeStart = visible;
+      final nodeEnd = visible + node.length;
+      if (nodeEnd <= index) {
+        visible = nodeEnd;
+        i++;
+        continue;
+      }
+      final overlapStart = index > nodeStart ? index : nodeStart;
+      final overlapEnd = end < nodeEnd ? end : nodeEnd;
+      if (overlapStart > nodeStart) {
+        _splitNodeAt(_nodes, i, overlapStart - nodeStart, _sliceList);
+        visible = overlapStart;
+        i++;
+        continue;
+      }
+      final take = overlapEnd - overlapStart;
+      if (take < node.length) {
+        _splitNodeAt(_nodes, i, take, _sliceList);
+      }
+      final target = _nodes[i];
+      target.deleted = true;
+      if (doc != null && target.id.client >= 0) {
+        doc!.store.deleteRange(target.id, target.length);
+      }
+      visible = overlapEnd;
+      i++;
+    }
+
+    for (final value in removed) {
+      if (value is YType && identical(value.parent, this)) {
+        value._parent = null;
+      } else if (value is YDoc) {
+        doc?.unregisterSubdoc(value);
       }
     }
-    for (final entry in _segments.entries.toList()) {
-      if (entry.value.start >= end) {
-        _segments[entry.key] =
-            (start: entry.value.start - count, length: entry.value.length);
+
+    _rebuildValues();
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: const {},
+      delta: [
+        if (index > 0) {'retain': index},
+        {'delete': count},
+      ],
+      deleted: removed.toSet(),
+    ));
+  }
+
+  int _visibleOffsetOf(YId id) {
+    var visible = 0;
+    for (final node in _nodes) {
+      if (node.id.client == id.client &&
+          id.clock >= node.id.clock &&
+          id.clock < node.id.clock + node.length) {
+        if (!node.deleted) {
+          visible += id.clock - node.id.clock;
+        }
+        return visible;
       }
+      if (!node.deleted) visible += node.length;
     }
-    _changed();
+    return visible;
+  }
+
+  void _rebuildValues() {
+    _values.clear();
+    for (final node in _nodes) {
+      if (!node.deleted) _values.addAll(node.payload);
+    }
+  }
+
+  @override
+  YArray clone() {
+    final copy = YArray();
+    copy.insert(0, _values.map(_cloneValue));
+    return copy;
   }
 
   @override
@@ -595,26 +1252,19 @@ class YArray extends YType {
     _values
       ..clear()
       ..addAll(values);
-    _segments.clear();
-    _causal.clear();
-    _tombstones.clear();
+    _nodes.clear();
+    _preTombstones.clear();
   }
 
   void restoreMaterialized(List<dynamic> values) {
     _values
       ..clear()
       ..addAll(values);
-    _segments.clear();
-    _causal.clear();
-    _tombstones.clear();
+    _nodes.clear();
+    _preTombstones.clear();
     for (final value in _values) {
       if (value is YType && doc != null) value.integrate(doc!, this, null);
     }
-  }
-
-  static int _compareIds(YId a, YId b) {
-    final client = a.client.compareTo(b.client);
-    return client != 0 ? client : a.clock.compareTo(b.clock);
   }
 
   int _normalize(int index) {
@@ -623,248 +1273,505 @@ class YArray extends YType {
   }
 }
 
+const _embedKey = '\u0000embed';
+const _embedChar = '\uFFFC';
+
+sealed class _YTextNodePayload {
+  const _YTextNodePayload();
+}
+
+final class _TextRunPayload extends _YTextNodePayload {
+  final String text;
+  const _TextRunPayload(this.text);
+}
+
+final class _EmbedPayload extends _YTextNodePayload {
+  final Object? embed;
+  const _EmbedPayload(this.embed);
+}
+
+final class _FormatPayload extends _YTextNodePayload {
+  final String key;
+  final dynamic value;
+  const _FormatPayload(this.key, this.value);
+}
+
 class YText extends YType {
   String _text = '';
   final List<Map<String, dynamic>> _attributes = [];
-  final Map<YId, ({int start, int length})> _segments = {};
-  final Map<YId, ({YId? origin, YId? rightOrigin})> _causal = {};
-  final Set<YId> _tombstones = {};
-  final Map<YId, int> _deletedAnchorPositions = {};
-  final Map<String, List<int>> _remoteFormatStarts = {};
-  final Map<String, List<({YId? origin, YId? rightOrigin})>>
-      _pendingRemoteFormatEnds = {};
-  final List<
-      ({
-        String key,
-        dynamic value,
-        YId? origin,
-        YId? rightOrigin,
-      })> _pendingRemoteFormatsBeforeText = [];
+  final List<_YataNode<_YTextNodePayload>> _nodes = [];
+  final Set<YId> _preTombstones = {};
 
   int get length => _text.length;
   String get text => _text;
+
+  static _YTextNodePayload _sliceTextPayload(
+      _YTextNodePayload payload, int start, int end) {
+    if (payload is _TextRunPayload) {
+      return _TextRunPayload(payload.text.substring(start, end));
+    }
+    return payload;
+  }
+
+  /// Slicer used when a deletion splits a run. The struct store splits the
+  /// item too and its halves are UTF-8 encoded on the wire, so a cut
+  /// surrogate pair becomes U+FFFD on every peer (Yjs `ContentString.splice`).
+  static _YTextNodePayload _sliceTextPayloadForDelete(
+      _YTextNodePayload payload, int start, int end) {
+    if (payload is _TextRunPayload) {
+      return _TextRunPayload(
+          sliceStringSplittingSurrogates(payload.text, start, end));
+    }
+    return payload;
+  }
+
+  static int _visibleLength(_YataNode<_YTextNodePayload> node) {
+    if (node.deleted) return 0;
+    final payload = node.payload;
+    if (payload is _FormatPayload) return 0;
+    if (payload is _EmbedPayload) return 1;
+    if (payload is _TextRunPayload) return payload.text.length;
+    return 0;
+  }
+
+  int indexOfEmbed(YType embed) {
+    for (var i = 0; i < _attributes.length; i++) {
+      if (identical(_attributes[i][_embedKey], embed)) return i;
+    }
+    return -1;
+  }
+
+  YId? _itemIdForEmbed(YType embed) {
+    for (final node in _nodes) {
+      if (node.deleted) continue;
+      final payload = node.payload;
+      if (payload is _EmbedPayload && identical(payload.embed, embed)) {
+        return node.id;
+      }
+    }
+    return null;
+  }
+
+  YType? typeForItemId(YId id) {
+    final idx = _findNodeIndexContaining(_nodes, id);
+    if (idx < 0) return null;
+    final payload = _nodes[idx].payload;
+    if (payload is _EmbedPayload && payload.embed is YType) {
+      return payload.embed as YType;
+    }
+    return null;
+  }
+
+  YId? nextNodeIdAfter(YId id) {
+    final idx = _findNodeIndexContaining(_nodes, id);
+    if (idx < 0 || idx + 1 >= _nodes.length) return null;
+    return _nodes[idx + 1].id;
+  }
+
+  /// Id of the element directly left of [id] in list order (Yjs
+  /// `item.left.lastId`), including deleted elements.
+  YId? prevIdBefore(YId id) {
+    final idx = _findNodeIndexContaining(_nodes, id);
+    if (idx < 0) return null;
+    if (id.clock > _nodes[idx].id.clock) return YId(id.client, id.clock - 1);
+    return idx == 0 ? null : _nodes[idx - 1].lastId;
+  }
+
+  /// Id of the element directly right of [id] in list order, including
+  /// deleted elements.
+  YId? nextIdAfter(YId id) {
+    final idx = _findNodeIndexContaining(_nodes, id);
+    if (idx < 0) return null;
+    if (id.clock < _nodes[idx].lastId.clock)
+      return YId(id.client, id.clock + 1);
+    return idx + 1 >= _nodes.length ? null : _nodes[idx + 1].id;
+  }
 
   /// Materialized Y.Text delta with adjacent equal-attribute runs coalesced.
   List<Map<String, dynamic>> toDelta() {
     final result = <Map<String, dynamic>>[];
     var start = 0;
+    Map<String, dynamic> attrsAt(int i) =>
+        i < _attributes.length ? _attributes[i] : const <String, dynamic>{};
+    Map<String, dynamic> visible(Map<String, dynamic> a) => {
+          for (final e in a.entries)
+            if (e.key != _embedKey) e.key: e.value
+        };
     while (start < _text.length) {
-      final attrs = start < _attributes.length
-          ? _attributes[start]
-          : const <String, dynamic>{};
+      final raw = attrsAt(start);
+      final attrs = visible(raw);
+      if (raw.containsKey(_embedKey)) {
+        final entry = <String, dynamic>{'insert': raw[_embedKey]};
+        if (attrs.isNotEmpty) entry['attributes'] = attrs;
+        result.add(entry);
+        start++;
+        continue;
+      }
       var end = start + 1;
       while (end < _text.length &&
-          _sameAttributes(
-              attrs, end < _attributes.length ? _attributes[end] : const {})) {
+          !attrsAt(end).containsKey(_embedKey) &&
+          _sameAttributes(attrs, visible(attrsAt(end)))) {
         end++;
       }
       final entry = <String, dynamic>{'insert': _text.substring(start, end)};
-      if (attrs.isNotEmpty) entry['attributes'] = Map.of(attrs);
+      if (attrs.isNotEmpty) entry['attributes'] = attrs;
       result.add(entry);
       start = end;
     }
     return result;
   }
 
+  /// Inserts an embed (length 1) at [index]. Supports plain JSON-serializable
+  /// objects as well as nested [YType] embeds.
+  void insertEmbed(int index, Object? embed, [Map<String, Object?>? attrs]) {
+    if (doc != null && !doc!.inTransaction) {
+      doc!.transact(() => insertEmbed(index, embed, attrs));
+      return;
+    }
+    if (embed is YType) _assertValue(embed);
+    final content =
+        embed is YType ? YMap._typeContent(embed) : YEmbedContent(embed);
+    _insertContent(index, _embedChar, content, attrs ?? const {}, embed: embed);
+  }
+
+  /// Applies a Quill-style delta (insert string/embed, retain, delete).
+  void applyDelta(List<Map<String, Object?>> delta) {
+    if (doc != null && !doc!.inTransaction) {
+      doc!.transact(() => applyDelta(delta));
+      return;
+    }
+    var index = 0;
+    for (final op in delta) {
+      final rawAttrs = op['attributes'];
+      final attrs =
+          rawAttrs is Map ? Map<String, Object?>.from(rawAttrs) : null;
+      if (op.containsKey('insert')) {
+        final ins = op['insert'];
+        if (ins is String) {
+          if (ins.isEmpty) continue;
+          // Yjs `applyDelta`: an insert without attributes is unformatted.
+          insert(index, ins, attrs ?? const {});
+          index += ins.length;
+        } else {
+          insertEmbed(index, ins, attrs);
+          index += 1;
+        }
+      } else if (op['retain'] is int) {
+        final n = op['retain'] as int;
+        if (attrs != null && attrs.isNotEmpty) {
+          format(index, n.clamp(0, length - index), attrs);
+        }
+        index += n;
+      } else if (op['delete'] is int) {
+        delete(index, (op['delete'] as int).clamp(0, length - index));
+      }
+    }
+  }
+
+  Map<String, dynamic> _activeAttributesBeforeNodeIndex(int nodeIdx) {
+    final active = <String, dynamic>{};
+    for (var i = 0; i < nodeIdx && i < _nodes.length; i++) {
+      final node = _nodes[i];
+      if (node.deleted) continue;
+      final payload = node.payload;
+      if (payload is _FormatPayload) {
+        if (payload.value == null) {
+          active.remove(payload.key);
+        } else {
+          active[payload.key] = payload.value;
+        }
+      }
+    }
+    return active;
+  }
+
+  int _nodeIndexAtVisibleOffset(int offset,
+      {required bool afterClosingMarkers,
+      _YTextNodePayload Function(_YTextNodePayload, int, int) slicer =
+          _sliceTextPayload}) {
+    if (offset == 0) {
+      if (!afterClosingMarkers) return 0;
+      var i = 0;
+      while (i < _nodes.length &&
+          !_nodes[i].deleted &&
+          _nodes[i].payload is _FormatPayload) {
+        i++;
+      }
+      return i;
+    }
+    var visible = 0;
+    for (var i = 0; i < _nodes.length; i++) {
+      final node = _nodes[i];
+      final vLen = _visibleLength(node);
+      if (vLen == 0) continue;
+      if (visible + vLen == offset) {
+        var nextIdx = i + 1;
+        if (afterClosingMarkers) {
+          while (nextIdx < _nodes.length) {
+            final next = _nodes[nextIdx];
+            if (next.deleted) {
+              nextIdx++;
+              continue;
+            }
+            final p = next.payload;
+            if (p is _FormatPayload && p.value == null) {
+              nextIdx++;
+              continue;
+            }
+            break;
+          }
+        }
+        return nextIdx;
+      }
+      if (visible + vLen > offset) {
+        _splitNodeAt(_nodes, i, offset - visible, slicer);
+        return i + 1;
+      }
+      visible += vLen;
+    }
+    return _nodes.length;
+  }
+
   /// Applies inline attributes to a UTF-16 range. Null values remove keys.
-  void format(int index, int count, Map<String, dynamic> attributes,
+  void format(int index, int count, Map<String, Object?> attributes,
       {bool recordCausal = true}) {
+    if (doc != null && !doc!.inTransaction && recordCausal) {
+      doc!.transact(() => format(index, count, attributes, recordCausal: true));
+      return;
+    }
     if (index < 0 || count < 0 || index + count > length) {
       throw RangeError('Invalid text format range');
     }
     if (count == 0 || attributes.isEmpty) return;
-    final end = index + count;
-    final startOrigin = index == 0 ? null : relativeAnchor(index, 1);
-    final startRight = relativeAnchor(index, -1);
-    final endOrigin = end == 0 ? null : relativeAnchor(end, 1);
-    final endRight = relativeAnchor(end, -1);
-    final priorAtEnd = end < _attributes.length
-        ? Map<String, dynamic>.of(_attributes[end])
-        : const <String, dynamic>{};
-    while (_attributes.length < _text.length) {
-      _attributes.add(<String, dynamic>{});
-    }
-    var changed = false;
+
+    final startNodeIdx =
+        _nodeIndexAtVisibleOffset(index, afterClosingMarkers: false);
+    final endNodeIdx =
+        _nodeIndexAtVisibleOffset(index + count, afterClosingMarkers: false);
+
+    final activeAtStart = _activeAttributesBeforeNodeIndex(startNodeIdx);
+    final activeAtEnd = _activeAttributesBeforeNodeIndex(endNodeIdx);
+
+    // Check if anything actually changes.
+    var anyChange = false;
     for (var offset = index; offset < index + count; offset++) {
-      final current = _attributes[offset];
-      final next = Map<String, dynamic>.of(current);
+      final current = offset < _attributes.length
+          ? _attributes[offset]
+          : const <String, dynamic>{};
       for (final entry in attributes.entries) {
-        if (entry.value == null) {
-          next.remove(entry.key);
-        } else {
-          next[entry.key] = entry.value;
+        if (!_deepEquals(current[entry.key], entry.value)) {
+          anyChange = true;
+          break;
         }
       }
-      if (!_sameAttributes(current, next)) {
-        _attributes[offset] = next;
-        changed = true;
+      if (anyChange) break;
+    }
+    if (!anyChange) return;
+
+    final parent = _parentItemId ?? parentKey ?? '';
+
+    // Delete conflicting interior format markers for formatted keys so they
+    // don't override the newly applied format mid-range.
+    for (var i = startNodeIdx; i < endNodeIdx; i++) {
+      final node = _nodes[i];
+      if (node.deleted) continue;
+      final payload = node.payload;
+      if (payload is _FormatPayload && attributes.containsKey(payload.key)) {
+        node.deleted = true;
+        if (recordCausal && doc != null && node.id.client >= 0) {
+          doc!.store.deleteRange(node.id, 1);
+        }
       }
     }
-    if (!changed) return;
-    if (recordCausal && doc != null) {
-      final parent = _parentItemId ?? parentKey ?? '';
-      for (final entry in attributes.entries) {
-        doc!.recordStruct(
-            length: 1,
-            content: YFormatContent(entry.key, entry.value),
-            parent: parent,
-            origin: startOrigin,
-            rightOrigin: startRight);
-        doc!.recordStruct(
-            length: 1,
-            content: YFormatContent(entry.key, priorAtEnd[entry.key]),
-            parent: parent,
-            origin: endOrigin,
-            rightOrigin: endRight);
-      }
+
+    // Insert closing markers at endNodeIdx first (so startNodeIdx stays valid).
+    var endInsertIdx = endNodeIdx;
+    for (final entry in attributes.entries) {
+      final endValue = activeAtEnd[entry.key];
+      if (_deepEquals(endValue, entry.value)) continue;
+      final origin = endInsertIdx > 0 ? _nodes[endInsertIdx - 1].lastId : null;
+      final rightOrigin =
+          endInsertIdx < _nodes.length ? _nodes[endInsertIdx].id : null;
+      final id = (recordCausal
+              ? doc?.recordStruct(
+                  length: 1,
+                  content: YFormatContent(entry.key, endValue),
+                  parent: parent,
+                  origin: origin,
+                  rightOrigin: rightOrigin,
+                )
+              : null) ??
+          _nextLocalId(1);
+      _nodes.insert(
+        endInsertIdx,
+        _YataNode<_YTextNodePayload>(
+          id: id,
+          length: 1,
+          payload: _FormatPayload(entry.key, endValue),
+          origin: origin,
+          rightOrigin: rightOrigin,
+        ),
+      );
+      endInsertIdx++;
     }
-    _changed();
+
+    // Insert opening markers at startNodeIdx.
+    var startInsertIdx = startNodeIdx;
+    for (final entry in attributes.entries) {
+      if (_deepEquals(activeAtStart[entry.key], entry.value) &&
+          !attributes.containsKey(entry.key)) {
+        continue;
+      }
+      final origin =
+          startInsertIdx > 0 ? _nodes[startInsertIdx - 1].lastId : null;
+      final rightOrigin =
+          startInsertIdx < _nodes.length ? _nodes[startInsertIdx].id : null;
+      final id = (recordCausal
+              ? doc?.recordStruct(
+                  length: 1,
+                  content: YFormatContent(entry.key, entry.value),
+                  parent: parent,
+                  origin: origin,
+                  rightOrigin: rightOrigin,
+                )
+              : null) ??
+          _nextLocalId(1);
+      _nodes.insert(
+        startInsertIdx,
+        _YataNode<_YTextNodePayload>(
+          id: id,
+          length: 1,
+          payload: _FormatPayload(entry.key, entry.value),
+          origin: origin,
+          rightOrigin: rightOrigin,
+        ),
+      );
+      startInsertIdx++;
+    }
+
+    final before = List<Map<String, dynamic>>.of(_attributes);
+    _rebuildMaterialized();
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: const {},
+      delta: _attributeChangeDelta(before, index, index + count),
+    ));
   }
 
-  /// Applies a causal format marker received from a remote update. Yjs
-  /// represents formatting as zero-width marker items; without a full marker
-  /// interval index, the marker's effect is conservatively applied from its
-  /// causal boundary to the end of the current visible text.
+  /// Visible (non-embed-marker) attributes of the character at [index].
+  Map<String, dynamic> _visibleAttributesAt(int index) {
+    if (index < 0 || index >= _attributes.length) return {};
+    return {
+      for (final e in _attributes[index].entries)
+        if (e.key != _embedKey) e.key: e.value
+    };
+  }
+
+  /// Yjs-style format delta: retains over [from, to) carrying only the
+  /// attributes whose value changed between [before] and the current state
+  /// (`null` for removed keys). The text itself must be unchanged.
+  List<Map<String, dynamic>> _attributeChangeDelta(
+      List<Map<String, dynamic>> before, int from, int to) {
+    final ops = <Map<String, dynamic>>[];
+    void push(int n, Map<String, dynamic>? attrs) {
+      if (ops.isNotEmpty) {
+        final last = ops.last;
+        final lastAttrs = last['attributes'] as Map<String, dynamic>?;
+        if ((attrs == null && lastAttrs == null) ||
+            (attrs != null &&
+                lastAttrs != null &&
+                _deepEquals(attrs, lastAttrs))) {
+          last['retain'] = (last['retain'] as int) + n;
+          return;
+        }
+      }
+      ops.add({'retain': n, if (attrs != null) 'attributes': attrs});
+    }
+
+    if (from > 0) push(from, null);
+    for (var i = from; i < to && i < _attributes.length; i++) {
+      final old = i < before.length ? before[i] : const <String, dynamic>{};
+      final now = _attributes[i];
+      final changed = <String, dynamic>{};
+      for (final key in {...old.keys, ...now.keys}) {
+        if (key == _embedKey) continue;
+        if (!_deepEquals(old[key], now[key])) changed[key] = now[key];
+      }
+      push(1, changed.isEmpty ? null : changed);
+    }
+    while (ops.isNotEmpty && ops.last['attributes'] == null) {
+      ops.removeLast();
+    }
+    return ops;
+  }
+
+  /// Applies a causal format marker received from a remote update.
   void applyRemoteFormat(String key, dynamic value,
-      {YId? origin, YId? rightOrigin}) {
-    var index = 0;
-    if (origin != null) {
-      index = _positionAfterAnchor(origin);
-      // A deleted/compacted origin can no longer resolve locally. In that
-      // case the right anchor still identifies the same causal boundary.
-      if (index >= length && rightOrigin != null) {
-        index = _positionAtAnchor(rightOrigin);
-      }
-    } else if (rightOrigin != null) {
-      index = _positionAtAnchor(rightOrigin);
-    }
-    if (length == 0 || index >= length) {
-      _pendingRemoteFormatsBeforeText.add(
-          (key: key, value: value, origin: origin, rightOrigin: rightOrigin));
-      return;
-    }
-    if (value == null) {
-      final starts = _remoteFormatStarts[key];
-      if (starts != null && starts.isNotEmpty) {
-        // A normal closing marker changes the format from its boundary to the
-        // end of the visible sequence.  Keep the start only for pairing a
-        // close that arrived before its opening marker.
-        starts.removeLast();
-        if (starts.isEmpty) _remoteFormatStarts.remove(key);
-        if (index < length) {
-          format(index, length - index, {key: null}, recordCausal: false);
-        }
-      } else {
-        // The opening marker may arrive later.  Remember the causal end so
-        // that the eventual opening is limited to the intended interval.
-        _pendingRemoteFormatEnds
-            .putIfAbsent(key, () => [])
-            .add((origin: origin, rightOrigin: rightOrigin));
-      }
-      return;
-    }
-    final pendingEnds = _pendingRemoteFormatEnds[key];
-    if (pendingEnds != null && pendingEnds.isNotEmpty) {
-      final boundary = pendingEnds.removeAt(0);
-      if (pendingEnds.isEmpty) _pendingRemoteFormatEnds.remove(key);
-      final end = _remoteFormatBoundaryIndex(
-          origin: boundary.origin, rightOrigin: boundary.rightOrigin);
-      final boundedEnd = end < length ? end : length;
-      if (boundedEnd > index) {
-        format(index, boundedEnd - index, {key: value}, recordCausal: false);
-      }
-      return;
-    }
-    if (index >= length) return;
-    format(index, length - index, {key: value}, recordCausal: false);
-    _remoteFormatStarts.putIfAbsent(key, () => []).add(index);
-  }
-
-  int _remoteFormatBoundaryIndex({YId? origin, YId? rightOrigin}) {
-    if (origin != null) {
-      final after = _positionAfterAnchor(origin);
-      if (after < length || rightOrigin == null) return after;
-    }
-    if (rightOrigin != null) return _positionAtAnchor(rightOrigin);
-    return length;
-  }
-
-  int _positionAfterAnchor(YId anchor) {
-    final direct = _segments[anchor];
-    if (direct != null) return direct.start + 1;
-    for (final entry in _segments.entries) {
-      if (entry.key.client != anchor.client) continue;
-      final delta = anchor.clock - entry.key.clock;
-      if (delta >= 0 && delta < entry.value.length) {
-        return entry.value.start + delta + 1;
-      }
-    }
-    return length;
-  }
-
-  int _positionAtAnchor(YId anchor) {
-    final direct = _segments[anchor];
-    if (direct != null) return direct.start;
-    for (final entry in _segments.entries) {
-      if (entry.key.client != anchor.client) continue;
-      final delta = anchor.clock - entry.key.clock;
-      if (delta >= 0 && delta < entry.value.length) {
-        return entry.value.start + delta;
-      }
-    }
-    return length;
+      {YId? id, YId? origin, YId? rightOrigin}) {
+    final nodeId = id ?? _nextLocalId(1);
+    final preDeleted = _preTombstones.remove(nodeId);
+    final node = _YataNode<_YTextNodePayload>(
+      id: nodeId,
+      length: 1,
+      payload: _FormatPayload(key, value),
+      deleted: preDeleted,
+      origin: origin,
+      rightOrigin: rightOrigin,
+    );
+    final insertedAt = _integrateYata(_nodes, node, _sliceTextPayload);
+    if (insertedAt < 0) return;
+    final before = List<Map<String, dynamic>>.of(_attributes);
+    _rebuildMaterialized();
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: const {},
+      delta: _attributeChangeDelta(before, 0, _attributes.length),
+    ));
   }
 
   YId? relativeAnchor(int offset, int assoc) {
-    for (final entry in _segments.entries) {
-      final end = entry.value.start + entry.value.length;
-      if (offset < entry.value.start || offset > end) continue;
-      if (assoc < 0 && offset < end) {
-        return YId(
-            entry.key.client, entry.key.clock + (offset - entry.value.start));
+    var visible = 0;
+    for (final node in _nodes) {
+      final vLen = _visibleLength(node);
+      if (vLen == 0) continue;
+      final end = visible + vLen;
+      if (assoc < 0 && offset > visible && offset <= end) {
+        return YId(node.id.client, node.id.clock + (offset - visible - 1));
       }
-      if (assoc >= 0 && offset > entry.value.start) {
-        return YId(entry.key.client,
-            entry.key.clock + (offset - entry.value.start - 1));
+      if (assoc >= 0 && offset >= visible && offset < end) {
+        return YId(node.id.client, node.id.clock + (offset - visible));
       }
+      visible = end;
     }
     return null;
   }
 
-  int resolveAnchor(YId? id, int assoc, int fallback) {
+  int resolveAnchor(YId? id, int assoc, int fallback,
+      {bool followRedone = true}) {
     if (id == null) return fallback.clamp(0, length);
-    final segment = _segments[id];
-    if (segment != null) {
-      // A relative item always identifies one character, even when it is
-      // the first character of a multi-character segment. Positive
-      // association therefore advances by one UTF-16 unit, rather than
-      // jumping to the segment's end.
-      var value = assoc < 0 ? segment.start : segment.start + 1;
-      if (assoc >= 0 && segment.length > 1) {
-        // Concurrent inserts that materialize as a separate segment directly
-        // after the anchored character are part of the right-associated
-        // boundary. Do not jump across the remainder of the original
-        // segment, which would lose internal UTF-16 precision.
-        for (final entry in _segments.entries) {
-          if (entry.key == id || entry.value.start != value) continue;
-          if (_compareIds(entry.key, id) > 0) value += entry.value.length;
-        }
+    var targetId = id;
+    final redone = followRedone ? doc?.store.redone : null;
+    if (redone != null) {
+      final visited = <YId>{};
+      while (redone.containsKey(targetId) && visited.add(targetId)) {
+        targetId = redone[targetId]!;
       }
-      return value.clamp(0, length);
     }
-    final deleted = _deletedAnchorPositions[id];
-    if (deleted != null) return deleted.clamp(0, length);
-    for (final entry in _segments.entries) {
-      if (entry.key.client != id.client) continue;
-      final delta = id.clock - entry.key.clock;
-      if (delta < 0 || delta >= entry.value.length) continue;
-      final value =
-          assoc < 0 ? entry.value.start + delta : entry.value.start + delta + 1;
-      return value.clamp(0, length);
+    var visible = 0;
+    for (final node in _nodes) {
+      final vLen = _visibleLength(node);
+      if (node.id.client == targetId.client &&
+          targetId.clock >= node.id.clock &&
+          targetId.clock < node.id.clock + node.length) {
+        if (node.deleted || vLen == 0) {
+          return visible.clamp(0, length);
+        }
+        final delta = targetId.clock - node.id.clock;
+        final pos = assoc < 0 ? visible + delta + 1 : visible + delta;
+        return pos.clamp(0, length);
+      }
+      visible += vLen;
     }
-    // A deleted anchor resolves to the nearest surviving boundary. The
-    // fallback remains the original absolute offset when no causal fragment
-    // is available, matching Yjs' best-effort resolution contract.
     return fallback.clamp(0, length);
   }
 
@@ -873,155 +1780,242 @@ class YText extends YType {
   }
 
   void applyRemoteDeleteRange(YId id, int offset, int count) {
-    // YText implementation (the preceding YArray has the same method name).
-    final segment = _segments[id];
-    if (segment == null) {
-      for (var i = 0; i < count; i++) {
-        _tombstones.add(YId(id.client, id.clock + offset + i));
+    if (count <= 0) return;
+    var anyMissing = false;
+    for (var i = 0; i < count; i++) {
+      final target = YId(id.client, id.clock + offset + i);
+      if (_findNodeIndexContaining(_nodes, target) < 0) {
+        _preTombstones.add(target);
+        anyMissing = true;
       }
+    }
+    if (anyMissing &&
+        _findNodeIndexContaining(_nodes, YId(id.client, id.clock + offset)) <
+            0) {
       return;
     }
-    final take = count.clamp(0, segment.length - offset);
-    final start = segment.start + offset;
-    for (var i = 0; i < take; i++) {
-      _deletedAnchorPositions[YId(id.client, id.clock + offset + i)] = start;
-    }
-    _text = _text.replaceRange(start, start + take, '');
-    if (start + take <= _attributes.length) {
-      _attributes.removeRange(start, start + take);
-    }
-    final causal = _causal[id];
-    _segments.remove(id);
-    _causal.remove(id);
-    final leftLength = offset;
-    final rightLength = segment.length - offset - take;
-    if (leftLength > 0) {
-      _segments[id] = (start: segment.start, length: leftLength);
-      if (causal != null) _causal[id] = causal;
-    }
-    if (rightLength > 0) {
-      final rightId = YId(id.client, id.clock + offset + take);
-      _segments[rightId] = (start: segment.start + offset, length: rightLength);
-      if (causal != null) _causal[rightId] = causal;
-    }
-    _tombstones.add(id);
-    for (final entry in _segments.entries.toList()) {
-      if (entry.key != id && entry.value.start >= start + take) {
-        _segments[entry.key] =
-            (start: entry.value.start - take, length: entry.value.length);
-      }
-    }
-    _changed();
+    final oldLen = _text.length;
+    final visStart = _visibleOffsetOf(YId(id.client, id.clock + offset));
+    final changed =
+        _deleteYataRange(_nodes, id, offset, count, _sliceTextPayloadForDelete);
+    if (!changed) return;
+    final before = List<Map<String, dynamic>>.of(_attributes);
+    _rebuildMaterialized();
+    final removedCount = oldLen - _text.length;
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: const {},
+      // Deleting only format markers changes attributes, not the text.
+      delta: removedCount == 0
+          ? _attributeChangeDelta(before, 0, _attributes.length)
+          : [
+              if (visStart > 0) {'retain': visStart},
+              {'delete': removedCount},
+            ],
+    ));
   }
 
-  void insert(int index, String value, [Map<String, dynamic>? attrs]) {
+  void insert(int index, String value, [Map<String, Object?>? attrs]) {
     if (doc != null && !doc!.inTransaction) {
       doc!.transact(() => insert(index, value, attrs));
       return;
     }
     if (index < 0 || index > length) throw RangeError.index(index, this);
     if (value.isEmpty) return;
-    while (_attributes.length < _text.length) {
-      _attributes.add(<String, dynamic>{});
-    }
-    YId? origin;
-    YId? rightOrigin;
-    for (final entry in _segments.entries) {
-      if (entry.value.start + entry.value.length == index) origin = entry.key;
-      if (entry.value.start == index) rightOrigin = entry.key;
-    }
-    _text = _text.substring(0, index) + value + _text.substring(index);
-    _attributes.insertAll(
-        index,
-        List<Map<String, dynamic>>.generate(
-            value.length, (_) => Map<String, dynamic>.of(attrs ?? const {})));
-    for (final entry in _segments.entries.toList()) {
-      if (entry.value.start >= index) {
-        _segments[entry.key] = (
-          start: entry.value.start + value.length,
-          length: entry.value.length
-        );
-      }
-    }
-    final id = doc?.recordStruct(
-        length: value.length,
-        content: value,
-        parent: _parentItemId ?? parentKey ?? '',
-        origin: origin,
-        rightOrigin: rightOrigin);
-    if (id != null) {
-      _segments[id] = (start: index, length: value.length);
-      _causal[id] = (origin: origin, rightOrigin: rightOrigin);
-    }
-    _changed();
+    _insertContent(index, value, value, attrs);
   }
 
-  /// Applies a remote ContentString item at its causal position.
-  void applyRemote(String value, {YId? id, YId? origin, YId? rightOrigin}) {
-    if (id != null &&
-        (_segments.containsKey(id) ||
-            _hasTombstone(_tombstones, id, value.length))) {
+  void _insertContent(
+      int index, String value, Object content, Map<String, Object?>? attrs,
+      {Object? embed}) {
+    if (index < 0 || index > length) throw RangeError.index(index, this);
+
+    final insertNodeIdx =
+        _nodeIndexAtVisibleOffset(index, afterClosingMarkers: index > 0);
+    final activeAtInsert = _activeAttributesBeforeNodeIndex(insertNodeIdx);
+    final parent = _parentItemId ?? parentKey ?? '';
+
+    var cursor = insertNodeIdx;
+    final closingMarkers = <MapEntry<String, dynamic>>[];
+
+    // Emit opening format markers for any requested attributes that differ
+    // from the active attributes at the insertion point. Explicit attributes
+    // are exact (Yjs `insertText`): inherited keys not listed are negated.
+    if (attrs != null) {
+      final effective = <String, Object?>{
+        for (final key in activeAtInsert.keys)
+          if (!attrs.containsKey(key)) key: null,
+        ...attrs,
+      };
+      for (final entry in effective.entries) {
+        final prevVal = activeAtInsert[entry.key];
+        if (_deepEquals(prevVal, entry.value)) continue;
+        final mOrigin = cursor > 0 ? _nodes[cursor - 1].lastId : null;
+        final mRight = cursor < _nodes.length ? _nodes[cursor].id : null;
+        final mId = doc?.recordStruct(
+              length: 1,
+              content: YFormatContent(entry.key, entry.value),
+              parent: parent,
+              origin: mOrigin,
+              rightOrigin: mRight,
+            ) ??
+            _nextLocalId(1);
+        _nodes.insert(
+          cursor,
+          _YataNode<_YTextNodePayload>(
+            id: mId,
+            length: 1,
+            payload: _FormatPayload(entry.key, entry.value),
+            origin: mOrigin,
+            rightOrigin: mRight,
+          ),
+        );
+        cursor++;
+        closingMarkers.add(MapEntry(entry.key, prevVal));
+      }
+    }
+
+    final origin = cursor > 0 ? _nodes[cursor - 1].lastId : null;
+    final rightOrigin = cursor < _nodes.length ? _nodes[cursor].id : null;
+
+    if (embed is YType && doc != null) {
+      embed.integrate(doc!, this, null);
+    }
+
+    final id = doc?.recordStruct(
+          length: value.length,
+          content: content,
+          parent: parent,
+          origin: origin,
+          rightOrigin: rightOrigin,
+        ) ??
+        _nextLocalId(value.length);
+
+    final payload = (content is YEmbedContent || content is YTypeContent)
+        ? _EmbedPayload(embed)
+        : _TextRunPayload(value);
+
+    _nodes.insert(
+      cursor,
+      _YataNode<_YTextNodePayload>(
+        id: id,
+        length: value.length,
+        payload: payload,
+        origin: origin,
+        rightOrigin: rightOrigin,
+      ),
+    );
+    cursor++;
+
+    if (doc != null && embed is YType) {
+      embed.emitInitialStructs(id);
+    }
+
+    // Emit closing format markers after the inserted item to restore prior
+    // attributes for subsequent text.
+    for (final entry in closingMarkers) {
+      final mOrigin = cursor > 0 ? _nodes[cursor - 1].lastId : null;
+      final mRight = cursor < _nodes.length ? _nodes[cursor].id : null;
+      final mId = doc?.recordStruct(
+            length: 1,
+            content: YFormatContent(entry.key, entry.value),
+            parent: parent,
+            origin: mOrigin,
+            rightOrigin: mRight,
+          ) ??
+          _nextLocalId(1);
+      _nodes.insert(
+        cursor,
+        _YataNode<_YTextNodePayload>(
+          id: mId,
+          length: 1,
+          payload: _FormatPayload(entry.key, entry.value),
+          origin: mOrigin,
+          rightOrigin: mRight,
+        ),
+      );
+      cursor++;
+    }
+
+    _rebuildMaterialized();
+
+    final insertAttrs = _visibleAttributesAt(index);
+    final insertOp = <String, dynamic>{
+      'insert': payload is _EmbedPayload ? payload.embed : value,
+      if (insertAttrs.isNotEmpty) 'attributes': insertAttrs,
+    };
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: const {},
+      delta: [
+        if (index > 0) {'retain': index},
+        insertOp,
+      ],
+    ));
+  }
+
+  /// Applies a remote ContentString, ContentEmbed, or nested ContentType item
+  /// at its causal YATA position.
+  void applyRemote(String value,
+      {YId? id,
+      YId? origin,
+      YId? rightOrigin,
+      bool isEmbed = false,
+      Object? embed}) {
+    if (value.isEmpty) return;
+    final nodeId = id ?? _nextLocalId(value.length);
+    if (_nodes.any((n) => n.id == nodeId) ||
+        _preTombstones.contains(nodeId) ||
+        _isRangeCovered(_nodes, nodeId, value.length)) {
       return;
     }
-    while (_attributes.length < _text.length) {
-      _attributes.add(<String, dynamic>{});
-    }
-    var index = _text.length;
-    if (origin != null) {
-      final segment = _segments[origin];
-      if (segment != null) index = segment.start + segment.length;
-    } else if (rightOrigin != null) {
-      index = _segments[rightOrigin]?.start ?? index;
-    }
-    if (id != null) {
-      final concurrent = _causal.entries
-          .where((entry) =>
-              entry.value.origin == origin &&
-              entry.value.rightOrigin == rightOrigin)
-          .toList()
-        ..sort((a, b) => _compareIds(a.key, b.key));
-      for (final entry in concurrent) {
-        final segment = _segments[entry.key]!;
-        if (_compareIds(entry.key, id) < 0) {
-          final end = segment.start + segment.length;
-          if (end > index) index = end;
-        } else if (_compareIds(entry.key, id) > 0 && segment.start < index) {
-          index = segment.start;
-          break;
-        }
+
+    final payload = isEmbed ? _EmbedPayload(embed) : _TextRunPayload(value);
+    final node = _YataNode<_YTextNodePayload>(
+      id: nodeId,
+      length: value.length,
+      payload: payload,
+      origin: origin,
+      rightOrigin: rightOrigin,
+    );
+    final insertedAt = _integrateYata(_nodes, node, _sliceTextPayload);
+    if (insertedAt < 0) return;
+
+    for (var i = 0; i < value.length; i++) {
+      final charId = YId(nodeId.client, nodeId.clock + i);
+      if (_preTombstones.remove(charId)) {
+        _deleteYataRange(_nodes, charId, 0, 1, _sliceTextPayloadForDelete);
       }
     }
-    _text = _text.substring(0, index) + value + _text.substring(index);
-    _attributes.insertAll(
-        index, List<Map<String, dynamic>>.generate(value.length, (_) => {}));
-    for (final entry in _segments.entries.toList()) {
-      if (entry.value.start >= index) {
-        _segments[entry.key] = (
-          start: entry.value.start + value.length,
-          length: entry.value.length
-        );
-      }
+
+    if (isEmbed && embed is YType && doc != null) {
+      embed.integrate(doc!, this, null);
     }
-    if (id != null) {
-      _segments[id] = (start: index, length: value.length);
-      _causal[id] = (origin: origin, rightOrigin: rightOrigin);
-      _tombstones.remove(id);
+
+    final oldLen = _text.length;
+    _rebuildMaterialized();
+    final addedLen = _text.length - oldLen;
+    if (addedLen > 0) {
+      final visStart = _visibleOffsetOf(nodeId);
+      final insertAttrs = _visibleAttributesAt(visStart);
+      final insertOp = <String, dynamic>{
+        'insert': isEmbed
+            ? embed
+            : _text.substring(
+                visStart.clamp(0, _text.length),
+                (visStart + addedLen).clamp(0, _text.length),
+              ),
+        if (insertAttrs.isNotEmpty) 'attributes': insertAttrs,
+      };
+      _emitEvent(YEvent(
+        target: this,
+        keysChanged: const {},
+        delta: [
+          if (visStart > 0) {'retain': visStart},
+          insertOp,
+        ],
+      ));
     }
-    if (_pendingRemoteFormatsBeforeText.isNotEmpty) {
-      final pending = List<
-          ({
-            String key,
-            dynamic value,
-            YId? origin,
-            YId? rightOrigin,
-          })>.of(_pendingRemoteFormatsBeforeText);
-      _pendingRemoteFormatsBeforeText.clear();
-      for (final marker in pending) {
-        applyRemoteFormat(marker.key, marker.value,
-            origin: marker.origin, rightOrigin: marker.rightOrigin);
-      }
-    }
-    _changed();
   }
 
   void delete(int index, int count) {
@@ -1032,51 +2026,157 @@ class YText extends YType {
     if (index < 0 || count < 0 || index + count > length) {
       throw RangeError('Invalid text delete range');
     }
+    if (count == 0) return;
+
+    // Remember where the deleted range starts so the formatting gap can be
+    // cleaned up afterwards (Yjs `deleteText` -> `cleanupFormattingGap`).
+    final gapStartIdx = _nodeIndexAtVisibleOffset(index,
+        afterClosingMarkers: false, slicer: _sliceTextPayloadForDelete);
+    final gapStartAttributes = _activeAttributesBeforeNodeIndex(gapStartIdx);
+
     final end = index + count;
-    for (final entry in _segments.entries.toList()) {
-      final segmentStart = entry.value.start;
-      final segmentEnd = segmentStart + entry.value.length;
-      final overlapStart = index > segmentStart ? index : segmentStart;
-      final overlapEnd = end < segmentEnd ? end : segmentEnd;
-      if (overlapStart < overlapEnd) {
-        final deleteId = YId(
-            entry.key.client, entry.key.clock + overlapStart - segmentStart);
-        doc?.store.deleteRange(deleteId, overlapEnd - overlapStart);
-        final causal = _causal[entry.key];
-        for (var clock = overlapStart; clock < overlapEnd; clock++) {
-          _deletedAnchorPositions[YId(
-                  entry.key.client, entry.key.clock + clock - segmentStart)] =
-              overlapStart;
+    var visible = 0;
+    var i = 0;
+    while (i < _nodes.length && visible < end) {
+      final node = _nodes[i];
+      final vLen = _visibleLength(node);
+      if (vLen == 0) {
+        i++;
+        continue;
+      }
+      final nodeStart = visible;
+      final nodeEnd = visible + vLen;
+      if (nodeEnd <= index) {
+        visible = nodeEnd;
+        i++;
+        continue;
+      }
+      final overlapStart = index > nodeStart ? index : nodeStart;
+      final overlapEnd = end < nodeEnd ? end : nodeEnd;
+      if (overlapStart > nodeStart) {
+        _splitNodeAt(
+            _nodes, i, overlapStart - nodeStart, _sliceTextPayloadForDelete);
+        visible = overlapStart;
+        i++;
+        continue;
+      }
+      final take = overlapEnd - overlapStart;
+      if (take < node.length) {
+        _splitNodeAt(_nodes, i, take, _sliceTextPayloadForDelete);
+      }
+      final target = _nodes[i];
+      target.deleted = true;
+      if (target.payload case _EmbedPayload(:final embed)) {
+        if (embed is YType && identical(embed.parent, this)) {
+          embed._parent = null;
         }
-        _segments.remove(entry.key);
-        _causal.remove(entry.key);
-        final leftLength = overlapStart - segmentStart;
-        final rightLength = segmentEnd - overlapEnd;
-        if (leftLength > 0) {
-          _segments[entry.key] = (start: segmentStart, length: leftLength);
-          if (causal != null) _causal[entry.key] = causal;
+      }
+      if (doc != null && target.id.client >= 0) {
+        doc!.store.deleteRange(target.id, target.length);
+      }
+      visible = overlapEnd;
+      i++;
+    }
+    _cleanupFormattingGap(gapStartIdx, gapStartAttributes);
+
+    _rebuildMaterialized();
+    _emitEvent(YEvent(
+      target: this,
+      keysChanged: const {},
+      delta: [
+        if (index > 0) {'retain': index},
+        {'delete': count},
+      ],
+    ));
+  }
+
+  /// Port of Yjs `cleanupFormattingGap`: in the run of format markers and
+  /// deleted content starting at [startIdx], deletes every marker that is
+  /// overwritten later in the run or that re-applies the value already
+  /// active at the start of the run.
+  void _cleanupFormattingGap(
+      int startIdx, Map<String, dynamic> startAttributes) {
+    var endIdx = startIdx;
+    final endFormats = <String, _YataNode<_YTextNodePayload>>{};
+    while (endIdx < _nodes.length) {
+      final node = _nodes[endIdx];
+      if (!node.deleted && _visibleLength(node) > 0) break;
+      if (!node.deleted && node.payload is _FormatPayload) {
+        endFormats[(node.payload as _FormatPayload).key] = node;
+      }
+      endIdx++;
+    }
+    for (var i = startIdx; i < endIdx; i++) {
+      final node = _nodes[i];
+      final payload = node.payload;
+      if (node.deleted || payload is! _FormatPayload) continue;
+      if (!identical(endFormats[payload.key], node) ||
+          _deepEquals(startAttributes[payload.key], payload.value)) {
+        node.deleted = true;
+        if (doc != null && node.id.client >= 0) {
+          doc!.store.deleteRange(node.id, 1);
         }
-        if (rightLength > 0) {
-          final rightId = YId(
-              entry.key.client, entry.key.clock + (overlapEnd - segmentStart));
-          _segments[rightId] = (
-            start: segmentStart + leftLength,
-            length: rightLength,
-          );
-          if (causal != null) _causal[rightId] = causal;
-        }
-        _tombstones.add(entry.key);
       }
     }
-    _text = _text.replaceRange(index, end, '');
-    if (end <= _attributes.length) _attributes.removeRange(index, end);
-    for (final entry in _segments.entries.toList()) {
-      if (entry.value.start >= end) {
-        _segments[entry.key] =
-            (start: entry.value.start - count, length: entry.value.length);
+  }
+
+  int _visibleOffsetOf(YId id) {
+    var visible = 0;
+    for (final node in _nodes) {
+      final vLen = _visibleLength(node);
+      if (node.id.client == id.client &&
+          id.clock >= node.id.clock &&
+          id.clock < node.id.clock + node.length) {
+        if (vLen > 0) visible += id.clock - node.id.clock;
+        return visible;
+      }
+      visible += vLen;
+    }
+    return visible;
+  }
+
+  void _rebuildMaterialized() {
+    final buffer = StringBuffer();
+    _attributes.clear();
+    final active = <String, dynamic>{};
+    for (final node in _nodes) {
+      if (node.deleted) continue;
+      final payload = node.payload;
+      if (payload is _FormatPayload) {
+        if (payload.value == null) {
+          active.remove(payload.key);
+        } else {
+          active[payload.key] = payload.value;
+        }
+      } else if (payload is _TextRunPayload) {
+        buffer.write(payload.text);
+        for (var i = 0; i < payload.text.length; i++) {
+          _attributes.add(Map<String, dynamic>.of(active));
+        }
+      } else if (payload is _EmbedPayload) {
+        buffer.write(_embedChar);
+        _attributes.add({
+          ...active,
+          _embedKey: payload.embed,
+        });
       }
     }
-    if (count > 0) _changed();
+    _text = buffer.toString();
+  }
+
+  @override
+  YText clone() {
+    final copy = YText();
+    final delta = toDelta().map((op) {
+      final ins = op['insert'];
+      return <String, Object?>{
+        'insert': ins is YType ? ins.clone() : _cloneValue(ins),
+        if (op.containsKey('attributes'))
+          'attributes': Map<String, Object?>.from(op['attributes'] as Map),
+      };
+    }).toList(growable: false);
+    copy.applyDelta(delta);
+    return copy;
   }
 
   @override
@@ -1089,78 +2189,55 @@ class YText extends YType {
       ..clear()
       ..addAll(List<Map<String, dynamic>>.generate(
           value.length, (_) => <String, dynamic>{}));
-    _segments.clear();
-    _causal.clear();
-    _tombstones.clear();
-    _deletedAnchorPositions.clear();
+    _nodes.clear();
+    _preTombstones.clear();
   }
 
-  /// Rebuilds the causal segment index after a snapshot-based history
-  /// restore. Materialized JSON alone cannot retain relative-position item
-  /// identities, so visible text structs are indexed again in store order.
+  /// Rebuilds the causal YATA node index from the document's struct store.
   void rebuildIndexes(YStructStore store) {
     final expectedParent = _parentItemId ?? parentKey ?? '';
-    _segments.clear();
-    _causal.clear();
-    _tombstones.clear();
-    _deletedAnchorPositions.clear();
-    _attributes
-      ..clear()
-      ..addAll(List<Map<String, dynamic>>.generate(
-          _text.length, (_) => <String, dynamic>{}));
-    var offset = 0;
+    _nodes.clear();
+    _preTombstones.clear();
+    final items = <YItem>[];
     for (final structs in store.clients.values) {
       for (final struct in structs) {
-        if (struct is! YItem) {
-          continue;
-        }
-        if (struct.content is YFormatContent &&
-            struct.parent == expectedParent) {
-          continue;
-        }
-        if (struct.content is! String) continue;
-        if (struct.parent != (parentKey ?? '')) continue;
-        final value = struct.content as String;
-        if (struct.deleted) {
-          for (var i = 0; i < struct.length; i++) {
-            _deletedAnchorPositions[
-                YId(struct.id.client, struct.id.clock + i)] = offset;
-          }
-          continue;
-        }
-        _segments[struct.id] = (start: offset, length: value.length);
-        _causal[struct.id] =
-            (origin: struct.origin, rightOrigin: struct.rightOrigin);
-        offset += value.length;
-      }
-    }
-    final markers = <YItem>[];
-    for (final structs in store.clients.values) {
-      for (final struct in structs) {
-        if (struct is YItem &&
-            struct.content is YFormatContent &&
-            struct.parent == expectedParent) {
-          markers.add(struct);
+        if (struct is! YItem) continue;
+        if (struct.parent != expectedParent) continue;
+        if (struct.content is String ||
+            struct.content is YEmbedContent ||
+            struct.content is YFormatContent ||
+            struct.content is YTypeContent) {
+          items.add(struct);
         }
       }
     }
-    markers.sort((a, b) => _compareIds(a.id, b.id));
-    for (final marker in markers) {
-      final format = marker.content as YFormatContent;
-      var start =
-          marker.origin == null ? 0 : _positionAfterAnchor(marker.origin!);
-      if (start >= _text.length && marker.rightOrigin != null) {
-        start = _positionAtAnchor(marker.rightOrigin!);
+    items.sort((a, b) => _compareIds(a.id, b.id));
+    for (final item in items) {
+      final content = item.content;
+      final _YTextNodePayload payload;
+      if (content is String) {
+        payload = _TextRunPayload(content);
+      } else if (content is YEmbedContent) {
+        payload = _EmbedPayload(content.value);
+      } else if (content is YFormatContent) {
+        payload = _FormatPayload(content.key, content.value);
+      } else {
+        continue;
       }
-      if (start >= _text.length) continue;
-      for (var i = start; i < _attributes.length; i++) {
-        if (format.value == null) {
-          _attributes[i].remove(format.key);
-        } else {
-          _attributes[i][format.key] = format.value;
-        }
-      }
+      _integrateYata(
+        _nodes,
+        _YataNode<_YTextNodePayload>(
+          id: item.id,
+          length: item.length,
+          payload: payload,
+          deleted: item.deleted,
+          origin: item.origin,
+          rightOrigin: item.rightOrigin,
+        ),
+        _sliceTextPayload,
+      );
     }
+    _rebuildMaterialized();
   }
 
   @override
@@ -1180,21 +2257,54 @@ void _assertValue(dynamic value) {
   }
 }
 
-dynamic _jsonValue(dynamic value) => value is YType ? value.toJson() : value;
+dynamic _cloneValue(dynamic value) {
+  if (value is YType) return value.clone();
+  if (value is Map) {
+    return {
+      for (final entry in value.entries) entry.key: _cloneValue(entry.value),
+    };
+  }
+  if (value is List) return value.map(_cloneValue).toList(growable: false);
+  return value;
+}
+
+dynamic _jsonValue(dynamic value) {
+  if (value is YType) return value.toJson();
+  if (value is YDoc) return value.guid;
+  return value;
+}
+
+/// Structural equality for attribute values (JSON-like maps / lists), like
+/// Yjs `equalAttrs` / lib0 `equalityDeep`.
+bool _deepEquals(dynamic a, dynamic b) {
+  if (identical(a, b)) return true;
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (!b.containsKey(entry.key) ||
+          !_deepEquals(entry.value, b[entry.key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_deepEquals(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
 
 bool _sameAttributes(Map<String, dynamic> left, Map<String, dynamic> right) {
   if (left.length != right.length) return false;
   for (final entry in left.entries) {
-    if (!right.containsKey(entry.key) || right[entry.key] != entry.value) {
+    if (!right.containsKey(entry.key) ||
+        !_deepEquals(right[entry.key], entry.value)) {
       return false;
     }
   }
   return true;
-}
-
-bool _hasTombstone(Set<YId> tombstones, YId id, int length) {
-  for (var i = 0; i < length; i++) {
-    if (tombstones.contains(YId(id.client, id.clock + i))) return true;
-  }
-  return false;
 }

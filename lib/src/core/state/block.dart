@@ -5,6 +5,7 @@ library;
 
 import 'attrs.dart';
 import 'block_id.dart';
+import 'break_tags.dart';
 import 'inline_content.dart';
 
 /// A single block in the document tree.
@@ -27,6 +28,8 @@ class Block {
   final BlockId? firstChildId;
   final BlockId? lastChildId;
   final InlineContent? inlineContent;
+  final BreakSuggestion? breakSuggestion;
+  final ReadonlyAttrs? markAttrs;
 
   const Block({
     required this.id,
@@ -38,6 +41,8 @@ class Block {
     this.firstChildId,
     this.lastChildId,
     this.inlineContent,
+    this.breakSuggestion,
+    this.markAttrs,
   });
 
   /// Whether this block is a container (has children, no inline content).
@@ -57,6 +62,8 @@ class Block {
     BlockId? Function()? firstChildId,
     BlockId? Function()? lastChildId,
     InlineContent? Function()? inlineContent,
+    BreakSuggestion? Function()? breakSuggestion,
+    ReadonlyAttrs? Function()? markAttrs,
   }) {
     return Block(
       id: id ?? this.id,
@@ -71,6 +78,9 @@ class Block {
       lastChildId: lastChildId != null ? lastChildId() : this.lastChildId,
       inlineContent:
           inlineContent != null ? inlineContent() : this.inlineContent,
+      breakSuggestion:
+          breakSuggestion != null ? breakSuggestion() : this.breakSuggestion,
+      markAttrs: markAttrs != null ? markAttrs() : this.markAttrs,
     );
   }
 

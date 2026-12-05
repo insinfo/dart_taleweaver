@@ -1,6 +1,8 @@
-import type { EditorState, EditorConfig } from "../editor-state";
+import type { Editor } from "../editor";
+import type { Edit } from "../edit";
 import type { ReadonlyAttrs } from "../../state";
-import { insertAtomicBlockAfterFocus } from "./atomic-edits";
+import { insertAtomicBlockAfterFocus } from "./helpers/insert-atomic-block-after-focus";
+import type { ActionOf } from "../editor-action";
 
 /**
  * INSERT_IMAGE — insert an image (Google Docs Insert ▸ Image) as a block-level
@@ -14,12 +16,9 @@ import { insertAtomicBlockAfterFocus } from "./atomic-edits";
  * the loaded image's natural size is supplied browser-side by the ImageCache).
  */
 export function handleInsertImage(
-  editor: EditorState,
-  src: string,
-  width: number | undefined,
-  height: number | undefined,
-  config: EditorConfig,
-): EditorState {
+  editor: Editor,
+  { src, width, height }: ActionOf<"INSERT_IMAGE">,
+): Edit | null {
   // Only set width/height when provided, so an omitted dimension stays "auto"
   // (intrinsic) rather than being pinned to a value.
   const imageAttrs: ReadonlyAttrs = {
@@ -28,7 +27,7 @@ export function handleInsertImage(
     ...(height !== undefined ? { height } : {}),
   };
 
-  return insertAtomicBlockAfterFocus(editor, config, {
+  return insertAtomicBlockAfterFocus(editor, {
     type: "image",
     attrs: imageAttrs,
   });

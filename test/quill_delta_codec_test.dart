@@ -1,4 +1,4 @@
-import 'package:taleweaver/taleweaver.dart';
+import 'package:taleweaver/taleweaver_core.dart';
 import 'package:test/test.dart';
 
 void main() {

@@ -27,7 +27,9 @@ List<String> tokenize(String text, WhiteSpace whiteSpace) {
     case WhiteSpace.preWrap:
     case WhiteSpace.breakSpaces:
       final result = <String>[];
-      for (final line in _splitRawLines(text, mandatory)) {
+      final segments = _splitRawLines(text, mandatory);
+      for (var i = 0; i < segments.length; i++) {
+        final line = segments[i];
         var word = '';
         for (final rune in line.runes) {
           final char = String.fromCharCode(rune);
@@ -42,7 +44,7 @@ List<String> tokenize(String text, WhiteSpace whiteSpace) {
           }
         }
         if (word.isNotEmpty) result.add(word);
-        if (line != _splitRawLines(text, mandatory).last) result.add(lineBreak);
+        if (i < segments.length - 1) result.add(lineBreak);
       }
       return result;
     case WhiteSpace.preLine:

@@ -16,23 +16,23 @@
  *  - suggestion highlight paints UNDER the comment highlight when both present.
  *  - incremental clear erases the OLD band (addSuggestionHighlightDirty).
  */
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, afterEach } from "vitest";
 import {
   paintCanvas,
   paintPage,
   createPaintCache,
-  SUGGESTION_HIGHLIGHT_FILL,
-  ACTIVE_SUGGESTION_HIGHLIGHT_FILL,
-  COMMENT_HIGHLIGHT_FILL,
   createEditorController,
-  type SuggestionHighlightRect,
 } from "./index";
 import * as core from "@taleweaver/core";
 import * as printPkg from "./index";
+import { commentBand, suggestionBand, type TestBand } from "./test-utils/highlight-bands";
+import { finalSection } from "./test-utils/final-section"; // body blocks live in the final section
+
+const { SUGGESTION_HIGHLIGHT_FILL, ACTIVE_SUGGESTION_HIGHLIGHT_FILL, COMMENT_HIGHLIGHT_FILL } = core;
 
 type Op =
   | { kind: "fillRect"; x: number; y: number; w: number; h: number; fillStyle: string }
-  | { kind: "fillText"; text: string; x: number; y: number; fillStyle: string }
+  | { kind: "fillText"; text: string; x: number; y: number; fillStyle: string; font: string }
   | { kind: "clearRect"; x: number; y: number; w: number; h: number };
 
 interface SpyCtx extends CanvasRenderingContext2D {
@@ -53,8 +53,8 @@ function createSpyCtx(): SpyCtx {
     fillRect(this: { fillStyle: string }, x: number, y: number, w: number, h: number) {
       ops.push({ kind: "fillRect", x, y, w, h, fillStyle: this.fillStyle });
     },
-    fillText(this: { fillStyle: string }, text: string, x: number, y: number) {
-      ops.push({ kind: "fillText", text, x, y, fillStyle: this.fillStyle });
+    fillText(this: { fillStyle: string; font: string }, text: string, x: number, y: number) {
+      ops.push({ kind: "fillText", text, x, y, fillStyle: this.fillStyle, font: this.font });
     },
     measureText: (t: string) => ({ width: t.length * 8 } as TextMetrics),
     setTransform() {
@@ -83,16 +83,16 @@ const suggestingConfig: core.EditorConfig = {
 };
 
 /** The first body paragraph id under the document root. */
-function bodyParaId(editor: core.EditorState): core.BlockId {
-  const root = core.getBlock(editor.state, editor.state.rootId);
+function bodyParaId(editor: core.Editor): core.BlockId {
+  const root = finalSection(editor.document);
   const id = root?.firstChildId;
   if (id === undefined || id === null) throw new Error("no paragraph block");
   return id;
 }
 
 /** The number of inline offsets in `paraId` (its content length). */
-function paraLength(editor: core.EditorState, paraId: core.BlockId): number {
-  const content = core.getBlock(editor.state, paraId)?.inlineContent ?? null;
+function paraLength(editor: core.Editor, paraId: core.BlockId): number {
+  const content = core.getBlock(editor.document, paraId)?.inlineContent ?? null;
   return content === null ? 0 : core.inlineContentLength(content);
 }
 
@@ -101,11 +101,11 @@ function paraLength(editor: core.EditorState, paraId: core.BlockId): number {
  * ONE insertion suggestion that tags the whole inserted run. Returns the editor and
  * the minted suggestion's (branded) id (a live, non-empty range).
  */
-function seededSuggestion(text: string): { editor: core.EditorState; suggestionId: core.SuggestionId } {
-  let editor = core.createInitialEditorState(suggestingConfig);
-  editor = core.reduceEditor(editor, { type: "INSERT_TEXT", text }, suggestingConfig);
-  const suggestions = core.getSuggestions(editor.state);
-  const live = suggestions.find((s) => !s.orphaned);
+function seededSuggestion(text: string): { editor: core.Editor; suggestionId: core.SuggestionId } {
+  let editor = core.createEditor(suggestingConfig);
+  editor.dispatch({ type: "INSERT_TEXT", text });
+  const suggestions = core.getSuggestions(editor.document);
+  const live = suggestions[0];
   if (live === undefined) throw new Error("no live suggestion minted");
   return { editor, suggestionId: live.id };
 }
@@ -160,11 +160,10 @@ describe("controller setSuggestionHighlights / clearSuggestionHighlights (change
   it("setSuggestionHighlights([{ active:false }]) over a live suggestion → inactive bands painted", () => {
     const { editor, suggestionId } = seededSuggestion("hello world foo");
     // The suggestion is live (its tagged run survives).
-    expect(core.resolveSuggestionRange(editor.state, suggestionId)).not.toBeNull();
+    expect(core.resolveSuggestionRange(editor.document, suggestionId)).not.toBeNull();
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(editor);
+    const controller = createEditorController(container, { measurer, editor });
 
     controller.setSuggestionHighlights([{ suggestionId, active: false }]);
     const { inactive, active } = suggestionOps(lastCtx());
@@ -179,32 +178,25 @@ describe("controller setSuggestionHighlights / clearSuggestionHighlights (change
     // suggesting-mode insertions breaks run-adjacency so they don't coalesce into a
     // single tracked change → two distinct ids, each with its own live range.
     const directConfig = { ...suggestingConfig, suggestingAuthor: null };
-    let editor = core.createInitialEditorState(suggestingConfig);
-    editor = core.reduceEditor(editor, { type: "INSERT_TEXT", text: "hello" }, suggestingConfig);
+    let editor = core.createEditor(suggestingConfig);
+    editor.dispatch({ type: "INSERT_TEXT", text: "hello" });
     const paraId = bodyParaId(editor);
     const sep = paraLength(editor, paraId);
-    editor = core.reduceEditor(
-      editor,
-      { type: "SET_SELECTION", selection: core.createSpan(core.createPosition(paraId, sep), core.createPosition(paraId, sep)) },
-      directConfig,
-    );
+    editor.setConfig(directConfig);
+    editor.dispatch({ type: "SET_SELECTION", selection: core.createSpan(core.createPosition(paraId, sep), core.createPosition(paraId, sep)) });
     // Direct (untracked) separator splits the two suggestion runs.
-    editor = core.reduceEditor(editor, { type: "INSERT_TEXT", text: " sep " }, directConfig);
+    editor.dispatch({ type: "INSERT_TEXT", text: " sep " });
     const end = paraLength(editor, paraId);
-    editor = core.reduceEditor(
-      editor,
-      { type: "SET_SELECTION", selection: core.createSpan(core.createPosition(paraId, end), core.createPosition(paraId, end)) },
-      suggestingConfig,
-    );
-    editor = core.reduceEditor(editor, { type: "INSERT_TEXT", text: "world" }, suggestingConfig);
-    const suggestions = core.getSuggestions(editor.state).filter((s) => !s.orphaned);
+    editor.setConfig(suggestingConfig);
+    editor.dispatch({ type: "SET_SELECTION", selection: core.createSpan(core.createPosition(paraId, end), core.createPosition(paraId, end)) });
+    editor.dispatch({ type: "INSERT_TEXT", text: "world" });
+    const suggestions = core.getSuggestions(editor.document);
     expect(suggestions.length).toBeGreaterThanOrEqual(2);
     const [s1, s2] = suggestions;
     if (s1 === undefined || s2 === undefined) throw new Error("expected two suggestions");
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(editor);
+    const controller = createEditorController(container, { measurer, editor });
 
     controller.setSuggestionHighlights([
       { suggestionId: s1.id, active: false },
@@ -217,29 +209,106 @@ describe("controller setSuggestionHighlights / clearSuggestionHighlights (change
     controller.destroy();
   });
 
+  it("stacked formatting suggestions: composite preview glyphs + one band per suggestion; accept / undo of one keeps the other", () => {
+    const base = { ...suggestingConfig, suggestingAuthor: null };
+    const alice = { ...suggestingConfig, suggestingAuthor: "alice", now: () => 1 };
+    const bob = { ...suggestingConfig, suggestingAuthor: "bob", now: () => 2 };
+    let editor = core.createEditor(base);
+    editor.dispatch({ type: "INSERT_TEXT", text: "abcdefgh" });
+    const paraId = bodyParaId(editor);
+    const select = (a: number, b: number): core.EditorAction => ({
+      type: "SET_SELECTION",
+      selection: core.createSpan(core.createPosition(paraId, a), core.createPosition(paraId, b)),
+    });
+    editor.setConfig(alice);
+    editor.dispatch(select(0, 4));
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    editor.setConfig(bob);
+    editor.dispatch(select(2, 6));
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "italic" });
+    const ids = core.getSuggestions(editor.document).map((x) => x.id);
+    const [a, b] = ids;
+    if (a === undefined || b === undefined) throw new Error("expected two suggestions");
+
+    const { container, lastCtx } = mount();
+    const current = editor;
+    const dispatch = (action: core.EditorAction): void => {
+      current.setConfig(base);
+      current.dispatch(action);
+    };
+    const controller = createEditorController(container, { measurer, editor: current });
+    const glyphLook = (ch: string): [boolean, boolean, string] => {
+      const op = [...(lastCtx()?._ops ?? [])].reverse().find((o) => o.kind === "fillText" && o.text.includes(ch));
+      if (op === undefined || op.kind !== "fillText") throw new Error(`no glyph ${ch}`);
+      return [/\bbold\b/.test(op.font), /\bitalic\b/.test(op.font), op.fillStyle];
+    };
+    const aliceTint = glyphLook("a")[2];
+    const bobTint = glyphLook("e")[2];
+    expect(bobTint).not.toBe(aliceTint);
+    expect(glyphLook("a")).toEqual([true, false, aliceTint]);
+    expect(glyphLook("c")).toEqual([true, true, bobTint]); // composite; newest author tints
+    expect(glyphLook("e")).toEqual([false, true, bobTint]);
+    expect(glyphLook("g")[0]).toBe(false);
+
+    controller.setSuggestionHighlights(ids.map((suggestionId) => ({ suggestionId, active: false })));
+    // A's band over "abcd" and B's over "cdef" (8px glyphs, one rect per run piece):
+    // the overlap "cd" is banded once per suggestion.
+    const bands = suggestionOps(lastCtx()).inactive.map((o) => (o.kind === "fillRect" ? [o.x, o.w] : []));
+    expect(bands).toEqual([[0, 16], [16, 16], [16, 16], [32, 16]]);
+
+    dispatch({ type: "ACCEPT_SUGGESTION", id: b });
+    expect(core.getSuggestions(current.document).map((x) => x.id)).toEqual([a]);
+    expect(glyphLook("c")).toEqual([true, true, aliceTint]);
+    expect(glyphLook("e")[1]).toBe(true);
+    dispatch({ type: "UNDO" });
+    expect(core.getSuggestions(current.document).map((x) => x.id).sort()).toEqual([a, b].sort());
+    expect(glyphLook("c")).toEqual([true, true, bobTint]);
+    controller.destroy();
+  });
+
+  it("an embed-only formatting suggestion (a tab) is banded", () => {
+    const base = { ...suggestingConfig, suggestingAuthor: null };
+    let editor = core.createEditor(base);
+    editor.dispatch({ type: "INSERT_TEXT", text: "ab" });
+    editor.dispatch({ type: "INSERT_TAB" });
+    editor.dispatch({ type: "INSERT_TEXT", text: "cd" });
+    const paraId = bodyParaId(editor);
+    const tabOnly = core.createSpan(core.createPosition(paraId, 2), core.createPosition(paraId, 3));
+    editor.setConfig(suggestingConfig);
+    editor.dispatch({ type: "SET_SELECTION", selection: tabOnly });
+    editor.dispatch({ type: "TOGGLE_STYLE", style: "bold" });
+    const [only] = core.getSuggestions(editor.document);
+    if (only === undefined) throw new Error("expected a suggestion");
+    expect(only.range?.start.offset).toBe(2);
+
+    const { container, lastCtx } = mount();
+    const controller = createEditorController(container, { measurer, editor });
+    controller.setSuggestionHighlights([{ suggestionId: only.id, active: false }]);
+    const bands = suggestionOps(lastCtx()).inactive;
+    expect(bands.length).toBe(1);
+    expect(bands[0]?.kind === "fillRect" ? [bands[0].x, bands[0].w > 0] : null).toEqual([16, true]);
+    controller.destroy();
+  });
+
   it("a suggestion whose tagged content is gone (range null) → no band", () => {
     const { editor, suggestionId } = seededSuggestion("hello");
     // Delete the whole inserted (suggestion-tagged) run, leaving no tagged item →
     // the range index omits the id → resolveSuggestionRange returns null.
     const paraId = bodyParaId(editor);
-    let e = core.reduceEditor(
-      editor,
-      {
+    editor.setConfig({ ...suggestingConfig, suggestingAuthor: null });
+    editor.dispatch({
         type: "SET_SELECTION",
         selection: core.createSpan(
           core.createPosition(paraId, 0),
           core.createPosition(paraId, paraLength(editor, paraId)),
         ),
-      },
-      // Direct-mode delete (no suggestingAuthor) so the run is hard-removed.
-      { ...suggestingConfig, suggestingAuthor: null },
-    );
-    e = core.reduceEditor(e, { type: "DELETE_FORWARD" }, { ...suggestingConfig, suggestingAuthor: null });
-    expect(core.resolveSuggestionRange(e.state, suggestionId)).toBeNull();
+      });
+    let e = editor;
+    e.dispatch({ type: "DELETE_FORWARD" });
+    expect(core.resolveSuggestionRange(e.document, suggestionId)).toBeNull();
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(e);
+    const controller = createEditorController(container, { measurer, editor: e });
 
     controller.setSuggestionHighlights([{ suggestionId, active: false }]);
     const { inactive, active } = suggestionOps(lastCtx());
@@ -253,8 +322,7 @@ describe("controller setSuggestionHighlights / clearSuggestionHighlights (change
     const { editor, suggestionId } = seededSuggestion("hello world foo");
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(editor);
+    const controller = createEditorController(container, { measurer, editor });
 
     controller.setSuggestionHighlights([{ suggestionId, active: false }]);
     expect(suggestionOps(lastCtx()).inactive.length).toBeGreaterThan(0);
@@ -281,11 +349,10 @@ describe("controller setSuggestionHighlights / clearSuggestionHighlights (change
     const word = "wordword "; // 9 chars
     const text = word.repeat(20).trim(); // ~179 chars → wraps across lines
     const { editor, suggestionId } = seededSuggestion(text);
-    expect(core.resolveSuggestionRange(editor.state, suggestionId)).not.toBeNull();
+    expect(core.resolveSuggestionRange(editor.document, suggestionId)).not.toBeNull();
 
     const { container, lastCtx } = mount();
-    const controller = createEditorController(container, { measurer, dispatch: vi.fn() });
-    controller.update(editor);
+    const controller = createEditorController(container, { measurer, editor });
 
     controller.setSuggestionHighlights([{ suggestionId, active: false }]);
     expect(suggestionOps(lastCtx()).inactive.length).toBeGreaterThanOrEqual(2);
@@ -328,7 +395,7 @@ describe("controller setSuggestionHighlights / clearSuggestionHighlights (change
     const comments = [
       { x: 0, y: 0, width: 24, height: RUN_HEIGHT, pageIndex: 0, commentId: "c1" as core.CommentId, active: false },
     ];
-    paintCanvas(ctx, run, [], [], comments, suggestions, { x: 0, y: 0, height: 0 }, "hidden", 600, 800, 0, 800);
+    paintCanvas(ctx, run, [], [...suggestions.map(suggestionBand), ...comments.map(commentBand)], { x: 0, y: 0, height: 0 }, "hidden", 600, 800, 0, 800);
 
     const suggestion = ctx._ops.findIndex(isSuggestionInactive);
     const comment = ctx._ops.findIndex(isComment);
@@ -429,20 +496,20 @@ describe("suggestion-highlight overlay — incremental clear/erase (slice 6)", (
     const cache = createPaintCache();
     const page = makePageR();
     const OLD_RECT = { x: 5, y: 7, width: 24, height: RUN_HEIGHT_R };
-    const suggestions: SuggestionHighlightRect[] = [
-      { ...OLD_RECT, pageIndex: 0, suggestionId: "s1" as core.SuggestionId, active: false },
+    const suggestions: TestBand[] = [
+      { ...OLD_RECT, pageIndex: 0, active: false },
     ];
 
     // Frame 1: paint WITH a suggestion highlight so the PaintCache records its rect.
-    paintPage(ctx, page, [], [], [], suggestions, null, "hidden", undefined, cache);
-    expect(cache.getLastSuggestionHighlightRects()).not.toBeNull();
+    paintPage(ctx, page, [], suggestions.map(suggestionBand), null, "hidden", undefined, cache);
+    expect(cache.getLastDecorationRects()).not.toBeNull();
     expect(ctx._ops.filter(isSuggestionInactive)).toHaveLength(1);
 
     // Frame 2: SAME (reference-equal) layout tree, but suggestion highlights cleared to
     // []. The only thing that changed is the highlight set → the repaint MUST be
     // driven purely by addSuggestionHighlightDirty dirtying the OLD rect.
     ctx._ops.length = 0;
-    const dirty = paintPage(ctx, page, [], [], [], [], null, "hidden", undefined, cache);
+    const dirty = paintPage(ctx, page, [], [], null, "hidden", undefined, cache);
 
     // The OLD suggestion-highlight rect's region was dirtied (so it gets erased)...
     expect(
@@ -460,6 +527,6 @@ describe("suggestion-highlight overlay — incremental clear/erase (slice 6)", (
     // No new suggestion band is painted after the clear.
     expect(ctx._ops.filter((o) => isSuggestionInactive(o) || isSuggestionActive(o))).toHaveLength(0);
     // Cache forgot the old rects (curr=[] recorded).
-    expect(cache.getLastSuggestionHighlightRects()).toEqual([]);
+    expect(cache.getLastDecorationRects()).toEqual([]);
   });
 });

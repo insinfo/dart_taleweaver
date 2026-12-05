@@ -1,17 +1,23 @@
 import { describe, it, expect } from "vitest";
 import { resolveCrossReference, BROKEN_CROSS_REFERENCE_TEXT } from "./resolve-cross-reference";
-import { buildBlock, buildState, inlineContent, text, embed } from "../test-utils/state-builders";
+import { buildBlock, buildDocument, inlineContent, text, embed } from "../test-utils/document-builders";
 import {
   type BlockId,
-  type State,
+  type Document,
   INSERTION_SUGGESTION_ATTR,
   DELETION_SUGGESTION_ATTR,
 } from "../state";
 import type { CounterValue } from "../numbering";
+import { createPosition, type BookmarkRange } from "../state";
+
+/** A bookmark range over units [0, len) of block `id` (fields target bookmarks). */
+function over(id: string, len: number): BookmarkRange {
+  return { start: createPosition(id as BlockId, 0), end: createPosition(id as BlockId, len) };
+}
 
 /** doc → [list-item "li" (a numbered item), heading "h" "Title", container "c" (no inlineContent)]. */
-function doc(): State {
-  return buildState({
+function doc(): Document {
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "li", lastChildId: "c" }),
@@ -28,7 +34,7 @@ const numbering: ReadonlyMap<BlockId, CounterValue> = new Map([
 
 describe("resolveCrossReference", () => {
   it("number mode → the target's formatted counter from the numbering map (view-independent)", () => {
-    const target = { targetId: "li" as BlockId, refMode: "number" as const };
+    const target = { range: over("li", 10), refMode: "number" as const };
     expect(resolveCrossReference(doc(), numbering, target)).toBe("3");
     // The counter comes from the per-render numbering map (already view-correct);
     // number mode returns BEFORE the view param is consulted, so it is invariant
@@ -37,40 +43,33 @@ describe("resolveCrossReference", () => {
     expect(resolveCrossReference(doc(), numbering, target, "original")).toBe("3");
   });
 
-  it("number mode, target absent from the numbering map (unnumbered / deleted) → broken-ref", () => {
-    expect(resolveCrossReference(doc(), numbering, { targetId: "h" as BlockId, refMode: "number" })).toBe(BROKEN_CROSS_REFERENCE_TEXT);
-    expect(resolveCrossReference(doc(), numbering, { targetId: "gone" as BlockId, refMode: "number" })).toBe(BROKEN_CROSS_REFERENCE_TEXT);
+  it("number mode, the bookmark start's paragraph is not numbered → broken-ref", () => {
+    expect(resolveCrossReference(doc(), numbering, { range: over("h", 5), refMode: "number" })).toBe(BROKEN_CROSS_REFERENCE_TEXT);
   });
 
   it("text mode → the target block's full text", () => {
-    expect(resolveCrossReference(doc(), numbering, { targetId: "h" as BlockId, refMode: "text" })).toBe("Title");
-    expect(resolveCrossReference(doc(), numbering, { targetId: "li" as BlockId, refMode: "text" })).toBe("first item");
+    expect(resolveCrossReference(doc(), numbering, { range: over("h", 5), refMode: "text" })).toBe("Title");
+    expect(resolveCrossReference(doc(), numbering, { range: over("li", 10), refMode: "text" })).toBe("first item");
+    // A bookmark over part of the text reads just that part (Word's REF).
+    expect(resolveCrossReference(doc(), numbering, { range: { start: createPosition("li" as BlockId, 6), end: createPosition("li" as BlockId, 10) }, refMode: "text" })).toBe("item");
   });
 
-  it("text mode, target missing → broken-ref", () => {
-    expect(resolveCrossReference(doc(), numbering, { targetId: "gone" as BlockId, refMode: "text" })).toBe(BROKEN_CROSS_REFERENCE_TEXT);
-  });
-
-  it("text mode, target is not inline-bearing (a container) → broken-ref", () => {
-    expect(resolveCrossReference(doc(), numbering, { targetId: "c" as BlockId, refMode: "text" })).toBe(BROKEN_CROSS_REFERENCE_TEXT);
-  });
-
-  it("text mode, an empty target → empty string (the target EXISTS — not broken)", () => {
-    const state = buildState({
+  it("text mode, an empty bookmark → empty string (it EXISTS — not broken)", () => {
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p", lastChildId: "p" }),
         buildBlock({ id: "p", type: "paragraph", parentId: "doc", inlineContent: inlineContent([]) }),
       ],
     });
-    expect(resolveCrossReference(state, numbering, { targetId: "p" as BlockId, refMode: "text" })).toBe("");
+    expect(resolveCrossReference(document, numbering, { range: over("p", 0), refMode: "text" })).toBe("");
   });
 
   it("text mode → embeds in the target contribute CLEAN caption text, not U+FFFC / \\t / \\n (XR-2)", () => {
     // A heading "Part" + hard-break + "One" + tab + "Two" + a footnote anchor.
     // The clipboard serializer would yield "Part\nOne\tTwo￼"; the cross-ref
     // display serializer collapses breaks/tabs to a space and drops embeds.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "h", lastChildId: "h" }),
@@ -87,7 +86,7 @@ describe("resolveCrossReference", () => {
         }),
       ],
     });
-    expect(resolveCrossReference(state, numbering, { targetId: "h" as BlockId, refMode: "text" })).toBe(
+    expect(resolveCrossReference(document, numbering, { range: over("h", 14), refMode: "text" })).toBe(
       "Part One Two",
     );
   });
@@ -97,7 +96,7 @@ describe("resolveCrossReference", () => {
     // caption must match the previewed projection of the target:
     //   suggesting (literal) / final (accept all) → "Keep Added"
     //   original (reject all) → "Keep " (the insertion is removed)
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "h", lastChildId: "h" }),
@@ -110,16 +109,16 @@ describe("resolveCrossReference", () => {
         }),
       ],
     });
-    const target = { targetId: "h" as BlockId, refMode: "text" as const };
-    expect(resolveCrossReference(state, numbering, target)).toBe("Keep Added"); // default "suggesting"
-    expect(resolveCrossReference(state, numbering, target, "final")).toBe("Keep Added");
-    expect(resolveCrossReference(state, numbering, target, "original")).toBe("Keep ");
+    const target = { range: over("h", 10), refMode: "text" as const };
+    expect(resolveCrossReference(document, numbering, target)).toBe("Keep Added"); // default "suggesting"
+    expect(resolveCrossReference(document, numbering, target, "final")).toBe("Keep Added");
+    expect(resolveCrossReference(document, numbering, target, "original")).toBe("Keep ");
   });
 
   it("text mode under original view, a pending DELETION in the target is KEPT (XR-1 mirror)", () => {
     // Heading = "Stay" + "Cut" (pending DELETION). final (accept) drops "Cut";
     // original (reject) keeps it.
-    const state = buildState({
+    const document = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "h", lastChildId: "h" }),
@@ -132,8 +131,8 @@ describe("resolveCrossReference", () => {
         }),
       ],
     });
-    const target = { targetId: "h" as BlockId, refMode: "text" as const };
-    expect(resolveCrossReference(state, numbering, target, "final")).toBe("Stay");
-    expect(resolveCrossReference(state, numbering, target, "original")).toBe("StayCut");
+    const target = { range: over("h", 7), refMode: "text" as const };
+    expect(resolveCrossReference(document, numbering, target, "final")).toBe("Stay");
+    expect(resolveCrossReference(document, numbering, target, "original")).toBe("StayCut");
   });
 });

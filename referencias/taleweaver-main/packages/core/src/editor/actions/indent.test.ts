@@ -19,114 +19,107 @@ import { describe, it, expect } from "vitest";
 import {
   config,
   measurer,
-  createInitialEditorState,
-  reduceEditor,
-  firstChildId,
-  createPosition,
-  createSpan,
-} from "./test-helpers";
-import { INDENT_STEP, MIN_INDENT_CONTENT_WIDTH } from "./indent";
-import type { EditorState } from "../editor-state";
-import { getBlock, createHistory } from "../../state";
-import type { BlockId, State, Selection } from "../../state";
-import { buildState, buildBlock, inlineContent, text } from "../../test-utils/state-builders";
+  createEditor, firstChildId, createPosition, createSpan } from "./test-helpers";
+import { INDENT_STEP, MIN_INDENT_CONTENT_WIDTH } from "./helpers/shift-indent";
+import { type Editor } from "../editor";
+import { getBlock } from "../../state";
+import type { BlockId, Document, Selection } from "../../state";
+import { buildDocument, buildBlock, inlineContent, text } from "../../test-utils/document-builders";
 import { render } from "../../render/render";
 import { cascadePass } from "../../cascade";
 import { layoutTree } from "@taleweaver/print";
 import { positionTreeForTest } from "@taleweaver/print";
 import type { LayoutBox } from "@taleweaver/print";
 
-// Phase 0b: core's `EditorState` is geometry-free — the INDENT/OUTDENT handler
+// Phase 0b: core's `Editor` is geometry-free — the INDENT/OUTDENT handler
 // reads no layout, so build only the geometry-free fields. The genuine
 // indent-clamp GEOMETRY is asserted via `render → cascadePass → layoutTree`
 // directly (the `listItemBox` helper below), exactly what the backend driver does.
-function makeEditor(state: State, selection: Selection): EditorState {
-  return {
-    state,
-    selection,
-    history: createHistory(state),
-    lastDirtyIds: null,
-    containerWidth: config.containerWidth,
-    targetX: null,
-  };
+function makeEditor(document: Document, selection: Selection): Editor {
+  return createEditor(config, { document, selection: selection });
 }
 
 describe("handleIndent — INDENT / OUTDENT actions", () => {
   it("INDENT on a fresh block: sets marginInlineStart to one step", () => {
-    const initial = createInitialEditorState(config);
-    const editor = reduceEditor(initial, { type: "INSERT_TEXT", text: "hi" }, config);
-    const paraId = firstChildId(editor.state) as BlockId;
+    const initial = createEditor(config);
+    initial.dispatch({ type: "INSERT_TEXT", text: "hi" });
+    const paraId = firstChildId(initial.document) as BlockId;
 
     // Baseline: no marginInlineStart attr.
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBeUndefined();
+    expect(getBlock(initial.document, paraId)?.attrs.marginInlineStart).toBeUndefined();
 
-    const next = reduceEditor(editor, { type: "INDENT" }, config);
+    const before = initial.snapshot();
+    initial.dispatch({ type: "INDENT" });
 
-    expect(getBlock(next.state, paraId)?.attrs.marginInlineStart).toBe(INDENT_STEP);
+    expect(getBlock(initial.document, paraId)?.attrs.marginInlineStart).toBe(INDENT_STEP);
     expect(INDENT_STEP).toBe(48);
     // A real change → new state reference.
-    expect(next.state).not.toBe(editor.state);
+    expect(initial.document).not.toBe(before.document);
   });
 
   it("INDENT twice: accumulates to two steps", () => {
-    const initial = createInitialEditorState(config);
-    let editor = reduceEditor(initial, { type: "INSERT_TEXT", text: "hi" }, config);
-    const paraId = firstChildId(editor.state) as BlockId;
+    const initial = createEditor(config);
+    initial.dispatch({ type: "INSERT_TEXT", text: "hi" });
+    let editor = initial;
+    const paraId = firstChildId(editor.document) as BlockId;
 
-    editor = reduceEditor(editor, { type: "INDENT" }, config);
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBe(48);
+    editor.dispatch({ type: "INDENT" });
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBe(48);
 
-    editor = reduceEditor(editor, { type: "INDENT" }, config);
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBe(96);
+    editor.dispatch({ type: "INDENT" });
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBe(96);
   });
 
   it("INDENT caps at containerWidth - MIN_INDENT_CONTENT_WIDTH (can't push content off the page)", () => {
     // Narrow container → cap reached quickly: maxIndent = 200 - 96 = 104.
     const narrow = { ...config, containerWidth: 200 };
     const maxIndent = 200 - MIN_INDENT_CONTENT_WIDTH; // 104
-    const initial = createInitialEditorState(narrow);
-    let editor = reduceEditor(initial, { type: "INSERT_TEXT", text: "hi" }, narrow);
-    const paraId = firstChildId(editor.state) as BlockId;
+    const initial = createEditor(narrow);
+    initial.dispatch({ type: "INSERT_TEXT", text: "hi" });
+    let editor = initial;
+    const paraId = firstChildId(editor.document) as BlockId;
 
     // Indent well past the cap (10 × 48 = 480 ≫ 104).
     for (let i = 0; i < 10; i++) {
-      editor = reduceEditor(editor, { type: "INDENT" }, narrow);
+      editor.dispatch({ type: "INDENT" });
     }
     // Capped exactly at maxIndent — never exceeds it (no off-page push).
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBe(maxIndent);
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBe(maxIndent);
 
     // OUTDENT still works from the cap (reduces by one step).
-    editor = reduceEditor(editor, { type: "OUTDENT" }, narrow);
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBe(maxIndent - INDENT_STEP);
+    editor.dispatch({ type: "OUTDENT" });
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBe(maxIndent - INDENT_STEP);
   });
 
   it("OUTDENT from one step: clears the attr (back to 0 / undefined)", () => {
-    const initial = createInitialEditorState(config);
-    let editor = reduceEditor(initial, { type: "INSERT_TEXT", text: "hi" }, config);
-    const paraId = firstChildId(editor.state) as BlockId;
+    const initial = createEditor(config);
+    initial.dispatch({ type: "INSERT_TEXT", text: "hi" });
+    let editor = initial;
+    const paraId = firstChildId(editor.document) as BlockId;
 
-    editor = reduceEditor(editor, { type: "INDENT" }, config);
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBe(48);
+    editor.dispatch({ type: "INDENT" });
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBe(48);
 
-    editor = reduceEditor(editor, { type: "OUTDENT" }, config);
+    editor.dispatch({ type: "OUTDENT" });
     // Outdent to 0 removes the attr entirely (renders like a never-indented block).
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBeUndefined();
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBeUndefined();
   });
 
-  it("OUTDENT from 0: no-op (clamped — same editor reference via T7 identity)", () => {
-    const initial = createInitialEditorState(config);
-    const editor = reduceEditor(initial, { type: "INSERT_TEXT", text: "hi" }, config);
-    const paraId = firstChildId(editor.state) as BlockId;
+  it("OUTDENT from 0: no-op (clamped — same editor reference via the identity guard)", () => {
+    const initial = createEditor(config);
+    initial.dispatch({ type: "INSERT_TEXT", text: "hi" });
+    const paraId = firstChildId(initial.document) as BlockId;
 
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBeUndefined();
+    expect(getBlock(initial.document, paraId)?.attrs.marginInlineStart).toBeUndefined();
 
-    const next = reduceEditor(editor, { type: "OUTDENT" }, config);
+    const before = initial.snapshot();
+    initial.dispatch({ type: "OUTDENT" });
 
     // Already at 0 → clamped → nothing changed. Phase 0b: the no-op identity is
-    // `state` reference equality — the editor OBJECT differs because the dispatch
+    // `document` reference equality — the editor OBJECT differs because the dispatch
     // entry-clear strips the prior mutating INSERT_TEXT's stale `lastDirtyIds` hint.
-    expect(next.state).toBe(editor.state);
-    expect(next.lastDirtyIds).toBeNull();
+    expect(initial.document).toBe(before.document);
+    expect(initial.lastDirtyIds).toBeNull();
   });
 
   it("multi-block selection: paragraphs each +1 step; list-items are SKIPPED (I5)", () => {
@@ -135,7 +128,7 @@ describe("handleIndent — INDENT / OUTDENT actions", () => {
     // own start (per-block read-modify-write), while the list-item is left
     // untouched — INDENT/OUTDENT skip list-items (their nesting is the listLevel
     // attr, edited by Tab→LIST_INDENT, not marginInlineStart).
-    const initialState = buildState({
+    const initialDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "p0", lastChildId: "p2" }),
@@ -171,26 +164,26 @@ describe("handleIndent — INDENT / OUTDENT actions", () => {
         }),
       ],
     });
-    const editor = makeEditor(initialState, {
+    const editor = makeEditor(initialDocument, {
       anchor: createPosition("p0" as BlockId, 0),
       focus: createPosition("p2" as BlockId, 2),
     });
 
-    const next = reduceEditor(editor, { type: "INDENT" }, config);
+    editor.dispatch({ type: "INDENT" });
 
     // p0: 0 → 48; p2: 0 → 48 (each paragraph steps from its own start).
-    expect(getBlock(next.state, "p0" as BlockId)?.attrs.marginInlineStart).toBe(48);
-    expect(getBlock(next.state, "p2" as BlockId)?.attrs.marginInlineStart).toBe(48);
+    expect(getBlock(editor.document, "p0" as BlockId)?.attrs.marginInlineStart).toBe(48);
+    expect(getBlock(editor.document, "p2" as BlockId)?.attrs.marginInlineStart).toBe(48);
 
     // The list-item is SKIPPED (I5) — its marginInlineStart stays at 48.
-    expect(getBlock(next.state, "li" as BlockId)?.attrs.marginInlineStart).toBe(48);
+    expect(getBlock(editor.document, "li" as BlockId)?.attrs.marginInlineStart).toBe(48);
 
     // Containers are NOT indented.
-    expect(getBlock(next.state, "sec" as BlockId)?.attrs.marginInlineStart).toBeUndefined();
+    expect(getBlock(editor.document, "sec" as BlockId)?.attrs.marginInlineStart).toBeUndefined();
   });
 
   it("INDENT on a collapsed caret IN a list-item is a no-op (list-items are skipped)", () => {
-    const initialState = buildState({
+    const initialDocument = buildDocument({
       rootId: "doc",
       blocks: [
         buildBlock({ id: "doc", type: "document", firstChildId: "li", lastChildId: "li" }),
@@ -203,47 +196,47 @@ describe("handleIndent — INDENT / OUTDENT actions", () => {
         }),
       ],
     });
-    const editor = makeEditor(initialState, {
+    const editor = makeEditor(initialDocument, {
       anchor: createPosition("li" as BlockId, 0),
       focus: createPosition("li" as BlockId, 0),
     });
 
-    const next = reduceEditor(editor, { type: "INDENT" }, config);
+    const before = editor.snapshot();
+    editor.dispatch({ type: "INDENT" });
 
-    // Skipped → no marginInlineStart written, same editor reference (T7 identity).
-    expect(next).toBe(editor);
-    expect(getBlock(next.state, "li" as BlockId)?.attrs.marginInlineStart).toBeUndefined();
+    // Skipped → no marginInlineStart written, same editor reference (identity guard).
+    expect(editor.document).toBe(before.document);
+    expect(editor.selection).toBe(before.selection);
+    expect(getBlock(editor.document, "li" as BlockId)?.attrs.marginInlineStart).toBeUndefined();
   });
 
   it("preserves the selection (indent does not move the caret)", () => {
-    const initial = createInitialEditorState(config);
-    const editor = reduceEditor(initial, { type: "INSERT_TEXT", text: "hi" }, config);
-    const paraId = firstChildId(editor.state) as BlockId;
+    const initial = createEditor(config);
+    initial.dispatch({ type: "INSERT_TEXT", text: "hi" });
+    const paraId = firstChildId(initial.document) as BlockId;
     const selection = createSpan(createPosition(paraId, 0), createPosition(paraId, 2));
-    const selected = reduceEditor(
-      editor,
-      { type: "SET_SELECTION", selection },
-      config,
-    );
+    initial.dispatch({ type: "SET_SELECTION", selection });
 
-    const next = reduceEditor(selected, { type: "INDENT" }, config);
+    const before = initial.snapshot();
+    initial.dispatch({ type: "INDENT" });
 
-    expect(next.selection).toEqual(selected.selection);
+    expect(initial.selection).toEqual(before.selection);
   });
 
   it("undo restores the prior indent", () => {
-    const initial = createInitialEditorState(config);
-    let editor = reduceEditor(initial, { type: "INSERT_TEXT", text: "hi" }, config);
-    const paraId = firstChildId(editor.state) as BlockId;
+    const initial = createEditor(config);
+    initial.dispatch({ type: "INSERT_TEXT", text: "hi" });
+    let editor = initial;
+    const paraId = firstChildId(editor.document) as BlockId;
 
-    editor = reduceEditor(editor, { type: "INDENT" }, config);
-    expect(getBlock(editor.state, paraId)?.attrs.marginInlineStart).toBe(48);
+    editor.dispatch({ type: "INDENT" });
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBe(48);
 
-    const indented = reduceEditor(editor, { type: "INDENT" }, config);
-    expect(getBlock(indented.state, paraId)?.attrs.marginInlineStart).toBe(96);
+    editor.dispatch({ type: "INDENT" });
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBe(96);
 
-    const undone = reduceEditor(indented, { type: "UNDO" }, config);
-    expect(getBlock(undone.state, paraId)?.attrs.marginInlineStart).toBe(48);
+    editor.dispatch({ type: "UNDO" });
+    expect(getBlock(editor.document, paraId)?.attrs.marginInlineStart).toBe(48);
   });
 
   it("a list-item composes its level padding with a user marginInlineStart in layout", () => {
@@ -264,7 +257,7 @@ describe("handleIndent — INDENT / OUTDENT actions", () => {
     }
 
     function listItemBox(margin: number | undefined): LayoutBox {
-      const state = buildState({
+      const document = buildDocument({
         rootId: "doc",
         blocks: [
           buildBlock({ id: "doc", type: "document", firstChildId: "li", lastChildId: "li" }),
@@ -277,7 +270,7 @@ describe("handleIndent — INDENT / OUTDENT actions", () => {
           }),
         ],
       });
-      const rendered = render(state, config.componentRegistry, config.attrRegistry);
+      const rendered = render(document, config.componentRegistry, config.attrRegistry);
       const cascadedRoot = cascadePass(rendered.root);
       const layout = positionTreeForTest(
         layoutTree(cascadedRoot, config.containerWidth, measurer, config.pageConfig),

@@ -1,50 +1,44 @@
 /**
  * C.1b-T4: `SECTION_BREAK` editor action + `handleSectionBreak`.
  *
- * Wires the Layer-3 `applySectionBreak` op into the editor reducer. The
- * break splits the document root's children into FLAT `section` blocks at
- * the cursor's boundary block, collapses the cursor to the first leaf of
- * the boundary subtree, and rebuilds render/cascade/layout.
- *
- * No-op contract (Decision 5 / T7): breaking at the FIRST child of the
- * container would create an empty leading section, so `applySectionBreak`
- * returns the input `state` reference unchanged; the handler short-circuits
- * and returns the original editor.
+ * Wires the Layer-3 `applySectionBreak` op into the editor reducer. (Word)
+ * The break is a split of the caret's paragraph whose head ends a
+ * new section; the caret stays at the start of the tail.
  */
 import { describe, it, expect } from "vitest";
-import { config, measurer, reduceEditor } from "./test-helpers";
-import type { EditorState } from "../editor-state";
-import { getBlock, createHistory } from "../../state";
-import type { BlockId, State } from "../../state";
+import { config, measurer } from "./test-helpers";
+import { createEditor, type Editor } from "../editor";
+import { getBlock } from "../../state";
+import type { BlockId, Document } from "../../state";
 import {
-  buildState,
+  buildDocument,
   buildBlock,
   inlineContent,
   text,
-} from "../../test-utils/state-builders";
+} from "../../test-utils/document-builders";
 import { render } from "../../render/render";
 import { cascadePass } from "../../cascade";
 import { layoutTree } from "@taleweaver/print";
 
 /**
- * Phase 0b: core's `EditorState` is geometry-free — the layout tree lives in the
+ * Phase 0b: core's `Editor` is geometry-free — the layout tree lives in the
  * backend driver. This runs core's `render → cascadePass → layoutTree` pipeline
  * directly (what the driver does) so a test can prove the post-break document
  * still lays out without error.
  */
-function layoutOf(state: State): unknown {
-  const rendered = render(state, config.componentRegistry, config.attrRegistry);
+function layoutOf(document: Document): unknown {
+  const rendered = render(document, config.componentRegistry, config.attrRegistry);
   const cascaded = cascadePass(rendered.root);
   return layoutTree(cascaded, config.containerWidth, measurer, config.pageConfig);
 }
 
 /**
  * Build a multi-paragraph editor `document → [p1, p2, p3, p4]` with the
- * cursor collapsed at the start of `cursorBlock`. Phase 0b: the EditorState is
+ * cursor collapsed at the start of `cursorBlock`. Phase 0b: the Editor is
  * geometry-free (no render/cascade/layout fields).
  */
-function makeEditor(cursorBlock: BlockId): EditorState {
-  const initialState = buildState({
+function makeEditor(cursorBlock: BlockId): Editor {
+  const initialDocument = buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({
@@ -86,25 +80,18 @@ function makeEditor(cursorBlock: BlockId): EditorState {
     ],
   });
   const cursor = { blockId: cursorBlock, offset: 0 };
-  return {
-    state: initialState,
-    selection: { anchor: cursor, focus: cursor },
-    history: createHistory(initialState),
-    lastDirtyIds: null,
-    containerWidth: config.containerWidth,
-    targetX: null,
-  };
+  return createEditor(config, { document: initialDocument, selection: { anchor: cursor, focus: cursor } });
 }
 
-/** Ordered list of the document root's direct children. */
-function rootChildren(editor: EditorState): BlockId[] {
-  const root = getBlock(editor.state, editor.state.rootId);
+/** Ordered list of a block's direct children (the root's: its sections). */
+function childrenOf(editor: Editor, id: BlockId = editor.document.rootId): BlockId[] {
+  const root = getBlock(editor.document, id);
   if (root === null) return [];
   const ids: BlockId[] = [];
   let cur: BlockId | null = root.firstChildId;
   while (cur !== null) {
     ids.push(cur);
-    const b = getBlock(editor.state, cur);
+    const b = getBlock(editor.document, cur);
     if (b === null) break;
     cur = b.nextSiblingId;
   }
@@ -115,47 +102,51 @@ describe("handleSectionBreak — SECTION_BREAK action", () => {
   it("breaks the doc into two flat sections at the cursor's boundary (cursor in p3)", () => {
     const initial = makeEditor("p3" as BlockId);
 
-    const next = reduceEditor(initial, { type: "SECTION_BREAK" }, config);
+    const before = initial.snapshot();
+    initial.dispatch({ type: "SECTION_BREAK" });
 
-    // T7 (positive direction): a real break produces a NEW state reference.
-    expect(next.state).not.toBe(initial.state);
+    // Positive direction: a real break produces a NEW state reference.
+    expect(initial.document).not.toBe(before.document);
 
     // Root now has exactly two children, both `section` blocks.
-    const children = rootChildren(next);
+    const children = childrenOf(initial);
     expect(children).toHaveLength(2);
     for (const id of children) {
-      expect(getBlock(next.state, id)?.type).toBe("section");
+      expect(getBlock(initial.document, id)?.type).toBe("section");
     }
 
-    // Leading section holds [p1, p2]; trailing section holds [p3, p4].
+    // (Word) the break is a SPLIT of p3 at 0 whose head H (a new,
+    // empty paragraph) carries the section end. Leading section = [p1, p2, H];
+    // the final section keeps [p3, p4].
     const [secA, secB] = children;
-    expect(getBlock(next.state, "p1" as BlockId)?.parentId).toBe(secA);
-    expect(getBlock(next.state, "p2" as BlockId)?.parentId).toBe(secA);
-    expect(getBlock(next.state, "p3" as BlockId)?.parentId).toBe(secB);
-    expect(getBlock(next.state, "p4" as BlockId)?.parentId).toBe(secB);
+    const leading = childrenOf(initial, secA as BlockId);
+    expect(leading.slice(0, 2)).toEqual(["p1", "p2"]);
+    expect(leading).toHaveLength(3);
+    const head = leading[2] as BlockId;
+    expect(getBlock(initial.document, head)?.inlineContent?.items).toEqual([]);
+    expect(childrenOf(initial, secB as BlockId)).toEqual(["p3", "p4"]);
 
-    // Cursor collapses to the first leaf of the boundary (p3 is a leaf → p3).
-    expect(next.selection.focus).toEqual({ blockId: "p3" as BlockId, offset: 0 });
-    expect(next.selection.anchor).toEqual({ blockId: "p3" as BlockId, offset: 0 });
+    // Cursor stays at the start of the tail (p3).
+    expect(initial.selection.focus).toEqual({ blockId: "p3" as BlockId, offset: 0 });
+    expect(initial.selection.anchor).toEqual({ blockId: "p3" as BlockId, offset: 0 });
 
     // The post-break document lays out without error (driver-equivalent pipeline).
-    expect(layoutOf(next.state)).toBeDefined();
+    expect(layoutOf(initial.document)).toBeDefined();
   });
 
-  it("is a no-op when the cursor is in the first child (would create an empty leading section)", () => {
+  it("a break at the start of the first paragraph leaves an empty paragraph carrying it (Word)", () => {
+    // a section always holds ≥ 1 paragraph — the one its section end
+    // terminates — so a break at (p1, 0) no longer has to be refused: the split's
+    // empty head is the leading section's paragraph.
     const initial = makeEditor("p1" as BlockId);
 
-    const next = reduceEditor(initial, { type: "SECTION_BREAK" }, config);
+    initial.dispatch({ type: "SECTION_BREAK" });
 
-    // T7 identity: state reference unchanged, selection unchanged.
-    expect(next.state).toBe(initial.state);
-    expect(next.selection).toBe(initial.selection);
-    // Root children are still the original paragraphs (no sections).
-    expect(rootChildren(next)).toEqual([
-      "p1" as BlockId,
-      "p2" as BlockId,
-      "p3" as BlockId,
-      "p4" as BlockId,
-    ]);
+    const [secA, secB] = childrenOf(initial);
+    const leading = childrenOf(initial, secA as BlockId);
+    expect(leading).toHaveLength(1);
+    expect(getBlock(initial.document, leading[0] as BlockId)?.inlineContent?.items).toEqual([]);
+    expect(childrenOf(initial, secB as BlockId)).toEqual(["p1", "p2", "p3", "p4"]);
+    expect(initial.selection.focus).toEqual({ blockId: "p1" as BlockId, offset: 0 });
   });
 });

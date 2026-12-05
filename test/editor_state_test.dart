@@ -380,7 +380,9 @@ void main() {
     expect(next.state.doc.comments, isEmpty);
   });
 
-  test('resolving suggestions is final and does not enter undo history', () {
+  test(
+      'resolving a suggestion is its own undo entry (TS: undo restores the '
+      'suggestion, a second undo reverts the typing)', () {
     final config = EditorConfig(suggestingAuthor: 'Ada', now: () => 1);
     var editor = createInitialEditorState(config: config);
     editor = reduceEditor(editor, const InsertTextAction('draft'), config);
@@ -389,13 +391,14 @@ void main() {
     editor = reduceEditor(editor, AcceptSuggestionAction(id), config);
 
     expect(editor.state.doc.suggestions, isEmpty);
+    String text(EditorState e) => inlineContentToPlainText(
+        getBlock(e.state, e.selection.focus.blockId)!.inlineContent!);
     final afterUndo = reduceEditor(editor, const UndoAction(), config);
-    expect(
-        inlineContentToPlainText(
-            getBlock(afterUndo.state, afterUndo.selection.focus.blockId)!
-                .inlineContent!),
-        isEmpty);
-    expect(afterUndo.history.canUndo, isFalse);
+    expect(afterUndo.state.doc.suggestions.keys, [id]);
+    expect(text(afterUndo), 'draft');
+    final afterSecondUndo = reduceEditor(afterUndo, const UndoAction(), config);
+    expect(text(afterSecondUndo), isEmpty);
+    expect(afterSecondUndo.history.canUndo, isFalse);
   });
 
   test('suggesting split creates a tracked break and places caret in new block',
@@ -423,8 +426,13 @@ void main() {
         inlineContentToPlainText(
             getBlock(editor.state, newBlock)!.inlineContent!),
         'def');
+    // Schema 3: the suggested split is a key on the head's new ¶, not an
+    // inline embed.
     expect(getBlock(editor.state, paragraph)!.inlineContent!.items.last,
-        isA<EmbedItem>());
+        isA<TextItem>());
+    expect(getBlock(editor.state, paragraph)!.breakSuggestion?.insertionId,
+        isNotNull);
+    expect(getBlock(editor.state, newBlock)!.breakSuggestion, isNull);
     expect(editor.state.doc.suggestions, hasLength(1));
     expect(editor.selection.focus, Position(blockId: newBlock, offset: 0));
 

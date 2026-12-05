@@ -6,8 +6,8 @@
  *   - `replaceObjectWithText` — replace the image by typed text in ONE undo entry.
  *   - `moveOffObject` — a pure selection move off the object (no edit, no undo).
  *
- * Fixtures are built at the STATE layer (`buildState`) and wrapped into a real
- * Y.Doc-backed `EditorState` (`createEditorStateFromState`) so ops + History +
+ * Fixtures are built at the STATE layer (`buildDocument`) and wrapped into a real
+ * Y.Doc-backed `Editor` (`createEditor`) so ops + History +
  * undo run end-to-end. Three doc shapes:
  *   - standard:    [para "above"] [image] [trailing para]
  *   - image-last:  [para "above"] [image]
@@ -21,22 +21,21 @@ import {
   inlineContentLength,
   asBlockId,
 } from "../../state";
-import type { BlockId, Selection, State } from "../../state";
+import type { BlockId, Selection, Document } from "../../state";
 import { isObjectSelection } from "../../cursor/object-selection";
 import {
-  buildState,
+  buildDocument,
   buildBlock,
   inlineContent,
   text,
-} from "../../test-utils/state-builders";
-import { createEditorStateFromState } from "../editor-state";
-import type { EditorState } from "../editor-state";
-import { config, componentRegistry, reduceEditor } from "./test-helpers";
-import {
-  deleteObjectSelection,
-  replaceObjectWithText,
-  moveOffObject,
-} from "./object-edits";
+} from "../../test-utils/document-builders";
+import { createEditor } from "../editor";
+import type { Editor } from "../editor";
+import { applyEdit } from "../edit";
+import { config, componentRegistry } from "./test-helpers";
+import { deleteObjectSelection } from "./helpers/delete-object-selection";
+import { replaceObjectWithText } from "./helpers/replace-object-with-text";
+import { moveOffObject } from "./helpers/move-off-object";
 
 const IMAGE_ID = asBlockId("image");
 const PARA_ID = asBlockId("para");
@@ -47,15 +46,15 @@ function objectSelection(): Selection {
   return createSpan(createPosition(IMAGE_ID, 0), createPosition(IMAGE_ID, 0));
 }
 
-function editorFrom(state: State): EditorState {
-  const editor = createEditorStateFromState(state, objectSelection(), config);
-  expect(isObjectSelection(editor.state, editor.selection, componentRegistry)).toBe(IMAGE_ID);
+function editorFrom(document: Document): Editor {
+  const editor = createEditor(config, { document, selection: objectSelection() });
+  expect(isObjectSelection(editor.document, editor.selection, componentRegistry)).toBe(IMAGE_ID);
   return editor;
 }
 
 /** [para "above"] [image] [trailing para] */
-function standardDoc(): State {
-  return buildState({
+function standardDoc(): Document {
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "para", lastChildId: "trailing" }),
@@ -86,8 +85,8 @@ function standardDoc(): State {
 }
 
 /** [para "above"] [image] — the image is the LAST block. */
-function imageLastDoc(): State {
-  return buildState({
+function imageLastDoc(): Document {
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "para", lastChildId: "image" }),
@@ -110,8 +109,8 @@ function imageLastDoc(): State {
 }
 
 /** [image] — the image is the ONLY content block. */
-function imageOnlyDoc(): State {
-  return buildState({
+function imageOnlyDoc(): Document {
+  return buildDocument({
     rootId: "doc",
     blocks: [
       buildBlock({ id: "doc", type: "document", firstChildId: "image", lastChildId: "image" }),
@@ -120,14 +119,14 @@ function imageOnlyDoc(): State {
   });
 }
 
-function blockLength(state: State, id: BlockId): number {
-  const b = getBlock(state, id);
+function blockLength(document: Document, id: BlockId): number {
+  const b = getBlock(document, id);
   if (b === null || b.inlineContent === null) return 0;
   return inlineContentLength(b.inlineContent);
 }
 
-function textOf(state: State, id: BlockId): string {
-  const b = getBlock(state, id);
+function textOf(document: Document, id: BlockId): string {
+  const b = getBlock(document, id);
   return (b?.inlineContent?.items ?? [])
     .map((it) => (it.kind === "text" ? it.text : ""))
     .join("");
@@ -136,9 +135,10 @@ function textOf(state: State, id: BlockId): string {
 describe("deleteObjectSelection (#525)", () => {
   it("removes the image and places the caret at the start of the following block", () => {
     const editor = editorFrom(standardDoc());
-    const next = deleteObjectSelection(editor, config, IMAGE_ID);
+    applyEdit(editor, deleteObjectSelection(editor, IMAGE_ID));
+    const next = editor;
 
-    expect(getBlock(next.state, IMAGE_ID)).toBeNull();
+    expect(getBlock(next.document, IMAGE_ID)).toBeNull();
     expect(next.selection.focus.blockId).toBe(TRAILING_ID);
     expect(next.selection.focus.offset).toBe(0);
     expect(next.selection.anchor).toEqual(next.selection.focus);
@@ -146,37 +146,39 @@ describe("deleteObjectSelection (#525)", () => {
 
   it("is one undo entry: undo restores the image AND the object selection", () => {
     const editor = editorFrom(standardDoc());
-    const next = deleteObjectSelection(editor, config, IMAGE_ID);
-    expect(getBlock(next.state, IMAGE_ID)).toBeNull();
+    applyEdit(editor, deleteObjectSelection(editor, IMAGE_ID));
+    const next = editor;
+    expect(getBlock(next.document, IMAGE_ID)).toBeNull();
 
-    const undone = reduceEditor(next, { type: "UNDO" }, config);
-    expect(getBlock(undone.state, IMAGE_ID)?.type).toBe("image");
-    expect(isObjectSelection(undone.state, undone.selection, componentRegistry)).toBe(IMAGE_ID);
+    next.dispatch({ type: "UNDO" });
+    expect(getBlock(next.document, IMAGE_ID)?.type).toBe("image");
+    expect(isObjectSelection(next.document, next.selection, componentRegistry)).toBe(IMAGE_ID);
   });
 
-  it("places the caret at the END of the preceding block when the image is last", () => {
+  it("an image authored LAST still has a paragraph after it (invariant I): the caret lands at its start", () => {
     const editor = editorFrom(imageLastDoc());
-    const precedingLen = blockLength(editor.state, PARA_ID);
+    const after = getBlock(editor.document, IMAGE_ID)?.nextSiblingId ?? null;
+    expect(after).not.toBeNull();
 
-    const next = deleteObjectSelection(editor, config, IMAGE_ID);
+    applyEdit(editor, deleteObjectSelection(editor, IMAGE_ID));
+    const next = editor;
 
-    expect(getBlock(next.state, IMAGE_ID)).toBeNull();
-    expect(next.selection.focus.blockId).toBe(PARA_ID);
-    expect(next.selection.focus.offset).toBe(precedingLen);
-    expect(precedingLen).toBe("above".length);
+    expect(getBlock(next.document, IMAGE_ID)).toBeNull();
+    expect(next.selection.focus).toEqual({ blockId: after, offset: 0 });
   });
 
   it("keeps the empty-doc invariant when the image is the only content block", () => {
     const editor = editorFrom(imageOnlyDoc());
-    const next = deleteObjectSelection(editor, config, IMAGE_ID);
+    applyEdit(editor, deleteObjectSelection(editor, IMAGE_ID));
+    const next = editor;
 
-    expect(getBlock(next.state, IMAGE_ID)).toBeNull();
+    expect(getBlock(next.document, IMAGE_ID)).toBeNull();
     // The caret must land on a real content-bearing leaf (a freshly seeded
     // paragraph), never the container root.
-    const caretBlock = getBlock(next.state, next.selection.focus.blockId);
+    const caretBlock = getBlock(next.document, next.selection.focus.blockId);
     expect(caretBlock).not.toBeNull();
     expect(caretBlock?.inlineContent).not.toBeNull();
-    expect(next.selection.focus.blockId).not.toBe(next.state.rootId);
+    expect(next.selection.focus.blockId).not.toBe(next.document.rootId);
     expect(next.selection.focus.offset).toBe(0);
   });
 });
@@ -184,10 +186,11 @@ describe("deleteObjectSelection (#525)", () => {
 describe("replaceObjectWithText (#525)", () => {
   it("replaces the image with the typed text at the following block's start, caret after it", () => {
     const editor = editorFrom(standardDoc());
-    const next = replaceObjectWithText(editor, config, IMAGE_ID, "x");
+    applyEdit(editor, replaceObjectWithText(editor, IMAGE_ID, "x"));
+    const next = editor;
 
-    expect(getBlock(next.state, IMAGE_ID)).toBeNull();
-    expect(textOf(next.state, TRAILING_ID).startsWith("x")).toBe(true);
+    expect(getBlock(next.document, IMAGE_ID)).toBeNull();
+    expect(textOf(next.document, TRAILING_ID).startsWith("x")).toBe(true);
     expect(next.selection.focus.blockId).toBe(TRAILING_ID);
     expect(next.selection.focus.offset).toBe(1);
     expect(next.selection.anchor).toEqual(next.selection.focus);
@@ -195,13 +198,14 @@ describe("replaceObjectWithText (#525)", () => {
 
   it("is one undo entry restoring the image", () => {
     const editor = editorFrom(standardDoc());
-    const next = replaceObjectWithText(editor, config, IMAGE_ID, "x");
-    expect(getBlock(next.state, IMAGE_ID)).toBeNull();
+    applyEdit(editor, replaceObjectWithText(editor, IMAGE_ID, "x"));
+    const next = editor;
+    expect(getBlock(next.document, IMAGE_ID)).toBeNull();
 
-    const undone = reduceEditor(next, { type: "UNDO" }, config);
-    expect(getBlock(undone.state, IMAGE_ID)?.type).toBe("image");
+    next.dispatch({ type: "UNDO" });
+    expect(getBlock(next.document, IMAGE_ID)?.type).toBe("image");
     // After ONE undo the typed text is gone too (single entry).
-    expect(textOf(undone.state, TRAILING_ID)).toBe("");
+    expect(textOf(next.document, TRAILING_ID)).toBe("");
   });
 });
 
@@ -210,39 +214,47 @@ describe("moveOffObject (#525)", () => {
     const editor = editorFrom(standardDoc());
     const canUndoBefore = editor.history.canUndo();
 
-    const next = moveOffObject(editor, IMAGE_ID, "forward");
+    const doc0 = editor.document;
+    applyEdit(editor, moveOffObject(editor, IMAGE_ID, "forward"));
+    const next = editor;
 
-    expect(getBlock(next.state, IMAGE_ID)?.type).toBe("image");
+    expect(getBlock(next.document, IMAGE_ID)?.type).toBe("image");
     expect(next.selection.focus.blockId).toBe(TRAILING_ID);
     expect(next.selection.focus.offset).toBe(0);
     expect(next.selection.anchor).toEqual(next.selection.focus);
     // Pure selection move: history + state reference untouched.
     expect(next.history.canUndo()).toBe(canUndoBefore);
-    expect(next.state).toBe(editor.state);
+    expect(next.document).toBe(doc0);
   });
 
   it("backward: caret at the previous content block's end", () => {
     const editor = editorFrom(standardDoc());
-    const prevLen = blockLength(editor.state, PARA_ID);
+    const prevLen = blockLength(editor.document, PARA_ID);
 
-    const next = moveOffObject(editor, IMAGE_ID, "backward");
+    const doc0 = editor.document;
+    applyEdit(editor, moveOffObject(editor, IMAGE_ID, "backward"));
+    const next = editor;
 
-    expect(getBlock(next.state, IMAGE_ID)?.type).toBe("image");
+    expect(getBlock(next.document, IMAGE_ID)?.type).toBe("image");
     expect(next.selection.focus.blockId).toBe(PARA_ID);
     expect(next.selection.focus.offset).toBe(prevLen);
-    expect(next.state).toBe(editor.state);
+    expect(next.document).toBe(doc0);
   });
 
-  it("forward with no following content block: keeps the caret on the object", () => {
+  it("forward from an image authored last: the paragraph invariant I put after it takes the caret", () => {
     const editor = editorFrom(imageLastDoc());
-    const next = moveOffObject(editor, IMAGE_ID, "forward");
-    // No next content block → unchanged (still the object selection).
-    expect(next).toBe(editor);
+    const after = getBlock(editor.document, IMAGE_ID)?.nextSiblingId ?? null;
+    applyEdit(editor, moveOffObject(editor, IMAGE_ID, "forward"));
+    const next = editor;
+    expect(next.selection.focus).toEqual({ blockId: after, offset: 0 });
   });
 
   it("backward with no preceding content block: keeps the caret on the object", () => {
     const editor = editorFrom(imageOnlyDoc());
-    const next = moveOffObject(editor, IMAGE_ID, "backward");
-    expect(next).toBe(editor);
+    const doc0 = editor.document;
+    const sel0 = editor.selection;
+    applyEdit(editor, moveOffObject(editor, IMAGE_ID, "backward"));
+    expect(editor.document).toBe(doc0);
+    expect(editor.selection).toBe(sel0);
   });
 });

@@ -1,4 +1,4 @@
-/// Block traversal — document-order navigation across the block tree.
+/// Block traversal — document-order navigation across all three block trees.
 ///
 /// Port of `block-traversal.ts`.
 library;
@@ -7,32 +7,44 @@ import 'block.dart';
 import 'block_id.dart';
 import 'state.dart';
 
+Block? _resolve(State state, BlockId id) => resolveBlock(state, id)?.block;
+
 /// Next block in document order (depth-first pre-order).
 ///
 /// 1. If current has children → first child.
 /// 2. Else if current has a next sibling → next sibling.
 /// 3. Else walk up to the nearest ancestor that has a next sibling.
 ///
-/// Returns null at end of document.
+/// Works across all three trees (main, embedContents, templateContents).
 Block? nextBlockInDocOrder(State state, Block block) {
-  // 1. First child
   if (block.firstChildId != null) {
-    return getBlock(state, block.firstChildId!);
+    return _resolve(state, block.firstChildId!);
   }
+  return nextBlockAfterSubtree(state, block);
+}
 
-  // 2. Next sibling or ancestor's next sibling
+/// The next block in document order AFTER [block]'s whole subtree (never
+/// descends into [block]). Returns null at end of document/tree.
+Block? nextBlockAfterSubtree(State state, Block block) {
+  final bound = blockCount(state) + 1;
+  var steps = 0;
   Block? current = block;
   while (current != null) {
+    steps++;
+    if (steps > bound) {
+      throw StateError(
+        'nextBlockInDocOrder: cycle detected in block tree (visited >$bound blocks)',
+      );
+    }
     if (current.nextSiblingId != null) {
-      return getBlock(state, current.nextSiblingId!);
+      return _resolve(state, current.nextSiblingId!);
     }
     if (current.parentId != null) {
-      current = getBlock(state, current.parentId!);
+      current = _resolve(state, current.parentId!);
     } else {
       current = null;
     }
   }
-
   return null;
 }
 
@@ -41,23 +53,29 @@ Block? nextBlockInDocOrder(State state, Block block) {
 /// 1. If current has a prev sibling → last descendant of that sibling.
 /// 2. Else → parent.
 ///
-/// Returns null at start of document.
+/// Works across all three trees.
 Block? prevBlockInDocOrder(State state, Block block) {
-  // 1. Previous sibling → last descendant
   if (block.prevSiblingId != null) {
-    var prev = getBlock(state, block.prevSiblingId!);
+    var prev = _resolve(state, block.prevSiblingId!);
     if (prev == null) return null;
-    // Walk to the last descendant.
+    final bound = blockCount(state) + 1;
+    var steps = 0;
     while (prev!.lastChildId != null) {
-      prev = getBlock(state, prev.lastChildId!);
-      if (prev == null) break;
+      steps++;
+      if (steps > bound) {
+        throw StateError(
+          'prevBlockInDocOrder: cycle detected in block tree (visited >$bound blocks)',
+        );
+      }
+      final next = _resolve(state, prev.lastChildId!);
+      if (next == null) break;
+      prev = next;
     }
     return prev;
   }
 
-  // 2. Parent
   if (block.parentId != null) {
-    return getBlock(state, block.parentId!);
+    return _resolve(state, block.parentId!);
   }
 
   return null;
@@ -66,12 +84,19 @@ Block? prevBlockInDocOrder(State state, Block block) {
 /// Walk from [block] up to the root, collecting ancestor blocks.
 ///
 /// Returns the chain from [block] (index 0) to the root (last index).
-/// The [block] itself is included.
 List<Block> ancestorChain(State state, Block block) {
   final chain = <Block>[block];
+  final bound = blockCount(state) + 1;
+  var steps = 0;
   var current = block;
   while (current.parentId != null) {
-    final parent = getBlock(state, current.parentId!);
+    steps++;
+    if (steps > bound) {
+      throw StateError(
+        'ancestorChain: cycle detected in block tree (visited >$bound blocks)',
+      );
+    }
+    final parent = _resolve(state, current.parentId!);
     if (parent == null) break;
     chain.add(parent);
     current = parent;
@@ -81,9 +106,17 @@ List<Block> ancestorChain(State state, Block block) {
 
 /// The first leaf block in the subtree rooted at [block].
 Block firstLeafBlock(State state, Block block) {
+  final bound = blockCount(state) + 1;
+  var steps = 0;
   var current = block;
   while (current.firstChildId != null) {
-    final child = getBlock(state, current.firstChildId!);
+    steps++;
+    if (steps > bound) {
+      throw StateError(
+        'firstLeafBlock: cycle detected in block tree (visited >$bound blocks)',
+      );
+    }
+    final child = _resolve(state, current.firstChildId!);
     if (child == null) break;
     current = child;
   }
@@ -92,9 +125,17 @@ Block firstLeafBlock(State state, Block block) {
 
 /// The last leaf block in the subtree rooted at [block].
 Block lastLeafBlock(State state, Block block) {
+  final bound = blockCount(state) + 1;
+  var steps = 0;
   var current = block;
   while (current.lastChildId != null) {
-    final child = getBlock(state, current.lastChildId!);
+    steps++;
+    if (steps > bound) {
+      throw StateError(
+        'lastLeafBlock: cycle detected in block tree (visited >$bound blocks)',
+      );
+    }
+    final child = _resolve(state, current.lastChildId!);
     if (child == null) break;
     current = child;
   }
@@ -119,11 +160,48 @@ Block? prevLeafBlock(State state, Block block) {
   return prev;
 }
 
-/// Iterate over all blocks in the document tree in document order.
+/// The document's top-level content block IDs in order.
+///
+/// Handles both `section`-wrapped roots (flattening each section's children)
+/// and direct root children (paragraphs/tables/etc. directly under root).
+List<BlockId> topLevelBlockIds(State state) {
+  final out = <BlockId>[];
+  final root = _resolve(state, state.rootId);
+  if (root == null) return out;
+
+  final bound = blockCount(state) + 1;
+  var steps = 0;
+  var childId = root.firstChildId;
+  while (childId != null) {
+    steps++;
+    if (steps > bound) {
+      throw StateError('topLevelBlockIds: cycle in the sibling chain');
+    }
+    final child = _resolve(state, childId);
+    if (child == null) break;
+    if (child.type == 'section') {
+      var secChildId = child.firstChildId;
+      while (secChildId != null) {
+        steps++;
+        if (steps > bound) {
+          throw StateError('topLevelBlockIds: cycle in the sibling chain');
+        }
+        out.add(secChildId);
+        secChildId = _resolve(state, secChildId)?.nextSiblingId;
+      }
+    } else {
+      out.add(child.id);
+    }
+    childId = child.nextSiblingId;
+  }
+  return out;
+}
+
+/// Iterate over all blocks in the tree rooted at [rootId] in document order.
 Iterable<Block> iterateBlocksInDocumentOrder(State state,
     [BlockId? rootId]) sync* {
   rootId ??= state.rootId;
-  final root = getBlock(state, rootId);
+  final root = _resolve(state, rootId);
   if (root == null) return;
 
   var current = root;
@@ -135,11 +213,11 @@ Iterable<Block> iterateBlocksInDocumentOrder(State state,
   }
 }
 
-/// Iterate over all leaf blocks in the document tree in document order.
+/// Iterate over all leaf blocks in the tree rooted at [rootId] in document order.
 Iterable<Block> iterateLeafBlocksInDocumentOrder(State state,
     [BlockId? rootId]) sync* {
   rootId ??= state.rootId;
-  final root = getBlock(state, rootId);
+  final root = _resolve(state, rootId);
   if (root == null) return;
 
   var current = root.isLeaf ? root : firstLeafBlock(state, root);
