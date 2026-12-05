@@ -2,13 +2,14 @@ library;
 
 import 'doc.dart';
 import 'id.dart';
-import 'structs.dart';
 import 'update_codec.dart';
 
 typedef YUpdateSend = void Function(List<int> update);
 
-/// Host transport adapter for YDoc updates. The provider keeps a state-vector
-/// frontier so only newly-created structs are sent after the first emission.
+/// Host transport adapter for YDoc updates. Like a Yjs provider, it forwards
+/// the update of every local transaction (`doc.on('update')`), including
+/// delete-only transactions, and ignores the transactions it applied itself
+/// ([origin]). It also keeps a state-vector frontier for [encodeSync].
 class YDocProvider {
   final YDoc doc;
   final YUpdateSend send;
@@ -21,7 +22,11 @@ class YDocProvider {
       required this.send,
       this.v2 = false,
       this.origin = 'remote'}) {
-    doc.onUpdate(_onUpdate);
+    if (v2) {
+      doc.onUpdateV2(_onUpdate);
+    } else {
+      doc.onUpdateV1(_onUpdate);
+    }
   }
 
   List<int> encodeSync() {
@@ -51,11 +56,16 @@ class YDocProvider {
     _sent = doc.store.stateVector;
   }
 
-  void dispose() => doc.offUpdate(_onUpdate);
+  void dispose() {
+    doc.offUpdateV1(_onUpdate);
+    doc.offUpdateV2(_onUpdate);
+  }
 
-  void _onUpdate(List<YStruct> structs, Object? transactionOrigin) {
-    final update = encodeSync();
-    if (update.isNotEmpty) send(update);
+  void _onUpdate(
+      List<int> update, Object? transactionOrigin, YTransaction transaction) {
+    if (transactionOrigin == origin) return;
+    _sent = doc.store.stateVector;
+    send(update);
   }
 }
 

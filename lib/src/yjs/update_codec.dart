@@ -304,9 +304,8 @@ class YStructUpdate {
 
 /// Byte-compatible implementation of the Yjs update V1 container format.
 ///
-/// The Dart store currently models GC, Skip, ContentString and ContentAny.
-/// Other Yjs item content references are rejected instead of being silently
-/// encoded using a private format.
+/// Every Yjs struct (GC, Skip) and item content reference (1-9) is modelled;
+/// ContentJSON (ref 2) round-trips as [YJsonContent].
 class YStructUpdateCodec {
   static List<int> encode(YStructUpdate update) =>
       _encodeWith(update, UpdateEncoderV1());
@@ -378,6 +377,7 @@ class YStructUpdateCodec {
       case YItem():
         final contentRef = switch (struct.content) {
           YDeletedContent() => 1,
+          YJsonContent() => 2,
           YBinaryContent() => 3,
           String() => 4,
           YEmbedContent() => 5,
@@ -424,6 +424,14 @@ class YStructUpdateCodec {
             throw StateError('ContentString length does not match item length');
           }
           encoder.writeString(value);
+        } else if (struct.content case YJsonContent values) {
+          // Yjs ContentJSON.write: one string per element, also in V2 (the
+          // string channel), never through writeJSON/writeAny.
+          if (values.length != struct.length) {
+            throw StateError('ContentJSON length does not match item length');
+          }
+          encoder.writeLen(values.length);
+          for (final value in values.encoded) encoder.writeString(value);
         } else if (struct.content case List values) {
           if (values.length != struct.length) {
             throw StateError('ContentAny length does not match item length');
@@ -508,10 +516,11 @@ class YStructUpdateCodec {
   static List<dynamic> _readAnyContent(YUpdateDecoder decoder) =>
       List<dynamic>.generate(decoder.readLen(), (_) => decoder.readAny());
 
-  static List<dynamic> _readJsonContent(YUpdateDecoder decoder) =>
-      List<dynamic>.generate(decoder.readLen(), (_) {
-        return decoder.readJson();
-      });
+  /// Yjs readContentJSON: every element is a string (`'undefined'` or
+  /// JSON), read through `readString` in both V1 and V2.
+  static YJsonContent _readJsonContent(YUpdateDecoder decoder) =>
+      YJsonContent.fromEncoded(List<String>.generate(
+          decoder.readLen(), (_) => decoder.readString()));
 
   static void _writeDeleteSet(YUpdateEncoder encoder, YIdSet deleteSet) {
     final clients = deleteSet.clients.entries.toList()
@@ -1004,6 +1013,7 @@ YStructUpdate _obfuscate(YStructUpdate update,
                       _formatCacheKey(value), () => {'i': i}))
           : content,
       String() => ('${i % 10}' * content.length),
+      YJsonContent() => YJsonContent(List<dynamic>.filled(content.length, i)),
       List() => List<dynamic>.filled(content.length, i),
       _ => throw StateError('Unexpected item content ${content.runtimeType}'),
     };

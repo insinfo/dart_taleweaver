@@ -1,10 +1,58 @@
 library;
 
 import 'doc.dart';
+import 'events.dart';
 import 'id.dart';
 import 'ids.dart';
 import 'structs.dart';
 import 'types.dart';
+
+/// Yjs `UndoManagerOptions.deleteFilter`: an undo/redo only deletes the
+/// items for which the filter returns `true`.
+typedef YUndoDeleteFilter = bool Function(YItem item);
+
+/// Yjs `UndoManagerOptions.captureTransaction`: transactions for which this
+/// returns `false` are not captured.
+typedef YUndoCaptureTransaction = bool Function(YTransaction transaction);
+
+/// Yjs `StackItemEvent` (`stack-item-added` / `stack-item-updated` /
+/// `stack-item-popped`).
+class YUndoStackItemEvent {
+  final YUndoStackItem stackItem;
+
+  /// Origin of the transaction that produced the event (the undo manager
+  /// itself for undo/redo transactions).
+  final Object? origin;
+
+  /// `'undo'` when the item lives (or lived) on the undo stack, `'redo'`
+  /// for the redo stack.
+  final String type;
+
+  /// Types changed by the transaction, with their ancestors.
+  final Map<YType, List<YEvent>> changedParentTypes;
+
+  const YUndoStackItemEvent({
+    required this.stackItem,
+    required this.origin,
+    required this.type,
+    required this.changedParentTypes,
+  });
+}
+
+/// Yjs `stack-cleared` event payload.
+class YUndoStackClearedEvent {
+  final bool undoStackCleared;
+  final bool redoStackCleared;
+
+  const YUndoStackClearedEvent({
+    required this.undoStackCleared,
+    required this.redoStackCleared,
+  });
+}
+
+typedef YUndoStackItemListener = void Function(
+    YUndoStackItemEvent event, YUndoManager undoManager);
+typedef YUndoStackClearedListener = void Function(YUndoStackClearedEvent event);
 
 class _StoreSnapshot {
   final List<YStruct> structs;
@@ -26,6 +74,10 @@ class _StoreSnapshot {
 class YUndoStackItem {
   final YIdSet insertions;
   final YIdSet deletions;
+
+  /// Yjs `StackItem.meta`: application metadata (e.g. a selection range)
+  /// stored on `stack-item-added` and restored on `stack-item-popped`.
+  final Map<Object?, Object?> meta = {};
   final bool _isCrdt;
   final _StoreSnapshot? _before;
   final _StoreSnapshot? _after;
@@ -62,8 +114,24 @@ class YUndoManager {
   final YDoc doc;
   final int maxStackDepth;
   final int captureTimeout;
+
+  /// Origins whose transactions are captured. Like Yjs, an entry may also
+  /// be a [Type]: an origin is tracked when its `runtimeType` is in the set
+  /// (Yjs `trackedOrigins.has(origin.constructor)`).
   final Set<Object?> trackedOrigins;
   final List<YType>? scope;
+
+  /// Yjs `deleteFilter`: undo/redo only deletes items accepted by it.
+  YUndoDeleteFilter deleteFilter;
+
+  /// Yjs `captureTransaction`: transactions rejected by it are not captured.
+  YUndoCaptureTransaction? captureTransaction;
+
+  /// Yjs `ignoreRemoteAttributeChanges` (formerly `ignoreRemoteMapChanges`):
+  /// when `true`, undoing/redoing a map entry overwrites a concurrent remote
+  /// change of the same key instead of being skipped.
+  bool ignoreRemoteAttributeChanges;
+
   final List<YUndoStackItem> _undo = [];
   final List<YUndoStackItem> _redo = [];
   _CaptureState? _capture;
@@ -72,19 +140,108 @@ class YUndoManager {
   int? _lastCaptureAt;
   bool _undoing = false;
   bool _redoing = false;
+  YUndoStackItem? _currStackItem;
+  YTransaction? _activeTransaction;
+  YTransaction? _ownTransaction;
+  final List<YUndoStackItemListener> _addedListeners = [];
+  final List<YUndoStackItemListener> _updatedListeners = [];
+  final List<YUndoStackItemListener> _poppedListeners = [];
+  final List<YUndoStackClearedListener> _clearedListeners = [];
 
   YUndoManager(this.doc,
       {this.maxStackDepth = 100,
       this.captureTimeout = 500,
       Set<Object?>? trackedOrigins,
-      this.scope})
-      : trackedOrigins = trackedOrigins ?? {null} {
+      this.scope,
+      YUndoDeleteFilter? deleteFilter,
+      this.captureTransaction,
+      bool ignoreRemoteAttributeChanges = false,
+      bool? ignoreRemoteMapChanges})
+      : trackedOrigins = trackedOrigins ?? {null},
+        deleteFilter = deleteFilter ?? _acceptAll,
+        ignoreRemoteAttributeChanges =
+            ignoreRemoteMapChanges ?? ignoreRemoteAttributeChanges {
     doc.onBeforeTransaction(_onBeforeTransaction);
     doc.onAfterTransaction(_onAfterTransaction);
   }
 
+  static bool _acceptAll(YItem _) => true;
+
+  /// Alias of [ignoreRemoteAttributeChanges] (Yjs v13 option name).
+  bool get ignoreRemoteMapChanges => ignoreRemoteAttributeChanges;
+  set ignoreRemoteMapChanges(bool value) =>
+      ignoreRemoteAttributeChanges = value;
+
   bool get canUndo => _undo.isNotEmpty;
   bool get canRedo => _redo.isNotEmpty;
+
+  /// Whether [undo] is running (Yjs `UndoManager.undoing`).
+  bool get undoing => _undoing;
+
+  /// Whether [redo] is running (Yjs `UndoManager.redoing`).
+  bool get redoing => _redoing;
+
+  /// The stack item being undone/redone while [undoing] or [redoing]
+  /// (Yjs `currStackItem`); `null` otherwise. Observers of the undo/redo
+  /// transaction can read its [YUndoStackItem.meta].
+  YUndoStackItem? get currStackItem => _currStackItem;
+
+  void addTrackedOrigin(Object? origin) => trackedOrigins.add(origin);
+  void removeTrackedOrigin(Object? origin) => trackedOrigins.remove(origin);
+
+  /// Yjs `stack-item-added`: a stack item was pushed to the undo or redo
+  /// stack. Store metadata in `event.stackItem.meta`.
+  void onStackItemAdded(YUndoStackItemListener listener) =>
+      _addedListeners.add(listener);
+  void offStackItemAdded(YUndoStackItemListener listener) =>
+      _addedListeners.remove(listener);
+
+  /// Yjs `stack-item-updated`: a captured change was merged into the last
+  /// stack item.
+  void onStackItemUpdated(YUndoStackItemListener listener) =>
+      _updatedListeners.add(listener);
+  void offStackItemUpdated(YUndoStackItemListener listener) =>
+      _updatedListeners.remove(listener);
+
+  /// Yjs `stack-item-popped`: a stack item was undone or redone.
+  void onStackItemPopped(YUndoStackItemListener listener) =>
+      _poppedListeners.add(listener);
+  void offStackItemPopped(YUndoStackItemListener listener) =>
+      _poppedListeners.remove(listener);
+
+  /// Yjs `stack-cleared`.
+  void onStackCleared(YUndoStackClearedListener listener) =>
+      _clearedListeners.add(listener);
+  void offStackCleared(YUndoStackClearedListener listener) =>
+      _clearedListeners.remove(listener);
+
+  void _emit(List<YUndoStackItemListener> listeners, YUndoStackItem item,
+      Object? origin, String type, YTransaction? transaction) {
+    if (listeners.isEmpty) return;
+    final event = YUndoStackItemEvent(
+      stackItem: item,
+      origin: origin,
+      type: type,
+      changedParentTypes:
+          transaction?.changedParentTypes ?? <YType, List<YEvent>>{},
+    );
+    for (final listener in List<YUndoStackItemListener>.of(listeners)) {
+      listener(event, this);
+    }
+  }
+
+  void _emitCleared(bool undoStackCleared, bool redoStackCleared) {
+    final event = YUndoStackClearedEvent(
+        undoStackCleared: undoStackCleared, redoStackCleared: redoStackCleared);
+    for (final listener
+        in List<YUndoStackClearedListener>.of(_clearedListeners)) {
+      listener(event);
+    }
+  }
+
+  bool _isTracked(Object? origin) =>
+      trackedOrigins.contains(origin) ||
+      (origin != null && trackedOrigins.contains(origin.runtimeType));
 
   /// Detaches transaction observers and releases captured history.
   /// Subsequent document mutations are intentionally not tracked by this
@@ -92,7 +249,13 @@ class YUndoManager {
   void dispose() {
     doc.offBeforeTransaction(_onBeforeTransaction);
     doc.offAfterTransaction(_onAfterTransaction);
-    clear();
+    _undo.clear();
+    _redo.clear();
+    _resetCapture();
+    _addedListeners.clear();
+    _updatedListeners.clear();
+    _poppedListeners.clear();
+    _clearedListeners.clear();
   }
 
   List<YUndoStackItem> get undoStack => List.unmodifiable(_undo);
@@ -111,7 +274,10 @@ class YUndoManager {
     _captureStartedAt = timestampMs ?? DateTime.now().millisecondsSinceEpoch;
   }
 
-  void endCapture({Object? origin, int? timestampMs}) {
+  void endCapture({Object? origin, int? timestampMs}) =>
+      _endCapture(origin: origin, timestampMs: timestampMs);
+
+  void _endCapture({Object? origin, int? timestampMs, bool discard = false}) {
     if (_undoing || _redoing) return;
     if (_captureDepth > 1) {
       _captureDepth--;
@@ -122,11 +288,13 @@ class YUndoManager {
     _capture = null;
     _captureDepth = 0;
     _captureStartedAt = null;
-    if (before == null ||
+    if (discard ||
+        before == null ||
         identical(origin, this) ||
-        !trackedOrigins.contains(origin)) {
+        !_isTracked(origin)) {
       return;
     }
+    final transaction = _activeTransaction;
 
     final insertions =
         _diffInsertions(before.stateVector, doc.store.stateVector);
@@ -146,21 +314,29 @@ class YUndoManager {
       final filteredDeletions = _filterByScope(deletions);
       if (filteredInsertions.isEmpty && filteredDeletions.isEmpty) return;
 
+      // Like Yjs, a new tracked change clears the redo stack first.
+      _clearRedoStack();
+      final YUndoStackItem item;
+      final bool merged;
       if (canMerge && _undo.last._isCrdt) {
-        final previous = _undo.last;
-        _mergeIdSet(previous.insertions, filteredInsertions);
-        _mergeIdSet(previous.deletions, filteredDeletions);
+        item = _undo.last;
+        _mergeIdSet(item.insertions, filteredInsertions);
+        _mergeIdSet(item.deletions, filteredDeletions);
+        merged = true;
       } else {
-        _undo.add(YUndoStackItem(
+        item = YUndoStackItem(
           insertions: filteredInsertions,
           deletions: filteredDeletions,
-        ));
+        );
+        _undo.add(item);
+        merged = false;
       }
       _lastCaptureAt = endedAt;
-      _redo.clear();
       while (maxStackDepth > 0 && _undo.length > maxStackDepth) {
         _undo.removeAt(0);
       }
+      _emit(merged ? _updatedListeners : _addedListeners, item, origin, 'undo',
+          transaction);
       return;
     }
 
@@ -170,23 +346,25 @@ class YUndoManager {
         _same(before.snapshot, afterSnapshot)) {
       return;
     }
-    if (canMerge && !_undo.last._isCrdt) {
-      final previous = _undo.removeLast();
-      _undo.add(YUndoStackItem._snapshot(
-        before: previous._before!,
-        after: afterSnapshot,
-      ));
-    } else {
-      _undo.add(YUndoStackItem._snapshot(
-        before: before.snapshot,
-        after: afterSnapshot,
-      ));
-    }
+    _clearRedoStack();
+    final merged = canMerge && !_undo.last._isCrdt;
+    final item = YUndoStackItem._snapshot(
+      before: merged ? _undo.removeLast()._before! : before.snapshot,
+      after: afterSnapshot,
+    );
+    _undo.add(item);
     _lastCaptureAt = endedAt;
-    _redo.clear();
     while (maxStackDepth > 0 && _undo.length > maxStackDepth) {
       _undo.removeAt(0);
     }
+    _emit(merged ? _updatedListeners : _addedListeners, item, origin, 'undo',
+        transaction);
+  }
+
+  void _clearRedoStack() {
+    if (_redo.isEmpty) return;
+    _redo.clear();
+    _emitCleared(false, true);
   }
 
   /// Executes [operation] inside one undo capture, including nested calls.
@@ -200,57 +378,78 @@ class YUndoManager {
     }
   }
 
-  void undo() {
-    if (_undo.isEmpty) return;
+  /// Undoes the last stack item that still changes the document. Returns
+  /// the popped stack item, or `null` when nothing was undone.
+  YUndoStackItem? undo() {
+    if (_undo.isEmpty) return null;
     _undoing = true;
     try {
-      // Like Yjs, keep popping until a stack item actually changes the
-      // document (items may have become obsolete through remote edits).
-      while (_undo.isNotEmpty) {
-        final entry = _undo.removeLast();
-        if (entry._isCrdt) {
-          final inverse = _popCrdtStackItem(entry);
-          if (inverse == null) continue;
-          _redo.add(inverse);
-        } else {
-          _restoreSnapshot(entry._before!);
-          _redo.add(entry);
-        }
-        break;
-      }
+      return _popStackItem(_undo, _redo, 'undo');
     } finally {
       _undoing = false;
       _lastCaptureAt = null;
     }
   }
 
-  void redo() {
-    if (_redo.isEmpty) return;
+  /// Redoes the last undone stack item. Returns the popped stack item, or
+  /// `null` when nothing was redone.
+  YUndoStackItem? redo() {
+    if (_redo.isEmpty) return null;
     _redoing = true;
     try {
-      // Like Yjs, keep popping until a stack item actually changes the
-      // document (items may have become obsolete through remote edits).
-      while (_redo.isNotEmpty) {
-        final entry = _redo.removeLast();
-        if (entry._isCrdt) {
-          final inverse = _popCrdtStackItem(entry);
-          if (inverse == null) continue;
-          _undo.add(inverse);
-        } else {
-          _restoreSnapshot(entry._after!);
-          _undo.add(entry);
-        }
-        break;
-      }
+      return _popStackItem(_redo, _undo, 'redo');
     } finally {
       _redoing = false;
       _lastCaptureAt = null;
     }
   }
 
-  void clear() {
-    _undo.clear();
-    _redo.clear();
+  /// Yjs `popStackItem`: keeps popping until a stack item actually changes
+  /// the document (items may have become obsolete through remote edits).
+  /// The inverse item is pushed to [target] (`stack-item-added`), then
+  /// `stack-item-popped` is emitted for the popped item.
+  YUndoStackItem? _popStackItem(List<YUndoStackItem> stack,
+      List<YUndoStackItem> target, String eventType) {
+    try {
+      while (stack.isNotEmpty) {
+        final entry = stack.removeLast();
+        _ownTransaction = null;
+        final YUndoStackItem? inverse;
+        if (entry._isCrdt) {
+          inverse = _popCrdtStackItem(entry);
+          if (inverse == null) continue;
+        } else {
+          _currStackItem = entry;
+          _restoreSnapshot(
+              eventType == 'undo' ? entry._before! : entry._after!);
+          inverse = YUndoStackItem._snapshot(
+              before: entry._before!, after: entry._after!);
+        }
+        final transaction = _ownTransaction;
+        target.add(inverse);
+        _emit(_addedListeners, inverse, this,
+            eventType == 'undo' ? 'redo' : 'undo', transaction);
+        _emit(_poppedListeners, entry, this, eventType, transaction);
+        return entry;
+      }
+      return null;
+    } finally {
+      _currStackItem = null;
+      _ownTransaction = null;
+    }
+  }
+
+  /// Clears the undo and/or redo stack (Yjs `clear`), emitting
+  /// `stack-cleared` when something was cleared.
+  void clear({bool clearUndoStack = true, bool clearRedoStack = true}) {
+    final emit = (clearUndoStack && canUndo) || (clearRedoStack && canRedo);
+    if (clearUndoStack) _undo.clear();
+    if (clearRedoStack) _redo.clear();
+    if (clearUndoStack && clearRedoStack) _resetCapture();
+    if (emit) _emitCleared(clearUndoStack, clearRedoStack);
+  }
+
+  void _resetCapture() {
     _capture = null;
     _captureDepth = 0;
     _captureStartedAt = null;
@@ -266,18 +465,51 @@ class YUndoManager {
   }
 
   void _onAfterTransaction(YTransaction transaction) {
-    if (identical(transaction.origin, this)) return;
-    endCapture(origin: transaction.origin);
+    if (identical(transaction.origin, this)) {
+      _ownTransaction = transaction;
+      return;
+    }
+    final capture = captureTransaction;
+    _activeTransaction = transaction;
+    try {
+      _endCapture(
+          origin: transaction.origin,
+          discard: capture != null && !capture(transaction));
+    } finally {
+      _activeTransaction = null;
+    }
   }
 
   YUndoStackItem? _popCrdtStackItem(YUndoStackItem item) {
-    final nextInsertions = YIdSet();
-    final nextDeletions = YIdSet();
     final svBefore = YStateVector(doc.store.stateVector.clocks);
     final dsBefore = doc.store.deleteSet.copy();
 
+    var performedDelete = false;
+
+    /// Deletes the live parts of `[clock, clock + length)` of [client].
+    void deleteLive(int client, int clock, int length) {
+      final end = clock + length;
+      while (clock < end) {
+        final idx = doc.store.getIndex(YId(client, clock));
+        if (idx.index < 0) return;
+        final struct = idx.structs[idx.index];
+        final offset = clock - struct.id.clock;
+        final available = struct.length - offset;
+        final take = available < end - clock ? available : end - clock;
+        if (struct is YItem && !struct.deleted) {
+          doc.store.deleteRange(YId(client, clock), take);
+          doc.applyRemoteDelete(struct, offset: offset, length: take);
+          performedDelete = true;
+        }
+        clock += take;
+      }
+    }
+
     doc.transact(() {
-      // 1. Delete items that were inserted by this stack item.
+      // 1. Collect the live items inserted by this stack item, following
+      //    `redone` links for items that were deleted and re-inserted by an
+      //    undo step (Yjs `followRedone`).
+      final itemsToDelete = <({YId id, int length})>[];
       for (final entry in item.insertions.clients.entries) {
         final client = entry.key;
         for (final range in entry.value) {
@@ -294,12 +526,8 @@ class YUndoManager {
             final take =
                 available < range.end - clock ? available : range.end - clock;
             if (struct is YItem && !struct.deleted) {
-              doc.store.deleteRange(YId(client, clock), take);
-              doc.applyRemoteDelete(struct, offset: offset, length: take);
-              nextDeletions.add(client, clock, take);
+              itemsToDelete.add((id: YId(client, clock), length: take));
             } else if (struct is YItem && struct.deleted) {
-              // Follow redone pointers if this item was previously deleted and
-              // later re-inserted by an undo step.
               for (var k = 0; k < take; k++) {
                 var targetId = YId(client, clock + k);
                 final seen = <YId>{};
@@ -307,24 +535,36 @@ class YUndoManager {
                     seen.add(targetId)) {
                   targetId = doc.store.redone[targetId]!;
                 }
-                if (targetId != YId(client, clock + k)) {
-                  final rIdx = doc.store.getIndex(targetId);
-                  if (rIdx.index >= 0) {
-                    final rStruct = rIdx.structs[rIdx.index];
-                    if (rStruct is YItem && !rStruct.deleted) {
-                      final rOffset = targetId.clock - rStruct.id.clock;
-                      doc.store.deleteRange(targetId, 1);
-                      doc.applyRemoteDelete(rStruct,
-                          offset: rOffset, length: 1);
-                      nextDeletions.add(targetId.client, targetId.clock, 1);
-                    }
-                  }
+                if (targetId == YId(client, clock + k)) continue;
+                final rIdx = doc.store.getIndex(targetId);
+                if (rIdx.index < 0) continue;
+                final rStruct = rIdx.structs[rIdx.index];
+                if (rStruct is YItem && !rStruct.deleted) {
+                  itemsToDelete.add((id: targetId, length: 1));
                 }
               }
             }
             clock += take;
           }
         }
+      }
+
+      // Like Yjs, delete in reverse order so that children are deleted
+      // before their parents (more information is available to
+      // [deleteFilter]), and only the items accepted by the filter.
+      for (final target in itemsToDelete.reversed) {
+        final idx = doc.store.getIndex(target.id);
+        if (idx.index < 0) continue;
+        final struct = idx.structs[idx.index];
+        if (struct is! YItem || struct.deleted) continue;
+        final offset = target.id.clock - struct.id.clock;
+        final available = struct.length - offset;
+        final length = available < target.length ? available : target.length;
+        final candidate = offset == 0 && length == struct.length
+            ? struct
+            : YStructStore.sliceForCodec(struct, offset, length) as YItem;
+        if (!deleteFilter(candidate)) continue;
+        deleteLive(target.id.client, target.id.clock, target.length);
       }
 
       // 2. Re-insert items that were deleted by this stack item (excluding
@@ -377,13 +617,18 @@ class YUndoManager {
         }
         pending = deferred;
       }
+
+      // Yjs sets `currStackItem` inside the transaction, so observers of
+      // the undo/redo transaction can read it.
+      if (performedDelete || doc.store.stateVector != svBefore) {
+        _currStackItem = item;
+      }
     }, origin: this);
 
     // Like Yjs, the inverse stack item records everything the transaction
     // changed, including children deleted together with a shared type.
-    _mergeIdSet(
-        nextInsertions, _diffInsertions(svBefore, doc.store.stateVector));
-    _mergeIdSet(nextDeletions, _diffDeletions(dsBefore, doc.store.deleteSet));
+    final nextInsertions = _diffInsertions(svBefore, doc.store.stateVector);
+    final nextDeletions = _diffDeletions(dsBefore, doc.store.deleteSet);
     if (nextInsertions.isEmpty && nextDeletions.isEmpty) return null;
     return YUndoStackItem(
       insertions: nextInsertions,
@@ -478,7 +723,8 @@ class YUndoManager {
     YId? newOrigin;
     YId? newRightOrigin;
     if (owner is YMap && parentSub != null) {
-      if (identical(owner, oldOwner) &&
+      if (!ignoreRemoteAttributeChanges &&
+          identical(owner, oldOwner) &&
           _mapEntryOverwritten(owner, parentSub, origStartId, itemsToDelete)) {
         // It is not possible to redo this item because it conflicts with a
         // change from another client.
@@ -536,6 +782,7 @@ class YUndoManager {
 
   static dynamic _sliceContentForRedo(dynamic content, int offset, int take) {
     if (content is String) return content.substring(offset, offset + take);
+    if (content is YJsonContent) return content.sublist(offset, offset + take);
     if (content is List)
       return List<dynamic>.of(content.sublist(offset, offset + take));
     if (content is YEmbedContent)

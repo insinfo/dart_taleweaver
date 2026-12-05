@@ -39,7 +39,7 @@ void main() {
       expect(decoded.content.runtimeType, content.runtimeType);
       expect(decoded.length, length);
     }
-    // ref 2 (ContentJSON) is read-only: decoded as a JSON list.
+    // ref 2 (ContentJSON) decodes as a JSON list and re-encodes as ref 2.
     final jsonUpdate = [
       1, 1, 1, 0, 2, 1, 4, 0x72, 0x6f, 0x6f, 0x74, // parent "root"
       1, 3, 0x22, 0x61, 0x22, // ["a"] as one JSON string
@@ -48,6 +48,9 @@ void main() {
     final jsonItem =
         YStructUpdateCodec.decode(jsonUpdate).structs.single as YItem;
     expect(jsonItem.content, ['a']);
+    expect(jsonItem.content, isA<YJsonContent>());
+    expect(YStructUpdateCodec.encode(YStructUpdate(structs: [jsonItem])),
+        jsonUpdate);
     // ref 10 is reserved for Skip structs.
     final skip = YStructUpdateCodec.encode(YStructUpdate(structs: [
       YItem(YId(1, 0), 1, 'a', parent: 'root'),

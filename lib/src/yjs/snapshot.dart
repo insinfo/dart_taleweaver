@@ -321,6 +321,7 @@ dynamic _cloneCrdtValue(dynamic value) {
     }
     return result;
   }
+  if (value is YJsonContent) return value; // immutable ContentJSON payload
   if (value is List) return value.map(_cloneCrdtValue).toList(growable: false);
   if (value is Map) {
     return {

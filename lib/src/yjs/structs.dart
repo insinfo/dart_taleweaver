@@ -1,5 +1,8 @@
 library;
 
+import 'dart:collection';
+import 'dart:convert';
+
 import 'id.dart';
 import 'ids.dart';
 
@@ -60,6 +63,61 @@ class YSkip extends YStruct {
 class YDeletedContent {
   final int length;
   const YDeletedContent(this.length);
+}
+
+/// Yjs ContentJSON payload (content ref 2): a legacy list content whose
+/// elements are written as individual JSON strings.
+///
+/// It behaves as an unmodifiable list of the decoded values (so shared types
+/// materialize it exactly like ContentAny), but keeps the exact strings it
+/// was decoded from, so re-encoding it produces the original bytes (ref 2,
+/// `undefined` entries and the number/escape formatting of the writer are
+/// preserved).
+class YJsonContent extends ListBase<dynamic> {
+  final List<String> _encoded;
+  final List<dynamic> _values;
+
+  YJsonContent._(this._encoded, this._values);
+
+  /// Content built from already encoded JSON strings (`'undefined'` stands
+  /// for a JavaScript `undefined` entry and decodes to `null`).
+  factory YJsonContent.fromEncoded(Iterable<String> encoded) {
+    final strings = List<String>.unmodifiable(encoded);
+    return YJsonContent._(
+        strings,
+        List<dynamic>.unmodifiable(strings
+            .map((value) => value == 'undefined' ? null : jsonDecode(value))));
+  }
+
+  /// Content built from JSON-compatible [values].
+  factory YJsonContent(Iterable<dynamic> values) {
+    final list = List<dynamic>.unmodifiable(values);
+    return YJsonContent._(
+        List<String>.unmodifiable(list.map(jsonEncode)), list);
+  }
+
+  /// The JSON string written on the wire for every element.
+  List<String> get encoded => _encoded;
+
+  @override
+  int get length => _values.length;
+
+  @override
+  set length(int value) => throw UnsupportedError('ContentJSON is immutable');
+
+  @override
+  dynamic operator [](int index) => _values[index];
+
+  @override
+  void operator []=(int index, dynamic value) =>
+      throw UnsupportedError('ContentJSON is immutable');
+
+  @override
+  YJsonContent sublist(int start, [int? end]) {
+    final stop = RangeError.checkValidRange(start, end, length);
+    return YJsonContent._(
+        _encoded.sublist(start, stop), _values.sublist(start, stop));
+  }
 }
 
 class YBinaryContent {
@@ -164,6 +222,17 @@ class YStructStore {
   /// allowing relative positions to follow items across collaborative undo/redo.
   final Map<YId, YId> redone = {};
 
+  /// Deletions performed during the current document transaction (Yjs
+  /// `transaction.deleteSet`). `null` outside of a transaction.
+  YIdSet? transactionDeletes;
+
+  void _trackDeletion(YStruct struct, int offset, int length) {
+    if (struct is YItem && !struct.deleted) {
+      transactionDeletes?.add(
+          struct.id.client, struct.id.clock + offset, length);
+    }
+  }
+
   YIdSet get deleteSet {
     final result = YIdSet();
     for (final entry in clients.entries) {
@@ -181,6 +250,11 @@ class YStructStore {
   }
 
   void add(YStruct struct) {
+    // Like Yjs `ContentDeleted.integrate`: an item integrated as deleted is
+    // part of the transaction's delete set.
+    if (struct is YItem && struct.deleted) {
+      transactionDeletes?.add(struct.id.client, struct.id.clock, struct.length);
+    }
     final structs = clients.putIfAbsent(struct.id.client, () => []);
     if (structs.isEmpty ||
         structs.last.id.clock + structs.last.length == struct.id.clock) {
@@ -227,6 +301,7 @@ class YStructStore {
               struct is YItem &&
               _equivalentIgnoringDeleted(value, struct)) {
             if (struct.deleted && !value.deleted) {
+              _trackDeletion(value, 0, value.length);
               value.delete();
               return [value];
             }
@@ -335,6 +410,7 @@ class YStructStore {
               current.content is YTypeContent
           ? current.id
           : null;
+      _trackDeletion(current, offset, take);
       final replacement = <YStruct>[
         if (before > 0) _sliceStruct(current, 0, before),
         _deletedSlice(current, offset, take),
@@ -369,6 +445,7 @@ class YStructStore {
       if (offset == 0 && length == struct.length) {
         content = switch (struct.content) {
           String value => value,
+          YJsonContent value => value,
           List value => List<dynamic>.of(value),
           YBinaryContent value => YBinaryContent(List<int>.of(value.bytes)),
           YDeletedContent() => YDeletedContent(length),
@@ -383,6 +460,7 @@ class YStructStore {
         content = switch (struct.content) {
           String value =>
             sliceStringSplittingSurrogates(value, offset, offset + length),
+          YJsonContent value => value.sublist(offset, offset + length),
           List value => value.sublist(offset, offset + length),
           YBinaryContent value =>
             YBinaryContent(value.bytes.sublist(offset, offset + length)),

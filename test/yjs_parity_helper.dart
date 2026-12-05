@@ -98,18 +98,12 @@ class TestYInstance {
   /// are merged in [compare] to verify `mergeUpdates`.
   final List<List<int>> updates = [];
   Map<TestYInstance, List<_SyncMessage>> receiving = {};
-  final List<({YStateVector sv, YIdSet ds})> _txStack = [];
 
   TestYInstance(this.tc, this.userId) : doc = YDoc(clientId: userId) {
     tc.allConns.add(this);
-    doc.onBeforeTransaction((_) {
-      _txStack.add((sv: doc.store.stateVector, ds: doc.store.deleteSet));
-    });
-    doc.onAfterTransaction((tr) {
-      final before = _txStack.removeAt(0);
-      if (identical(tr.origin, tc)) return;
-      final update = _transactionUpdate(before.sv, before.ds);
-      if (update == null) return;
+    // Yjs `doc.on('update', (update, origin) => ...)`.
+    doc.onUpdateV1((update, origin, _) {
+      if (identical(origin, tc)) return;
       updates.add(update);
       _broadcast(_SyncUpdate(update));
     });
@@ -119,22 +113,6 @@ class TestYInstance {
   YArray get array => doc.getArray('array');
   YMap get map => doc.getMap('map');
   YText get text => doc.getText('text');
-
-  List<int>? _transactionUpdate(YStateVector svBefore, YIdSet dsBefore) {
-    final full = YStructUpdateCodec.decode(encodeStateAsUpdate(doc, svBefore));
-    final ds = YIdSet();
-    for (final entry in doc.store.deleteSet.clients.entries) {
-      for (final range in entry.value) {
-        for (final piece
-            in dsBefore.slice(entry.key, range.clock, range.length)) {
-          if (!piece.exists) ds.add(entry.key, piece.clock, piece.length);
-        }
-      }
-    }
-    if (full.structs.isEmpty && ds.isEmpty) return null;
-    return YStructUpdateCodec.encode(
-        YStructUpdate(structs: full.structs, deleteSet: ds));
-  }
 
   void _broadcast(_SyncMessage m) {
     if (!tc.onlineConns.contains(this)) return;
@@ -385,32 +363,15 @@ void registerNotPortable(Map<String, String> casesWithReason) {
   }
 }
 
-/// Emulates Yjs `doc.on('update' | 'updateV2')`: every transaction that
-/// changes the document appends its update (new structs plus the deletions
-/// of that transaction) to the returned list.
+/// Yjs `doc.on('update' | 'updateV2')`: every transaction that changes the
+/// document (including delete-only transactions) appends its update to the
+/// returned list.
 List<List<int>> recordTransactionUpdates(YDoc doc, {bool v2 = false}) {
   final updates = <List<int>>[];
-  final stack = <({YStateVector sv, YIdSet ds})>[];
-  doc.onBeforeTransaction((_) {
-    stack.add((sv: doc.store.stateVector, ds: doc.store.deleteSet));
-  });
-  doc.onAfterTransaction((_) {
-    final before = stack.removeAt(0);
-    final full = YStructUpdateCodec.decode(encodeStateAsUpdate(doc, before.sv));
-    final ds = YIdSet();
-    for (final entry in doc.store.deleteSet.clients.entries) {
-      for (final range in entry.value) {
-        for (final piece
-            in before.ds.slice(entry.key, range.clock, range.length)) {
-          if (!piece.exists) ds.add(entry.key, piece.clock, piece.length);
-        }
-      }
-    }
-    if (full.structs.isEmpty && ds.isEmpty) return;
-    final update = YStructUpdate(structs: full.structs, deleteSet: ds);
-    updates.add(v2
-        ? YStructUpdateCodec.encodeV2(update)
-        : YStructUpdateCodec.encode(update));
-  });
+  if (v2) {
+    doc.onUpdateV2((update, _, __) => updates.add(update));
+  } else {
+    doc.onUpdateV1((update, _, __) => updates.add(update));
+  }
   return updates;
 }

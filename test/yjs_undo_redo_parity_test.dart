@@ -4,8 +4,7 @@
 // YText (text children); `toDeltaDeep`/`toString` are compared through JSON
 // or delta projections.
 import 'package:taleweaver/src/yjs/doc.dart';
-import 'package:taleweaver/src/yjs/id.dart';
-import 'package:taleweaver/src/yjs/ids.dart';
+import 'package:taleweaver/src/yjs/structs.dart';
 import 'package:taleweaver/src/yjs/types.dart';
 import 'package:taleweaver/src/yjs/undo_manager.dart';
 import 'package:taleweaver/src/yjs/update_codec.dart';
@@ -20,38 +19,10 @@ YUndoManager undoManagerFor(List<YType> scope,
         captureTimeout: captureTimeout,
         trackedOrigins: trackedOrigins);
 
-/// Emulates `a.on('update', u => applyUpdate(b, u, a))` in both directions.
+/// `a.on('update', u => applyUpdate(b, u, a))` in both directions.
 void linkDocs(YDoc a, YDoc b) {
-  void forward(YDoc from, YDoc to) {
-    final stack = <({YStateVector sv, YIdSet ds})>[];
-    from.onBeforeTransaction((_) {
-      stack.add((sv: from.store.stateVector, ds: from.store.deleteSet));
-    });
-    from.onAfterTransaction((transaction) {
-      final before = stack.removeAt(0);
-      if (identical(transaction.origin, to)) return;
-      final full =
-          YStructUpdateCodec.decode(encodeStateAsUpdate(from, before.sv));
-      final ds = YIdSet();
-      for (final entry in from.store.deleteSet.clients.entries) {
-        for (final range in entry.value) {
-          for (final piece
-              in before.ds.slice(entry.key, range.clock, range.length)) {
-            if (!piece.exists) ds.add(entry.key, piece.clock, piece.length);
-          }
-        }
-      }
-      if (full.structs.isEmpty && ds.isEmpty) return;
-      applyUpdate(
-          to,
-          YStructUpdateCodec.encode(
-              YStructUpdate(structs: full.structs, deleteSet: ds)),
-          from);
-    });
-  }
-
-  forward(a, b);
-  forward(b, a);
+  a.onUpdateV1((update, _, __) => applyUpdate(b, update, a));
+  b.onUpdateV1((update, _, __) => applyUpdate(a, update, b));
 }
 
 /// `toDeltaDeep` projection for the YArray/YText trees used below.
@@ -73,20 +44,6 @@ dynamic deep(dynamic value) {
 }
 
 void main() {
-  registerNotPortable({
-    'testUndoEvents':
-        'YUndoManager has no stack-item-added/popped events nor StackItem.meta',
-    'testTrackClass':
-        'trackedOrigins matches origins by equality; class-based origin '
-            'tracking (new Set([Number])) is not supported',
-    'testUndoDeleteFilter': 'YUndoManager has no deleteFilter option',
-    'testBehaviorOfIgnoreRemoteAttributeChangesProperty':
-        'YUndoManager has no ignoreRemoteAttributeChanges option',
-    'testUndoDoingStackItem':
-        'YUndoManager exposes no currStackItem/undoing/redoing nor '
-            'StackItem.meta',
-  });
-
   test('testInconsistentFormat', () {
     void testYjsMerge(YDoc ydoc) {
       final content = ydoc.getText('text');
@@ -420,6 +377,42 @@ void main() {
     expect(deep(xml0), v1);
   });
 
+  test('testUndoEvents', () {
+    final r = init(users: 3);
+    final text0 = r.text0;
+    final undoManager = undoManagerFor([text0]);
+    var counter = 0;
+    Object? receivedMetadata = -1;
+    undoManager.onStackItemAdded((event, _) {
+      expect(event.type, anyOf('undo', 'redo'));
+      expect(event.changedParentTypes.containsKey(text0), isTrue);
+      event.stackItem.meta['test'] = counter++;
+    });
+    undoManager.onStackItemPopped((event, _) {
+      expect(event.type, anyOf('undo', 'redo'));
+      expect(event.changedParentTypes.containsKey(text0), isTrue);
+      receivedMetadata = event.stackItem.meta['test'];
+    });
+    text0.insert(0, 'abc');
+    undoManager.undo();
+    expect(receivedMetadata, 0);
+    undoManager.redo();
+    expect(receivedMetadata, 1);
+  });
+
+  test('testTrackClass', () {
+    final r = init(users: 3);
+    final text0 = r.text0;
+    // only track origins that are numbers (`new Set([Number])`)
+    final undoManager = undoManagerFor([text0], trackedOrigins: {int});
+    r.users[0].doc.transact(() {
+      text0.insert(0, 'abc');
+    }, origin: 42);
+    expect(text0.toString(), 'abc');
+    undoManager.undo();
+    expect(text0.toString(), '');
+  });
+
   test('testTypeScope', () {
     final r = init(users: 3);
     final text0 = YText();
@@ -453,6 +446,25 @@ void main() {
     expect(nestedText.toString(), 'initial text');
     undoManager.undo();
     expect(text0.length, 0);
+  });
+
+  test('testUndoDeleteFilter', () {
+    final array0 = init(users: 3).array0;
+    final doc = array0.doc!;
+    final undoManager = YUndoManager(doc,
+        scope: [array0],
+        // `!(item instanceof Item) || (item.content instanceof ContentType &&
+        // item.content.type._map.size === 0)`: every Dart struct passed to
+        // the filter is an item.
+        deleteFilter: (item) =>
+            item.content is YTypeContent &&
+            (doc.typeForItemId(item.id) as YMap).size == 0);
+    final map0 = YMap()..set('hi', 1);
+    final map1 = YMap();
+    array0.insert(0, [map0, map1]);
+    undoManager.undo();
+    expect(array0.length, 1);
+    expect((array0.get(0) as YMap).keys.toList(), hasLength(1));
   });
 
   test('testUndoUntilChangePerformed', () {
@@ -678,6 +690,41 @@ void main() {
     expect(text2.toDelta(), expected);
   });
 
+  test('testBehaviorOfIgnoreRemoteAttributeChangesProperty', () {
+    final doc = YDoc();
+    final doc2 = YDoc();
+    linkDocs(doc, doc2);
+    final map1 = doc.getMap('');
+    final map2 = doc2.getMap('');
+    final um1 =
+        YUndoManager(doc, scope: [map1], ignoreRemoteAttributeChanges: true);
+    map1.set('x', 1);
+    map2.set('x', 2);
+    map1.set('x', 3);
+    map2.set('x', 4);
+    um1.undo();
+    expect(map1.get('x'), 2);
+    expect(map2.get('x'), 2);
+  });
+
+  test('ignoreRemoteAttributeChanges = false keeps the remote value', () {
+    // Counterpart of the test above with the default option: the undo
+    // conflicts with the remote overwrite and is skipped.
+    final doc = YDoc();
+    final doc2 = YDoc();
+    linkDocs(doc, doc2);
+    final map1 = doc.getMap('');
+    final map2 = doc2.getMap('');
+    final um1 = YUndoManager(doc, scope: [map1]);
+    map1.set('x', 1);
+    map2.set('x', 2);
+    map1.set('x', 3);
+    map2.set('x', 4);
+    um1.undo();
+    expect(map1.get('x'), 4);
+    expect(map2.get('x'), 4);
+  });
+
   test('testSpecialDeletionCase', () {
     const origin = 'undoable';
     final doc = YDoc();
@@ -729,5 +776,31 @@ void main() {
     expect(map0.toJson(), isEmpty);
     undoManager.undo();
     expect(map0.toJson(), {'a': 'a'});
+  });
+
+  test('testUndoDoingStackItem', () {
+    final doc = YDoc();
+    final text = doc.getText('text');
+    final undoManager = YUndoManager(doc, scope: [text]);
+    undoManager.onStackItemAdded((event, _) {
+      event.stackItem.meta['str'] = '42';
+    });
+    Object? metaUndo;
+    Object? metaRedo;
+    text.observe((event) {
+      final origin = event.transaction?.origin;
+      if (identical(origin, undoManager) && undoManager.undoing) {
+        metaUndo = undoManager.currStackItem?.meta['str'];
+      } else if (identical(origin, undoManager) && undoManager.redoing) {
+        metaRedo = undoManager.currStackItem?.meta['str'];
+      }
+    });
+    text.insert(0, 'abc');
+    undoManager.undo();
+    undoManager.redo();
+    expect(metaUndo, '42', reason: 'currStackItem is accessible while undoing');
+    expect(metaRedo, '42', reason: 'currStackItem is accessible while redoing');
+    expect(undoManager.currStackItem, isNull,
+        reason: 'currStackItem is null after observe/transaction');
   });
 }

@@ -2,12 +2,25 @@ library;
 
 import 'events.dart';
 import 'id.dart';
+import 'ids.dart';
 import 'structs.dart';
 import 'types.dart';
+import 'update_codec.dart';
 
 typedef YDocObserver = void Function(YTransaction transaction);
 typedef YBeforeTransactionObserver = void Function(Object? origin);
+
+/// Called once per transaction that changed the document (new structs,
+/// local or remote, and/or deletions), like Yjs `doc.on('update')`.
+/// [structs] are the structs integrated by the transaction; it is empty for
+/// a delete-only transaction.
 typedef YUpdateObserver = void Function(List<YStruct> structs, Object? origin);
+
+/// Yjs `doc.on('update' | 'updateV2', (update, origin, doc, tr))`: [update]
+/// is the encoded transaction update (new structs plus the transaction's
+/// delete set).
+typedef YEncodedUpdateObserver = void Function(
+    List<int> update, Object? origin, YTransaction transaction);
 typedef YSubdocsObserver = void Function({
   required Set<YDoc> added,
   required Set<YDoc> removed,
@@ -20,7 +33,42 @@ class YTransaction {
   final Object? origin;
   final List<YEvent> events;
 
-  YTransaction(this.doc, this.origin, this.events);
+  /// Store clocks before / after the transaction (Yjs `beforeState` /
+  /// `afterState`).
+  final YStateVector beforeState;
+  final YStateVector afterState;
+
+  /// Items deleted by this transaction (Yjs `transaction.deleteSet`).
+  final YIdSet deleteSet;
+
+  YTransaction(this.doc, this.origin, this.events,
+      {YStateVector? beforeState, YStateVector? afterState, YIdSet? deleteSet})
+      : beforeState = beforeState ?? YStateVector(),
+        afterState = afterState ?? YStateVector(),
+        deleteSet = deleteSet ?? YIdSet();
+
+  Map<YType, List<YEvent>>? _changedParentTypes;
+
+  /// Yjs `transaction.changedParentTypes`: every changed type and all of
+  /// its ancestors, mapped to the events that happened below them.
+  Map<YType, List<YEvent>> get changedParentTypes =>
+      _changedParentTypes ??= () {
+        final result = <YType, List<YEvent>>{};
+        for (final event in events) {
+          YType? type = event.target;
+          while (type != null) {
+            result.putIfAbsent(type, () => []).add(event);
+            type = type.parent;
+          }
+        }
+        return result;
+      }();
+
+  /// Whether the transaction integrated structs or deleted items.
+  bool get hasChanges =>
+      !deleteSet.isEmpty ||
+      afterState.clocks.entries
+          .any((entry) => entry.value > beforeState[entry.key]);
 }
 
 class YDoc {
@@ -30,11 +78,12 @@ class YDoc {
   final List<YDocObserver> _afterTransaction = [];
   final List<YBeforeTransactionObserver> _beforeTransaction = [];
   final List<YUpdateObserver> _updateObservers = [];
+  final List<YEncodedUpdateObserver> _updateV1Observers = [];
+  final List<YEncodedUpdateObserver> _updateV2Observers = [];
   final List<YSubdocsObserver> _subdocsObservers = [];
   final List<YLifecycleObserver> _loadObservers = [];
   final List<YLifecycleObserver> _destroyObservers = [];
   final List<YEvent> _pendingEvents = [];
-  final List<YStruct> _pendingStructs = [];
   final Set<YDoc> _subdocs = {};
   final Set<YDoc> _pendingSubdocsAdded = {};
   final Set<YDoc> _pendingSubdocsRemoved = {};
@@ -42,6 +91,7 @@ class YDoc {
   int _transactionDepth = 0;
   Object? _origin;
   YStateVector? _beforeState;
+  YStateVector? _beforeClocks;
   bool _cleanupRunning = false;
   final List<_TransactionCleanup> _cleanupQueue = [];
   YDoc? _parentDoc;
@@ -80,9 +130,14 @@ class YDoc {
 
   /// Yjs `ContentType.delete`: deleting a shared-type item deletes all of the
   /// type's child items (recursively, through [YStructStore.deleteRange]).
+  ///
+  /// The deletion is also applied to the materialized type, so a deleted
+  /// type reads as empty locally exactly like in Yjs (where the children
+  /// items are deleted and the type's length drops to zero).
   void _deleteTypeChildren(YId id) {
     final type = typeForItemId(id);
     if (type == null) return;
+    type.markDeleted();
     for (final (start, length) in type.childRanges()) {
       final end = start.clock + length;
       var clock = start.clock;
@@ -94,6 +149,8 @@ class YDoc {
         final take = (end < structEnd ? end : structEnd) - clock;
         if (struct is YItem && !struct.deleted) {
           store.deleteRange(YId(start.client, clock), take);
+          applyRemoteDelete(struct,
+              offset: clock - struct.id.clock, length: take);
         }
         clock += take;
       }
@@ -187,6 +244,8 @@ class YDoc {
     _afterTransaction.clear();
     _beforeTransaction.clear();
     _updateObservers.clear();
+    _updateV1Observers.clear();
+    _updateV2Observers.clear();
     _subdocsObservers.clear();
     _loadObservers.clear();
     _destroyObservers.clear();
@@ -278,11 +337,34 @@ class YDoc {
   void onUpdate(YUpdateObserver observer) => _updateObservers.add(observer);
   void offUpdate(YUpdateObserver observer) => _updateObservers.remove(observer);
 
+  /// Yjs `doc.on('update')`: V1-encoded update of every changing transaction.
+  void onUpdateV1(YEncodedUpdateObserver observer) =>
+      _updateV1Observers.add(observer);
+  void offUpdateV1(YEncodedUpdateObserver observer) =>
+      _updateV1Observers.remove(observer);
+
+  /// Yjs `doc.on('updateV2')`: V2-encoded update of every changing
+  /// transaction.
+  void onUpdateV2(YEncodedUpdateObserver observer) =>
+      _updateV2Observers.add(observer);
+  void offUpdateV2(YEncodedUpdateObserver observer) =>
+      _updateV2Observers.remove(observer);
+
+  YStateVector _storeClocks() {
+    final vector = YStateVector();
+    for (final entry in store.clients.entries) {
+      vector[entry.key] = store.getClock(entry.key);
+    }
+    return vector;
+  }
+
   T transact<T>(T Function() callback, {Object? origin}) {
     _transactionDepth++;
     if (_transactionDepth == 1) {
       _origin = origin;
       _beforeState = store.stateVector;
+      _beforeClocks = _storeClocks();
+      store.transactionDeletes = YIdSet();
       for (final observer
           in List<YBeforeTransactionObserver>.of(_beforeTransaction)) {
         observer(origin);
@@ -296,13 +378,16 @@ class YDoc {
         final cleanup = _TransactionCleanup(
           origin: _origin,
           events: List<YEvent>.of(_pendingEvents),
-          structs: List<YStruct>.of(_pendingStructs),
+          beforeState: _beforeClocks ?? YStateVector(),
+          afterState: _storeClocks(),
+          deleteSet: store.transactionDeletes ?? YIdSet(),
           subdocsAdded: Set<YDoc>.of(_pendingSubdocsAdded),
           subdocsRemoved: Set<YDoc>.of(_pendingSubdocsRemoved),
           subdocsLoaded: Set<YDoc>.of(_pendingSubdocsLoaded),
         );
         _pendingEvents.clear();
-        _pendingStructs.clear();
+        store.transactionDeletes = null;
+        _beforeClocks = null;
         _pendingSubdocsAdded.clear();
         _pendingSubdocsRemoved.clear();
         _pendingSubdocsLoaded.clear();
@@ -346,7 +431,10 @@ class YDoc {
     }
 
     final events = cleanup.events;
-    final transaction = YTransaction(this, cleanup.origin, events);
+    final transaction = YTransaction(this, cleanup.origin, events,
+        beforeState: cleanup.beforeState,
+        afterState: cleanup.afterState,
+        deleteSet: cleanup.deleteSet);
     if (events.isNotEmpty) {
       final deepNotified = <YType>{};
       final targets = <YType>{for (final event in events) event.target};
@@ -366,12 +454,63 @@ class YDoc {
     for (final observer in List<YDocObserver>.of(_afterTransaction)) {
       guarded(() => observer(transaction));
     }
-    if (cleanup.structs.isNotEmpty) {
+    // Like Yjs, update observers fire for every transaction that changed
+    // the document, including delete-only transactions.
+    if ((_updateObservers.isNotEmpty ||
+            _updateV1Observers.isNotEmpty ||
+            _updateV2Observers.isNotEmpty) &&
+        transaction.hasChanges) {
+      final structs = List<YStruct>.unmodifiable(
+          _transactionStructs(transaction.beforeState, transaction.afterState));
       for (final observer in List<YUpdateObserver>.of(_updateObservers)) {
-        guarded(() => observer(
-            List<YStruct>.unmodifiable(cleanup.structs), transaction.origin));
+        guarded(() => observer(structs, transaction.origin));
+      }
+      if (_updateV1Observers.isNotEmpty) {
+        final update = YStructUpdateCodec.encode(
+            YStructUpdate(structs: structs, deleteSet: transaction.deleteSet));
+        for (final observer
+            in List<YEncodedUpdateObserver>.of(_updateV1Observers)) {
+          guarded(() => observer(update, transaction.origin, transaction));
+        }
+      }
+      if (_updateV2Observers.isNotEmpty) {
+        final update = YStructUpdateCodec.encodeV2(
+            YStructUpdate(structs: structs, deleteSet: transaction.deleteSet));
+        for (final observer
+            in List<YEncodedUpdateObserver>.of(_updateV2Observers)) {
+          guarded(() => observer(update, transaction.origin, transaction));
+        }
       }
     }
+  }
+
+  /// Structs in the clock range `[before, after)` of every client (Yjs
+  /// `writeStructsFromTransaction`), sliced at the range boundaries.
+  List<YStruct> _transactionStructs(YStateVector before, YStateVector after) {
+    final result = <YStruct>[];
+    for (final entry in after.clocks.entries) {
+      final client = entry.key;
+      final start = before[client];
+      final end = entry.value;
+      if (end <= start) continue;
+      final structs = store.clients[client];
+      if (structs == null) continue;
+      var index = store.getIndex(YId(client, start)).index;
+      if (index < 0) continue;
+      for (; index < structs.length; index++) {
+        final struct = structs[index];
+        if (struct.id.clock >= end) break;
+        if (struct is YSkip) continue;
+        final from = struct.id.clock < start ? start : struct.id.clock;
+        final structEnd = struct.id.clock + struct.length;
+        final to = structEnd > end ? end : structEnd;
+        result.add(from == struct.id.clock && to == structEnd
+            ? struct
+            : YStructStore.sliceForCodec(
+                struct, from - struct.id.clock, to - from));
+      }
+    }
+    return result;
   }
 
   Map<String, dynamic> toJson() => {
@@ -805,6 +944,11 @@ class YDoc {
   }
 
   void recordChange(YEvent event) {
+    // Yjs `addChangedTypeToTransaction` ignores types whose item is deleted:
+    // emptying a deleted type (or one nested in it) emits no events.
+    for (YType? type = event.target; type != null; type = type.parent) {
+      if (type.isDeleted) return;
+    }
     // Yjs only reports changes on types that existed before the transaction
     // (`addChangedTypeToTransaction`): a type created in this transaction is
     // announced by its parent's insertion event instead.
@@ -874,7 +1018,6 @@ class YDoc {
         origin: origin,
         rightOrigin: rightOrigin);
     store.add(struct);
-    _pendingStructs.add(struct);
     return id;
   }
 }
@@ -884,7 +1027,9 @@ const _embedPlaceholder = '\uFFFC';
 class _TransactionCleanup {
   final Object? origin;
   final List<YEvent> events;
-  final List<YStruct> structs;
+  final YStateVector beforeState;
+  final YStateVector afterState;
+  final YIdSet deleteSet;
   final Set<YDoc> subdocsAdded;
   final Set<YDoc> subdocsRemoved;
   final Set<YDoc> subdocsLoaded;
@@ -892,7 +1037,9 @@ class _TransactionCleanup {
   _TransactionCleanup({
     required this.origin,
     required this.events,
-    required this.structs,
+    required this.beforeState,
+    required this.afterState,
+    required this.deleteSet,
     required this.subdocsAdded,
     required this.subdocsRemoved,
     required this.subdocsLoaded,

@@ -210,8 +210,18 @@ abstract class YType {
   final List<YObserver> _observers = [];
   final List<YDeepObserver> _deepObservers = [];
   int _localClock = 0;
+  bool _deleted = false;
 
   YDoc? get doc => _doc;
+
+  /// Whether the item holding this type was deleted (Yjs
+  /// `type._item.deleted`). A deleted type is emptied (its children are
+  /// deleted with it) and emits no further events.
+  bool get isDeleted => _deleted;
+
+  /// Marks this type as deleted together with its item. Internal to the
+  /// Yjs port: called by [YDoc] when the item holding the type is deleted.
+  void markDeleted() => _deleted = true;
   YType? get parent => _parent;
   String? get parentKey => _parentKey;
 
