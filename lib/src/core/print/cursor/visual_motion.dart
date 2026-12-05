@@ -9,9 +9,11 @@ import '../../state/block_id.dart';
 import '../../state/block_position.dart';
 import '../../state/inline_content.dart';
 import '../../state/state.dart';
-import '../../styles/writing_mode.dart';
 import '../layout/layout_box.dart';
 import '../layout/page_box.dart';
+import 'cursor_position.dart';
+import 'line_bidi.dart';
+import 'line_flatten.dart';
 
 /// Object Replacement Character — one state unit per embed, for grapheme stepping.
 const String _embedChar = '\uFFFC';
@@ -120,12 +122,63 @@ GraphemeStepper buildBlockGraphemeStepper(State state, BlockId blockId) {
       : prevGraphemeBoundary(blockText, offset);
 }
 
+/// Resolve the [AbsoluteLineBox] (page-relative) the caret at [position]
+/// renders on (TS `resolveLineForPosition`): the block's own lines with the
+/// shared soft-wrap rule; for a paged layout only the caret's page (resolved
+/// via [resolvePixelPosition], honoring [caretPageHint]) is consulted.
+AbsoluteLineBox? resolveAbsoluteLineForPosition(
+  State state,
+  Position position,
+  Object layout, {
+  int? caretPageHint,
+  CaretAffinity? caretAffinity,
+}) {
+  final List<AbsoluteLineBox> ownLines;
+  final source = cursorPageSourceOf(layout);
+  if (source != null) {
+    final pixel = resolvePixelPosition(state, position, source,
+        caretPageHint: caretPageHint, caretAffinity: caretAffinity);
+    if (pixel == null) return null;
+    ownLines =
+        getLineIndex(source.getPage(pixel.pageIndex)).linesOf(position.blockId);
+  } else if (layout is List<PageBox>) {
+    ownLines = getPagesLineIndex(layout).linesOf(position.blockId);
+  } else if (layout is LayoutBox) {
+    ownLines = getLineIndex(layout).linesOf(position.blockId);
+  } else {
+    throw ArgumentError.value(layout, 'layout', 'unsupported layout');
+  }
+  if (ownLines.isEmpty) return null;
+  final idx = pickSoftWrapLine(ownLines, position, caretAffinity);
+  return ownLines[idx >= 0 ? idx : 0];
+}
+
+/// One visual caret step (`'left'` / `'right'`) from [position] on the line
+/// it renders on (TS `moveVisually` over `buildLineBidiView`): bidi-aware,
+/// with the dual-caret flip at direction boundaries. Returns `null` when the
+/// line cannot be resolved; an exit across the line edge is reported as
+/// [MoveVisuallyResult.isExit].
+MoveVisuallyResult? moveVisuallyInLayout(
+  State state,
+  Position position,
+  Object layout,
+  String visualDirection, {
+  CaretAffinity? caretAffinity,
+  int? caretPageHint,
+}) {
+  final line = resolveAbsoluteLineForPosition(state, position, layout,
+      caretPageHint: caretPageHint, caretAffinity: caretAffinity);
+  if (line == null) return null;
+  final step = buildBlockGraphemeStepper(state, position.blockId);
+  return moveVisually(buildLineBidiView(line), position.offset, caretAffinity,
+      visualDirection, step);
+}
+
 /// Move one visual grapheme `'left'` or `'right'` from [position] on its
-/// current line, respecting bidi run direction (`Direction.rtl` reverses
-/// logical progression relative to visual left/right).
+/// current line (legacy position-only form of [moveVisuallyInLayout]).
 ///
-/// Returns `null` when [position] cannot be resolved or is already at the
-/// visual boundary of the line.
+/// Returns `null` when [position] cannot be resolved or the motion exits the
+/// line's visual edge.
 Position? moveVisuallyOnLine(
   State state,
   Position position,
@@ -133,77 +186,8 @@ Position? moveVisuallyOnLine(
   String visualDirection, {
   CaretAffinity caretAffinity = 'after',
 }) {
-  final placed = resolveLineForPosition(
-    state,
-    position,
-    pages,
-    caretAffinity: caretAffinity,
-  );
-  if (placed == null) return null;
-
-  final stepper = buildBlockGraphemeStepper(state, position.blockId);
-  final runs = placed.line.children.whereType<TextRunBox>().toList();
-  if (runs.isEmpty) return null;
-
-  // Determine the run containing `position.offset`.
-  var accOffset = placed.offsetStart;
-  var runIndex = -1;
-  for (var i = 0; i < runs.length; i++) {
-    final r = runs[i];
-    final start = r.logicalOffsetStart ?? accOffset;
-    final end = start + r.offsetLength;
-    if (position.offset >= start && position.offset <= end) {
-      runIndex = i;
-      break;
-    }
-    accOffset = end;
-  }
-  if (runIndex < 0) return null;
-
-  final run = runs[runIndex];
-  final runStart = run.logicalOffsetStart ?? placed.offsetStart;
-  final runEnd = runStart + run.offsetLength;
-  final isRtl = run.direction == Direction.rtl;
-
-  // In LTR: visual right = logical forward, visual left = logical backward.
-  // In RTL: visual right = logical backward, visual left = logical forward.
-  final movingRight = visualDirection == 'right';
-  final logicalForward = isRtl ? !movingRight : movingRight;
-
-  if (logicalForward) {
-    if (position.offset < runEnd) {
-      final next = stepper(position.offset, 'forward');
-      return Position(
-        blockId: position.blockId,
-        offset: next.clamp(runStart, runEnd),
-      );
-    }
-  } else {
-    if (position.offset > runStart) {
-      final prev = stepper(position.offset, 'backward');
-      return Position(
-        blockId: position.blockId,
-        offset: prev.clamp(runStart, runEnd),
-      );
-    }
-  }
-
-  // Step into the adjacent visual run on the same line, if any.
-  final nextRunIndex = movingRight ? runIndex + 1 : runIndex - 1;
-  if (nextRunIndex < 0 || nextRunIndex >= runs.length) return null;
-
-  final nextRun = runs[nextRunIndex];
-  final nextStart = nextRun.logicalOffsetStart ?? placed.offsetStart;
-  final nextEnd = nextStart + nextRun.offsetLength;
-  final nextIsRtl = nextRun.direction == Direction.rtl;
-
-  // Entering from the left edge of `nextRun` vs right edge of `nextRun`.
-  final enterFromLeft = movingRight;
-  final enterLogicalStart = nextIsRtl ? !enterFromLeft : enterFromLeft;
-  final entryOffset = enterLogicalStart ? nextStart : nextEnd;
-  final targetOffset = enterLogicalStart
-      ? stepper(entryOffset, 'forward').clamp(nextStart, nextEnd)
-      : stepper(entryOffset, 'backward').clamp(nextStart, nextEnd);
-
-  return Position(blockId: position.blockId, offset: targetOffset);
+  final result = moveVisuallyInLayout(state, position, pages, visualDirection,
+      caretAffinity: caretAffinity);
+  if (result == null || result.isExit) return null;
+  return Position(blockId: position.blockId, offset: result.offset!);
 }

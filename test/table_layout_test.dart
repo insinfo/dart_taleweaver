@@ -81,4 +81,79 @@ void main() {
     expect(first.height, 10);
     expect(first.children.single, same(child));
   });
+
+  // Port of TS `table-column-sizing.test.ts` (CSS Tables §17.4).
+  group('distributeColumnIntrinsics (CSS Tables §17.4)', () {
+    test('non-spanning cells set each column to the max over its cells', () {
+      final r = distributeColumnIntrinsics([
+        const SpannedCellIntrinsic(gridCol: 0, colSpan: 1, min: 10, max: 20),
+        const SpannedCellIntrinsic(gridCol: 1, colSpan: 1, min: 5, max: 8),
+        const SpannedCellIntrinsic(gridCol: 0, colSpan: 1, min: 12, max: 15),
+      ], 2);
+      expect(r.colMins, [12, 5]);
+      expect(r.colMaxes, [20, 8]);
+    });
+
+    test(
+        "a colSpan-2 max shortfall is distributed proportional to the "
+        "columns' current max", () {
+      final r = distributeColumnIntrinsics([
+        const SpannedCellIntrinsic(gridCol: 0, colSpan: 1, min: 10, max: 10),
+        const SpannedCellIntrinsic(gridCol: 1, colSpan: 1, min: 10, max: 10),
+        const SpannedCellIntrinsic(gridCol: 0, colSpan: 2, min: 0, max: 30),
+      ], 2);
+      expect(r.colMaxes[0], closeTo(15, 1e-9));
+      expect(r.colMaxes[1], closeTo(15, 1e-9));
+      expect(r.colMins, [10, 10]);
+    });
+
+    test('shortfall splits EVENLY when the spanned columns are all zero-width',
+        () {
+      final r = distributeColumnIntrinsics(
+          [const SpannedCellIntrinsic(gridCol: 0, colSpan: 2, min: 8, max: 8)],
+          2);
+      expect(r.colMins, [4, 4]);
+      expect(r.colMaxes, [4, 4]);
+    });
+
+    test('max is floored to min per column', () {
+      final r = distributeColumnIntrinsics([
+        const SpannedCellIntrinsic(gridCol: 0, colSpan: 1, min: 2, max: 2),
+        const SpannedCellIntrinsic(gridCol: 1, colSpan: 1, min: 2, max: 2),
+        const SpannedCellIntrinsic(gridCol: 0, colSpan: 2, min: 12, max: 0),
+      ], 2);
+      expect(r.colMins, [6, 6]);
+      expect(r.colMaxes, [6, 6]);
+    });
+  });
+
+  // TS `table-fc.ts` automatic layout distribution (no `columnWidths`).
+  group('autoTableColumnWidths', () {
+    test('fits at max-content: each column gets its max (may undershoot)', () {
+      expect(
+          autoTableColumnWidths(const ColumnIntrinsics([8, 8], [24, 40]), 200),
+          [24, 40]);
+    });
+
+    test('overflows even at min-content: each column gets its min', () {
+      expect(
+          autoTableColumnWidths(const ColumnIntrinsics([24, 40], [24, 40]), 30),
+          [24, 40]);
+    });
+
+    test('in between: slack distributes proportionally to max - min', () {
+      // sumMin 20, sumMax 120, available 70 -> slack 50 over range 100:
+      // col0 10 + 50 * 20/100 = 20; col1 10 + 50 * 80/100 = 50.
+      final widths =
+          autoTableColumnWidths(const ColumnIntrinsics([10, 10], [30, 90]), 70);
+      expect(widths[0], closeTo(20, 1e-9));
+      expect(widths[1], closeTo(50, 1e-9));
+      expect(widths.reduce((a, b) => a + b), closeTo(70, 1e-9));
+    });
+
+    test('no columns -> no widths', () {
+      expect(
+          autoTableColumnWidths(const ColumnIntrinsics([], []), 100), isEmpty);
+    });
+  });
 }

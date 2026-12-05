@@ -17,6 +17,7 @@ import '../../styles/computed_style.dart';
 import '../../styles/property_meta.dart';
 import '../../styles/style.dart';
 import 'bfc.dart';
+import 'block_margins.dart';
 import 'collect_page_fields.dart';
 import 'layout_field_convergence.dart';
 import 'layout_box.dart';
@@ -216,12 +217,23 @@ class LayoutDriver {
         }
       }
 
-      // Stack flow children vertically into a single document BlockBox.
+      // Stack flow children vertically into a single document BlockBox,
+      // collapsing adjacent block margins (TS `bfc.ts`: the root has no
+      // block boundary, so the first child's start margin and the last
+      // child's end margin are suppressed). Pagination maps each page's
+      // first box to the content top, which truncates the margin before a
+      // page break (CSS Fragmentation §5.4).
       var cursorY = 0.0;
       final positioned = <LayoutBox>[];
-      for (final child in bodyChildren) {
-        positioned.add(_shiftBlockOffset(child, cursorY));
-        cursorY += child.blockSize;
+      final margins =
+          BlockMarginCollapser(noTopBoundary: true, noBottomBoundary: true);
+      for (var i = 0; i < bodyChildren.length; i++) {
+        final child = bodyChildren[i];
+        final m = usedBlockMargins(flowNodes[i].computedStyle, contentWidth);
+        final y = margins.offsetBefore(cursorY, m.start);
+        cursorY = margins.place(y, child.blockSize, m.start, m.end);
+        positioned.add(_shiftBlockOffset(
+            child, child.blockSize == 0 ? margins.emptyChildOffset : y));
       }
 
       final documentBox = BlockBox(

@@ -27,7 +27,9 @@ import 'package:taleweaver/src/pdf/page_emitter.dart';
 import 'package:test/test.dart';
 
 // 400x300 page, 20px margins -> 260px content height; mock line height 16 ->
-// 16 single-line paragraphs per page.
+// 16 single-line paragraphs per page (the paragraphs zero their default
+// `margin-block-end`, which now collapses between siblings as in TS `bfc.ts`,
+// so the page capacity stays a whole number of lines).
 const _pageConfig = PrintLayoutConfig(
   pageSize: PrintPageSize(400, 300),
   margins: PrintPageMargins(top: 20, right: 20, bottom: 20, left: 20),
@@ -49,6 +51,7 @@ State _doc(int count, {List<LeafBlockNode> leading = const []}) =>
         for (var i = 0; i < count; i++)
           LeafBlockNode(
             type: 'paragraph',
+            attrs: const {'marginBlockEnd': 0},
             inlineContent:
                 InlineContent([TextItem(text: i == 0 ? 'See page ' : 'P$i')]),
           ),

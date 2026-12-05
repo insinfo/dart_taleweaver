@@ -9,23 +9,44 @@ import '../styles/length.dart';
 import '../styles/property_meta.dart';
 import '../styles/style.dart';
 
-ComputedLength _toComputedLength(dynamic value) {
+/// Converts a specified length to its computed form. `em` lengths resolve
+/// against the element's OWN font size ([fontSizePx]) — what TS
+/// `flatten-lengths.ts` does after composition (`0.5em` at 16px = 8px).
+/// Dart's computed length types cannot carry `em` through composition, so
+/// the resolution happens here with the same own-font-size rule.
+ComputedLength _toComputedLength(dynamic value, double fontSizePx) {
   if (value is ComputedLength) return value;
   if (value is PxLength) return ComputedPxLength(value.value);
   if (value is PercentLength) return ComputedPercentLength(value.value);
-  if (value is EmLength) return ComputedPxLength(value.value);
+  if (value is EmLength) return ComputedPxLength(value.value * fontSizePx);
   return const ComputedPxLength(0);
 }
 
-ComputedLengthOrAuto _toComputedLengthOrAuto(dynamic value) {
+ComputedLengthOrAuto _toComputedLengthOrAuto(dynamic value, double fontSizePx) {
   if (value is ComputedLengthOrAuto) return value;
   if (value is AutoLength || value == null) return const ComputedAutoLength();
-  if (value is LengthValue)
-    return ComputedLengthValue(_toComputedLength(value.value));
-  return ComputedLengthValue(_toComputedLength(value));
+  if (value is LengthValue) {
+    return ComputedLengthValue(_toComputedLength(value.value, fontSizePx));
+  }
+  return ComputedLengthValue(_toComputedLength(value, fontSizePx));
+}
+
+/// The element's own used font size in px, by the TS `resolveFontSize` rule
+/// (an `em` font-size resolves against the initial font size).
+double _ownFontSizePx(dynamic v) {
+  final initial = initialComputedStyle.fontSize;
+  final initialPx = initial is num ? initial.toDouble() : 16.0;
+  if (v is num) return v.toDouble();
+  if (v is PxLength) return v.value;
+  if (v is EmLength) return v.value * initialPx;
+  return initialPx;
 }
 
 ComputedStyle composeComputed(Style specified, ComputedStyle? parent) {
+  final ownFontSizePx = _ownFontSizePx(specified.fontSize ??
+      (propertyMeta['fontSize']!.inherits && parent != null
+          ? parent.fontSize
+          : initialComputedStyle.fontSize));
   return ComputedStyle(
     display: specified.display ??
         (propertyMeta['display']!.inherits && parent != null
@@ -67,38 +88,54 @@ ComputedStyle composeComputed(Style specified, ComputedStyle? parent) {
         (propertyMeta['boxSizing']!.inherits && parent != null
             ? parent.boxSizing
             : initialComputedStyle.boxSizing),
-    marginBlockStart: _toComputedLengthOrAuto(specified.marginBlockStart ??
-        (propertyMeta['marginBlockStart']!.inherits && parent != null
-            ? parent.marginBlockStart
-            : initialComputedStyle.marginBlockStart)),
-    marginBlockEnd: _toComputedLengthOrAuto(specified.marginBlockEnd ??
-        (propertyMeta['marginBlockEnd']!.inherits && parent != null
-            ? parent.marginBlockEnd
-            : initialComputedStyle.marginBlockEnd)),
-    marginInlineStart: _toComputedLengthOrAuto(specified.marginInlineStart ??
-        (propertyMeta['marginInlineStart']!.inherits && parent != null
-            ? parent.marginInlineStart
-            : initialComputedStyle.marginInlineStart)),
-    marginInlineEnd: _toComputedLengthOrAuto(specified.marginInlineEnd ??
-        (propertyMeta['marginInlineEnd']!.inherits && parent != null
-            ? parent.marginInlineEnd
-            : initialComputedStyle.marginInlineEnd)),
-    paddingBlockStart: _toComputedLength(specified.paddingBlockStart ??
-        (propertyMeta['paddingBlockStart']!.inherits && parent != null
-            ? parent.paddingBlockStart
-            : initialComputedStyle.paddingBlockStart)),
-    paddingBlockEnd: _toComputedLength(specified.paddingBlockEnd ??
-        (propertyMeta['paddingBlockEnd']!.inherits && parent != null
-            ? parent.paddingBlockEnd
-            : initialComputedStyle.paddingBlockEnd)),
-    paddingInlineStart: _toComputedLength(specified.paddingInlineStart ??
-        (propertyMeta['paddingInlineStart']!.inherits && parent != null
-            ? parent.paddingInlineStart
-            : initialComputedStyle.paddingInlineStart)),
-    paddingInlineEnd: _toComputedLength(specified.paddingInlineEnd ??
-        (propertyMeta['paddingInlineEnd']!.inherits && parent != null
-            ? parent.paddingInlineEnd
-            : initialComputedStyle.paddingInlineEnd)),
+    marginBlockStart: _toComputedLengthOrAuto(
+        specified.marginBlockStart ??
+            (propertyMeta['marginBlockStart']!.inherits && parent != null
+                ? parent.marginBlockStart
+                : initialComputedStyle.marginBlockStart),
+        ownFontSizePx),
+    marginBlockEnd: _toComputedLengthOrAuto(
+        specified.marginBlockEnd ??
+            (propertyMeta['marginBlockEnd']!.inherits && parent != null
+                ? parent.marginBlockEnd
+                : initialComputedStyle.marginBlockEnd),
+        ownFontSizePx),
+    marginInlineStart: _toComputedLengthOrAuto(
+        specified.marginInlineStart ??
+            (propertyMeta['marginInlineStart']!.inherits && parent != null
+                ? parent.marginInlineStart
+                : initialComputedStyle.marginInlineStart),
+        ownFontSizePx),
+    marginInlineEnd: _toComputedLengthOrAuto(
+        specified.marginInlineEnd ??
+            (propertyMeta['marginInlineEnd']!.inherits && parent != null
+                ? parent.marginInlineEnd
+                : initialComputedStyle.marginInlineEnd),
+        ownFontSizePx),
+    paddingBlockStart: _toComputedLength(
+        specified.paddingBlockStart ??
+            (propertyMeta['paddingBlockStart']!.inherits && parent != null
+                ? parent.paddingBlockStart
+                : initialComputedStyle.paddingBlockStart),
+        ownFontSizePx),
+    paddingBlockEnd: _toComputedLength(
+        specified.paddingBlockEnd ??
+            (propertyMeta['paddingBlockEnd']!.inherits && parent != null
+                ? parent.paddingBlockEnd
+                : initialComputedStyle.paddingBlockEnd),
+        ownFontSizePx),
+    paddingInlineStart: _toComputedLength(
+        specified.paddingInlineStart ??
+            (propertyMeta['paddingInlineStart']!.inherits && parent != null
+                ? parent.paddingInlineStart
+                : initialComputedStyle.paddingInlineStart),
+        ownFontSizePx),
+    paddingInlineEnd: _toComputedLength(
+        specified.paddingInlineEnd ??
+            (propertyMeta['paddingInlineEnd']!.inherits && parent != null
+                ? parent.paddingInlineEnd
+                : initialComputedStyle.paddingInlineEnd),
+        ownFontSizePx),
     borderBlockStartWidth: specified.borderBlockStartWidth ??
         (propertyMeta['borderBlockStartWidth']!.inherits && parent != null
             ? parent.borderBlockStartWidth
@@ -195,10 +232,12 @@ ComputedStyle composeComputed(Style specified, ComputedStyle? parent) {
         (propertyMeta['textAlign']!.inherits && parent != null
             ? parent.textAlign
             : initialComputedStyle.textAlign),
-    textIndent: _toComputedLength(specified.textIndent ??
-        (propertyMeta['textIndent']!.inherits && parent != null
-            ? parent.textIndent
-            : initialComputedStyle.textIndent)),
+    textIndent: _toComputedLength(
+        specified.textIndent ??
+            (propertyMeta['textIndent']!.inherits && parent != null
+                ? parent.textIndent
+                : initialComputedStyle.textIndent),
+        ownFontSizePx),
     textWrap: specified.textWrap ??
         (propertyMeta['textWrap']!.inherits && parent != null
             ? parent.textWrap

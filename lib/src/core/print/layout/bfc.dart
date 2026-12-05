@@ -9,6 +9,7 @@ import '../../state/block_id.dart';
 import '../../styles/computed_style.dart';
 import '../../styles/length.dart';
 import '../../styles/style.dart';
+import 'block_margins.dart';
 import 'collect_page_fields.dart' show isCrossRefPageAtom, isPageFieldAtom;
 import 'ifc.dart';
 import 'layout_box.dart';
@@ -185,36 +186,38 @@ BlockBox layoutBlockTree({
 
   if (hasBlockChildren) {
     var cursorY = contentOriginY;
-    double? prevMarginEnd;
+    // TS `bfc.ts` margin collapsing (shared with the template / table-cell
+    // and document flows): siblings collapse to the larger margin; the first
+    // / last child's outer margin is suppressed without a block-start /
+    // block-end padding or border; empty children collapse through.
+    final margins = BlockMarginCollapser(
+      noTopBoundary: paddingBlockStart == 0 && borderBlockStart == 0,
+      noBottomBoundary: paddingBlockEnd == 0 && borderBlockEnd == 0,
+    );
     for (final child in root.children) {
       if (child is ElementBox && _displayOf(child) != Display.none) {
         final childStyle = child.computedStyle ?? style;
-        final childMarginStart = _resolveComputedLengthOrAuto(
-            childStyle.marginBlockStart, contentInlineSize);
-        final childMarginEnd = _resolveComputedLengthOrAuto(
-            childStyle.marginBlockEnd, contentInlineSize);
-        if (prevMarginEnd != null) {
-          cursorY += math.max(prevMarginEnd, childMarginStart);
-        } else {
-          cursorY += childMarginStart;
-        }
+        final m = usedBlockMargins(childStyle, contentInlineSize);
+        final at = margins.offsetBefore(cursorY, m.start);
         final laid = layoutBlockTree(
           root: child,
           shaper: shaper,
           inlineSize: contentInlineSize,
           fallbackStyle: style,
-          blockOffset: cursorY,
+          blockOffset: at,
           hyphenator: hyphenator,
         );
+        cursorY = margins.place(at, laid.blockSize, m.start, m.end);
+        final y = laid.blockSize == 0 ? margins.emptyChildOffset : at;
         // Position child relative to this block's border box.
         final placed = BlockBox(
           key: laid.key,
           inlineOffset: contentOriginX + laid.inlineOffset,
-          blockOffset: cursorY,
+          blockOffset: y,
           inlineSize: laid.inlineSize,
           blockSize: laid.blockSize,
           x: contentOriginX + laid.x,
-          y: cursorY,
+          y: y,
           width: laid.width,
           height: laid.height,
           writingMode: laid.writingMode,
@@ -225,13 +228,9 @@ BlockBox layoutBlockTree({
           ownerBlockId: laid.ownerBlockId,
         );
         children.add(placed);
-        cursorY += laid.blockSize;
-        prevMarginEnd = childMarginEnd;
       }
     }
-    if (prevMarginEnd != null) {
-      cursorY += prevMarginEnd;
-    }
+    cursorY += margins.trailing();
     contentHeight = cursorY - contentOriginY;
   } else {
     final spans = _collectInlineSpans(root, style, shaper);

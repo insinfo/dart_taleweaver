@@ -8,10 +8,11 @@ library;
 // IME redraw guard, decoration pointer events, the widget arrow-key hop, and
 // incremental-vs-full render equality.
 //
-// Not ported: "structural changes that hit the composed block are deferred"
-// (the Dart reconciler has no IME structural deferral; not a decoration API)
-// and the jsdom-only text-run look assertions of the stacked formatting
-// suggestion case (its highlight / accept / undo half is ported).
+// "structural changes that hit the composed block are deferred, then fully
+// applied" lives in `digital_composition_browser_test.dart` (an IME
+// reconciler contract, not a decoration API). Not ported: the jsdom-only
+// text-run look assertions of the stacked formatting suggestion case (its
+// highlight / accept / undo half is ported).
 
 import 'package:test/test.dart';
 import 'package:web/web.dart' as web;

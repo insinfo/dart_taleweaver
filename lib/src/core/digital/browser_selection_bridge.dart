@@ -129,6 +129,51 @@ class BrowserSelectionBridge {
     return Selection(anchor: anchor, focus: focus);
   }
 
+  /// The text [block]'s DOM currently shows, in model offset space (generated
+  /// markers, widgets, ¶ glyphs and empty-line fillers are zero-width), or
+  /// null when it holds an inline embed (whose model unit has no text). Used
+  /// to read back a native edit the browser made outside `beforeinput`
+  /// (spellcheck / autocorrect, a non-cancelable input).
+  String? blockText(web.HTMLElement block) {
+    final out = StringBuffer();
+    var readable = true;
+    void visit(web.Node node) {
+      if (!readable || _isGeneratedNode(node)) return;
+      if (node.nodeType == web.Node.TEXT_NODE) {
+        out.write(node.nodeValue ?? '');
+        return;
+      }
+      if (_isInlineEmbed(node)) {
+        readable = false;
+        return;
+      }
+      for (var i = 0; i < node.childNodes.length; i++) {
+        final child = node.childNodes.item(i);
+        if (child != null) visit(child);
+      }
+    }
+
+    for (var i = 0; i < block.childNodes.length; i++) {
+      final child = block.childNodes.item(i);
+      if (child != null) visit(child);
+    }
+    return readable ? out.toString() : null;
+  }
+
+  /// The DOM selection's collapsed caret as an offset into [block]'s current
+  /// DOM text (see [blockText]) — not clamped to the model, so it is
+  /// meaningful right after a native edit — or null when the selection is
+  /// not a caret inside [block].
+  int? domCaretOffsetIn(web.HTMLElement block) {
+    final selection = window.getSelection();
+    final focus = selection?.focusNode;
+    if (selection == null || focus == null || !selection.isCollapsed) {
+      return null;
+    }
+    if (!block.contains(focus)) return null;
+    return _accumulateToNode(block, focus, selection.focusOffset);
+  }
+
   /// Returns the DOM point where [position] renders, or `null` if its block
   /// element is not mounted.
   ({web.Node node, int offset})? pointAt(Position position) {

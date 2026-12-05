@@ -8,6 +8,7 @@
 library;
 
 import '../../layout/hyphenator.dart';
+import '../../layout/text_intrinsic.dart';
 import '../../layout/text_shaper.dart';
 import '../../render/render_node.dart';
 import '../../state/block_id.dart';
@@ -15,7 +16,10 @@ import '../../styles/computed_style.dart';
 import '../../styles/length.dart';
 import '../../styles/style.dart';
 import 'bfc.dart';
+import 'block_margins.dart';
+import 'intrinsic_sizes_pass.dart';
 import 'layout_box.dart';
+import 'table_column_sizing.dart';
 import 'table_grid.dart';
 import 'table_layout.dart';
 
@@ -37,29 +41,39 @@ BlockBox layoutTemplateRenderNode({
     var floatBottom = 0.0;
     var leftFloatBottom = 0.0;
     var rightFloatBottom = 0.0;
+    final ctx = _FlowContext(
+        shaper: shaper,
+        fallbackStyle: root.computedStyle ?? fallbackStyle,
+        hyphenator: hyphenator,
+        fieldWidths: fieldWidths,
+        intrinsics: createIntrinsicSizesCache());
+    // In-flow block children collapse their block margins (TS `bfc.ts`). The
+    // template root's own padding is not applied here, so it has no block
+    // boundary: the first child's start margin and the last child's end
+    // margin are suppressed.
+    final margins =
+        BlockMarginCollapser(noTopBoundary: true, noBottomBoundary: true);
     for (final child in root.children) {
       if (child is ElementBox &&
           (child.metadata?.columnWidths != null ||
               child.style.display == Display.table)) {
-        final table = _layoutTable(
-            child,
-            _FlowContext(
-                shaper: shaper,
-                fallbackStyle: root.computedStyle ?? fallbackStyle,
-                hyphenator: hyphenator,
-                fieldWidths: fieldWidths),
-            inlineSize);
-        children.add(_place(table, 0, flowOffset));
-        flowOffset += table.blockSize;
+        final m = usedBlockMargins(child.computedStyle, inlineSize);
+        final table = _layoutTable(child, ctx, inlineSize);
+        final y = margins.offsetBefore(flowOffset, m.start);
+        children.add(_place(table, 0, y));
+        flowOffset = margins.place(y, table.blockSize, m.start, m.end);
         continue;
       }
       final image = child is ElementBox ? child.metadata?.image : null;
       if (image != null) {
         final style =
             child.computedStyle ?? root.computedStyle ?? fallbackStyle;
-        var offset = flowOffset;
         final float = child.style.float ?? style.float;
         final isFloat = float != Float.none;
+        // Floats are out of flow: no margin collapsing, no flow advance.
+        final m = usedBlockMargins(isFloat ? null : style, inlineSize);
+        var offset =
+            isFloat ? flowOffset : margins.offsetBefore(flowOffset, m.start);
         if (isFloat && leftFloat + rightFloat + image.width > inlineSize) {
           // A new float cannot share the current line with the existing
           // floats.  Start a fresh float band below their bottom edge.
@@ -101,12 +115,13 @@ BlockBox layoutTemplateRenderNode({
                 : offset + image.height;
           }
         } else {
-          flowOffset = offset + image.height;
+          flowOffset = margins.place(offset, image.height, m.start, m.end);
         }
         continue;
       }
       final text = _textContent(child);
       if (text.isEmpty) continue;
+      var cleared = false;
       if (flowOffset >= floatBottom && floatBottom > 0) {
         leftFloat = 0;
         rightFloat = 0;
@@ -120,8 +135,18 @@ BlockBox layoutTemplateRenderNode({
           Clear.both => floatBottom,
           Clear.none => 0.0,
         };
-        flowOffset = flowOffset > clearBottom ? flowOffset : clearBottom;
+        if (clearBottom > flowOffset) {
+          flowOffset = clearBottom;
+          cleared = true;
+        }
       }
+      // A bare text run at the root is an anonymous inline box (no margins).
+      final m = child is ElementBox
+          ? usedBlockMargins(style, inlineSize)
+          : (start: 0.0, end: 0.0);
+      final y = child is ElementBox
+          ? margins.offsetBefore(flowOffset, m.start, clearance: cleared)
+          : flowOffset;
       final availableInline = (inlineSize - leftFloat - rightFloat)
           .clamp(1.0, inlineSize)
           .toDouble();
@@ -137,7 +162,7 @@ BlockBox layoutTemplateRenderNode({
               shaper: shaper,
               style: style,
               inlineSize: availableInline,
-              blockOffset: flowOffset,
+              blockOffset: y,
               hyphenator: hyphenator,
               fieldWidths: fieldWidths)
           : layoutBlockText(
@@ -147,10 +172,15 @@ BlockBox layoutTemplateRenderNode({
               shaper: shaper,
               style: style,
               inlineSize: availableInline,
-              blockOffset: flowOffset,
+              blockOffset: y,
               hyphenator: hyphenator);
       children.add(_offsetInline(laidOut, leftFloat));
-      flowOffset += laidOut.blockSize;
+      if (child is ElementBox) {
+        flowOffset = margins.place(y, laidOut.blockSize, m.start, m.end);
+      } else {
+        margins.anonymous();
+        flowOffset = y + laidOut.blockSize;
+      }
     }
   } else {
     final text = _textContent(root);
@@ -245,12 +275,23 @@ class _FlowContext {
   final Hyphenator? hyphenator;
   final Map<String, double>? fieldWidths;
 
+  /// Intrinsic-size memo of one template layout call (auto table layout).
+  final IntrinsicSizesCache intrinsics;
+
   const _FlowContext({
     required this.shaper,
     required this.fallbackStyle,
     required this.hyphenator,
     required this.fieldWidths,
+    required this.intrinsics,
   });
+
+  _FlowContext withFallback(ComputedStyle style) => _FlowContext(
+      shaper: shaper,
+      fallbackStyle: style,
+      hyphenator: hyphenator,
+      fieldWidths: fieldWidths,
+      intrinsics: intrinsics);
 }
 
 class _RowGroup {
@@ -353,8 +394,20 @@ TableBox _layoutTable(ElementBox table, _FlowContext ctx, double inlineSize) {
           GridCellInput(BlockId(cell.key), cell.metadata)
       ],
   ]);
-  final widths = resolveTableColumnWidths(
-      table.metadata?.columnWidths, grid.columnCount, inlineSize);
+  final explicit = table.metadata?.columnWidths;
+  // TS `layoutTable`: explicit `columnWidths` are fractions of the table's
+  // inline size; without them the AUTO layout sizes columns from the cells'
+  // min/max-content (CSS 2.1 §17.5.2.2 as TS implements it).
+  final widths = explicit != null && explicit.isNotEmpty
+      ? resolveTableColumnWidths(explicit, grid.columnCount, inlineSize)
+      : autoTableColumnWidths(
+          columnIntrinsicsFromGrid(grid, [
+            for (final row in groups)
+              for (final cell in row.cells)
+                computeTableCellIntrinsicSizes(cell, ctx.shaper, ctx.intrinsics,
+                    fallbackStyle: style),
+          ]),
+          inlineSize);
   final placements = {for (final p in grid.cells) p.cellId.value: p};
   final rows = <List<TableCellInput>>[];
   final rowKeys = <String>[];
@@ -370,12 +423,8 @@ TableBox _layoutTable(ElementBox table, _FlowContext ctx, double inlineSize) {
           cellInline += widths[c];
         }
       }
-      final cellCtx = _FlowContext(
-          shaper: ctx.shaper,
-          fallbackStyle: style,
-          hyphenator: ctx.hyphenator,
-          fieldWidths: ctx.fieldWidths);
-      final box = _layoutContainer(cell, cellInline, cellCtx, isCell: true);
+      final box = _layoutContainer(cell, cellInline, ctx.withFallback(style),
+          isCell: true);
       cells.add(TableCellInput(BlockId(cell.key), box, cell.metadata));
     }
     rows.add(cells);
@@ -445,13 +494,10 @@ BlockBox _layoutContainer(ElementBox node, double inlineSize, _FlowContext ctx,
     }
     contentHeight = laid.blockSize;
   } else {
-    final childCtx = _FlowContext(
-        shaper: ctx.shaper,
-        fallbackStyle: style,
-        hyphenator: ctx.hyphenator,
-        fieldWidths: ctx.fieldWidths);
-    contentHeight = _layoutFlow(node, contentInline, childCtx,
-        chrome.inlineStart, chrome.blockStart, children);
+    final boundaries = noBlockBoundaries(style, inlineSize);
+    contentHeight = _layoutFlow(node, contentInline, ctx.withFallback(style),
+        chrome.inlineStart, chrome.blockStart, children,
+        noTopBoundary: boundaries.start, noBottomBoundary: boundaries.end);
   }
   final blockSize = chrome.blockStart + contentHeight + chrome.blockEnd;
   return BlockBox(
@@ -472,19 +518,39 @@ BlockBox _layoutContainer(ElementBox node, double inlineSize, _FlowContext ctx,
 }
 
 /// Stack [parent]'s block-level children vertically at ([originX],
-/// [originY]) into [out]; returns the stacked content height. Consecutive
+/// [originY]) into [out]; returns the stacked content height (including the
+/// last child's end margin unless [noBottomBoundary]). Consecutive
 /// inline-level children (text / inline elements next to blocks) are wrapped
 /// in an anonymous block (`<parent>/anon[<i>]`, TS `group-children`) owned
 /// by the parent.
+///
+/// Block children's `margin-block-*` collapse as in TS `bfc.ts`
+/// ([BlockMarginCollapser]): siblings collapse to the larger margin, the
+/// first / last child's outer margin is suppressed when the parent has no
+/// block-start / block-end padding or border, anonymous inline runs carry no
+/// margin.
 double _layoutFlow(ElementBox parent, double inlineSize, _FlowContext ctx,
-    double originX, double originY, List<LayoutBox> out) {
+    double originX, double originY, List<LayoutBox> out,
+    {required bool noTopBoundary, required bool noBottomBoundary}) {
   var cursor = originY;
   var anonymousIndex = 0;
   List<RenderNode>? pendingInline;
+  final margins = BlockMarginCollapser(
+      noTopBoundary: noTopBoundary, noBottomBoundary: noBottomBoundary);
 
-  void add(LayoutBox box) {
-    out.add(_place(box, originX + box.x, cursor));
-    cursor += box.blockSize;
+  void add(LayoutBox box, ElementBox? source) {
+    if (source == null) {
+      // Anonymous inline-run box: no margins.
+      out.add(_place(box, originX + box.x, cursor));
+      margins.anonymous();
+      cursor += box.blockSize;
+      return;
+    }
+    final m = usedBlockMargins(source.computedStyle, inlineSize);
+    final y = margins.offsetBefore(cursor, m.start);
+    cursor = margins.place(y, box.blockSize, m.start, m.end);
+    out.add(_place(box, originX + box.x,
+        box.blockSize == 0 ? margins.emptyChildOffset : y));
   }
 
   void flushInline() {
@@ -499,15 +565,17 @@ double _layoutFlow(ElementBox parent, double inlineSize, _FlowContext ctx,
         style: const Style(),
         computedStyle: ctx.fallbackStyle,
         children: content);
-    add(layoutBlockInline(
-        node: anonymous,
-        key: anonymous.key,
-        ownerBlockId: BlockId(_ownerKey(parent.key)),
-        shaper: ctx.shaper,
-        style: ctx.fallbackStyle,
-        inlineSize: inlineSize,
-        hyphenator: ctx.hyphenator,
-        fieldWidths: ctx.fieldWidths));
+    add(
+        layoutBlockInline(
+            node: anonymous,
+            key: anonymous.key,
+            ownerBlockId: BlockId(_ownerKey(parent.key)),
+            shaper: ctx.shaper,
+            style: ctx.fallbackStyle,
+            inlineSize: inlineSize,
+            hyphenator: ctx.hyphenator,
+            fieldWidths: ctx.fieldWidths),
+        null);
   }
 
   for (final child in parent.children) {
@@ -521,55 +589,61 @@ double _layoutFlow(ElementBox parent, double inlineSize, _FlowContext ctx,
     final style = child.computedStyle ?? ctx.fallbackStyle;
     final meta = child.metadata;
     if (meta?.columnWidths != null || display == Display.table) {
-      add(_layoutTable(child, ctx, inlineSize));
+      add(_layoutTable(child, ctx, inlineSize), child);
     } else if (meta?.image != null) {
       final image = meta!.image!;
-      add(ImageBox(
-          key: child.key,
-          inlineOffset: 0,
-          blockOffset: 0,
-          inlineSize: image.width,
-          blockSize: image.height,
-          x: 0,
-          y: 0,
-          width: image.width,
-          height: image.height,
-          writingMode: style.writingMode,
-          direction: style.direction,
-          computedStyle: style,
-          src: image.src,
-          alt: image.alt));
+      add(
+          ImageBox(
+              key: child.key,
+              inlineOffset: 0,
+              blockOffset: 0,
+              inlineSize: image.width,
+              blockSize: image.height,
+              x: 0,
+              y: 0,
+              width: image.width,
+              height: image.height,
+              writingMode: style.writingMode,
+              direction: style.direction,
+              computedStyle: style,
+              src: image.src,
+              alt: image.alt),
+          child);
     } else if (meta?.horizontalLine == true) {
-      add(BlockBox(
-          key: child.key,
-          inlineOffset: 0,
-          blockOffset: 0,
-          inlineSize: inlineSize,
-          blockSize: 1,
-          x: 0,
-          y: 0,
-          width: inlineSize,
-          height: 1,
-          writingMode: style.writingMode,
-          direction: style.direction,
-          computedStyle: style,
-          ownerBlockId: BlockId(_ownerKey(child.key))));
+      add(
+          BlockBox(
+              key: child.key,
+              inlineOffset: 0,
+              blockOffset: 0,
+              inlineSize: inlineSize,
+              blockSize: 1,
+              x: 0,
+              y: 0,
+              width: inlineSize,
+              height: 1,
+              writingMode: style.writingMode,
+              direction: style.direction,
+              computedStyle: style,
+              ownerBlockId: BlockId(_ownerKey(child.key))),
+          child);
     } else if (_isInlineLeaf(child)) {
-      add(layoutBlockInline(
-          node: child,
-          key: child.key,
-          ownerBlockId: BlockId(_ownerKey(child.key)),
-          shaper: ctx.shaper,
-          style: style,
-          inlineSize: inlineSize,
-          hyphenator: ctx.hyphenator,
-          fieldWidths: ctx.fieldWidths));
+      add(
+          layoutBlockInline(
+              node: child,
+              key: child.key,
+              ownerBlockId: BlockId(_ownerKey(child.key)),
+              shaper: ctx.shaper,
+              style: style,
+              inlineSize: inlineSize,
+              hyphenator: ctx.hyphenator,
+              fieldWidths: ctx.fieldWidths),
+          child);
     } else {
-      add(_layoutContainer(child, inlineSize, ctx));
+      add(_layoutContainer(child, inlineSize, ctx), child);
     }
   }
   flushInline();
-  return cursor - originY;
+  return cursor + margins.trailing() - originY;
 }
 
 /// Whether [node] participates in its parent's inline formatting context

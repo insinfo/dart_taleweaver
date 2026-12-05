@@ -21,6 +21,7 @@ import '../../state/block_position.dart';
 import '../../state/inline_content.dart';
 import '../../state/state.dart';
 import '../cursor/hit_test.dart';
+import '../cursor/line_bidi.dart';
 import '../cursor/line_navigation.dart';
 import '../cursor/visual_motion.dart';
 import '../layout/layout_box.dart';
@@ -123,6 +124,98 @@ EditorAction? resolveNavIntent(
   }
 }
 
+/// A geometric-navigation intent (TS `NavIntent`): the seven core handlers
+/// lifted into the print backend.
+///
+/// [type] is one of `MOVE_CURSOR` / `EXPAND_SELECTION` (with [direction]
+/// `'forward'`/`'backward'`), `MOVE_LINE` / `EXPAND_LINE` ([direction]
+/// `'up'`/`'down'`), `MOVE_LINE_BOUNDARY` / `EXPAND_LINE_BOUNDARY`
+/// ([boundary] `'start'`/`'end'`) and `DELETE_LINE`.
+class NavIntent {
+  final String type;
+  final String? direction;
+  final String? boundary;
+
+  const NavIntent._(this.type, {this.direction, this.boundary});
+
+  const NavIntent.moveCursor(String direction)
+      : this._('MOVE_CURSOR', direction: direction);
+  const NavIntent.expandSelection(String direction)
+      : this._('EXPAND_SELECTION', direction: direction);
+  const NavIntent.moveLine(String direction)
+      : this._('MOVE_LINE', direction: direction);
+  const NavIntent.expandLine(String direction)
+      : this._('EXPAND_LINE', direction: direction);
+  const NavIntent.moveLineBoundary(String boundary)
+      : this._('MOVE_LINE_BOUNDARY', boundary: boundary);
+  const NavIntent.expandLineBoundary(String boundary)
+      : this._('EXPAND_LINE_BOUNDARY', boundary: boundary);
+  const NavIntent.deleteLine() : this._('DELETE_LINE');
+}
+
+/// Resolve a [NavIntent] to the geometry-free [EditorAction] core should run
+/// (TS `resolveNavIntent`), or `null` for a no-op.
+///
+/// [layout] is the driver-built layout: a `List<PageBox>`, a [LayoutBox], a
+/// `VirtualLayoutTree` or a `CursorPageSource` (resolved page-by-page).
+EditorAction? resolveNavIntentAction(
+  NavIntent intent,
+  Editor editor,
+  Object layout, {
+  ComponentRegistry? registry,
+}) {
+  final reg = registry ?? editor.config.componentRegistry;
+  return switch (intent.type) {
+    'MOVE_CURSOR' =>
+      _resolveMoveHorizontal(editor, layout, intent.direction!, reg),
+    'EXPAND_SELECTION' =>
+      _resolveExpandHorizontal(editor, layout, intent.direction!),
+    'MOVE_LINE' => _resolveMoveLine(editor, layout, intent.direction!, reg),
+    'EXPAND_LINE' => _resolveExpandLine(editor, layout, intent.direction!),
+    'MOVE_LINE_BOUNDARY' =>
+      _resolveMoveLineBoundary(editor, layout, intent.boundary!),
+    'EXPAND_LINE_BOUNDARY' =>
+      _resolveExpandLineBoundary(editor, layout, intent.boundary!),
+    'DELETE_LINE' => _resolveDeleteLine(editor, layout, reg),
+    _ => null,
+  };
+}
+
+/// DELETE_LINE (Cmd+Backspace): delete from the visual line start to the
+/// caret, or the expanded selection (TS `resolveDeleteLine`).
+EditorAction? _resolveDeleteLine(
+  Editor editor,
+  Object layout,
+  ComponentRegistry? registry,
+) {
+  final selection = editor.selection;
+  if (registry != null &&
+      objectSelection(editor.document, selection, registry) != null) {
+    return null;
+  }
+  if (!isCollapsed(selection)) {
+    final a = selectionContextOf(editor.document, selection.anchor.blockId);
+    final f = selectionContextOf(editor.document, selection.focus.blockId);
+    if (a != f) return null;
+    // Core's DELETE_RANGE applies the expanded-span collapse-point guard.
+    return DeleteRangeAction(selection);
+  }
+  final pos = selection.focus;
+  final lineStart = moveToLineBoundary(
+    editor.document,
+    pos,
+    layout,
+    'start',
+    caretPageHint: editor.caretPageHint,
+  )?.position;
+  if (lineStart == null) return null;
+  if (lineStart.blockId == pos.blockId && lineStart.offset == pos.offset) {
+    return null;
+  }
+  if (lineStart.blockId != pos.blockId) return null;
+  return DeleteRangeAction(createSpan(lineStart, pos));
+}
+
 EditorAction _setCaret(
   Position caret, {
   CaretAffinity? caretAffinity,
@@ -146,7 +239,7 @@ Position? _collapseOffObject(Editor editor, String direction) {
 
 EditorAction? _resolveMoveHorizontal(
   Editor editor,
-  List<PageBox> pages,
+  Object pages,
   String direction,
   ComponentRegistry? registry,
 ) {
@@ -165,25 +258,67 @@ EditorAction? _resolveMoveHorizontal(
   }
 
   final visualDir = direction == 'forward' ? 'right' : 'left';
-  final visual = moveVisuallyOnLine(
-    editor.document,
-    selection.focus,
-    pages,
-    visualDir,
-    caretAffinity: editor.caretAffinity ?? 'after',
-  );
-  if (visual != null) {
-    final normalized = caretAfterMarkers(editor.document, visual);
-    return _setCaret(normalized, caretAffinity: 'after', targetX: null);
+  final result = _stepPastMarkers(editor, pages, visualDir);
+  if (result == null) {
+    final fallback =
+        moveByCharacter(editor.document, selection.focus, direction);
+    return _setCaret(fallback, targetX: null);
   }
+  if (result.isExit) {
+    final next = moveByCharacter(
+        editor.document, selection.focus, result.exitLogicalDir!);
+    return _setCaret(next, targetX: null);
+  }
+  return _setCaret(
+    Position(blockId: selection.focus.blockId, offset: result.offset!),
+    caretAffinity: result.caretAffinity,
+    targetX: null,
+  );
+}
 
-  final fallback = moveByCharacter(editor.document, selection.focus, direction);
-  return _setCaret(fallback, targetX: null);
+/// One visual caret step from the focus that never stops beside a structural
+/// marker (TS `stepPastMarkers`): a landing normalized by [caretAfterMarkers]
+/// back onto the focus steps again, so one press crosses one character.
+/// `null` when the focus line cannot be resolved.
+MoveVisuallyResult? _stepPastMarkers(
+  Editor editor,
+  Object pages,
+  String visualDir,
+) {
+  final focus = editor.selection.focus;
+  final line = resolveAbsoluteLineForPosition(
+    editor.document,
+    focus,
+    pages,
+    caretPageHint: editor.caretPageHint,
+    caretAffinity: editor.caretAffinity,
+  );
+  if (line == null) return null;
+  final view = buildLineBidiView(line);
+  final step = buildBlockGraphemeStepper(editor.document, focus.blockId);
+  final seen = <int>{focus.offset};
+  var result =
+      moveVisually(view, focus.offset, editor.caretAffinity, visualDir, step);
+  while (!result.isExit) {
+    final landed = caretAfterMarkers(editor.document,
+            Position(blockId: focus.blockId, offset: result.offset!))
+        .offset;
+    if (landed != focus.offset) {
+      return landed == result.offset
+          ? result
+          : MoveVisuallyResult.caret(landed, 'after');
+    }
+    if (seen.contains(result.offset)) return result;
+    seen.add(result.offset!);
+    result = moveVisually(
+        view, result.offset!, result.caretAffinity, visualDir, step);
+  }
+  return result;
 }
 
 EditorAction? _resolveExpandHorizontal(
   Editor editor,
-  List<PageBox> pages,
+  Object pages,
   String direction,
 ) {
   final selection = editor.selection;
@@ -201,24 +336,19 @@ EditorAction? _resolveExpandHorizontal(
   }
 
   final visualDir = direction == 'forward' ? 'right' : 'left';
-  final visual = moveVisuallyOnLine(
-    editor.document,
-    selection.focus,
-    pages,
-    visualDir,
-    caretAffinity: editor.caretAffinity ?? 'after',
-  );
-  if (visual != null) {
-    final normalized = caretAfterMarkers(editor.document, visual);
+  final result = _stepPastMarkers(editor, pages, visualDir);
+  if (result != null && !result.isExit) {
     return SetSelectionAction(
-      createSpan(selection.anchor, normalized),
-      caretAffinity: 'after',
+      createSpan(selection.anchor,
+          Position(blockId: selection.focus.blockId, offset: result.offset!)),
+      caretAffinity: result.caretAffinity,
       anchorAffinity: newAnchorAffinity,
       targetX: null,
     );
   }
 
-  final expanded = expandSelection(editor.document, selection, direction);
+  final logicalDir = result?.exitLogicalDir ?? direction;
+  final expanded = expandSelection(editor.document, selection, logicalDir);
   return SetSelectionAction(
     expanded,
     caretAffinity: null,
@@ -229,7 +359,7 @@ EditorAction? _resolveExpandHorizontal(
 
 EditorAction? _resolveMoveLine(
   Editor editor,
-  List<PageBox> pages,
+  Object pages,
   String direction,
   ComponentRegistry? registry,
 ) {
@@ -266,6 +396,7 @@ EditorAction? _resolveMoveLine(
     direction,
     targetX: editor.targetX,
     caretAffinity: editor.caretAffinity ?? 'after',
+    caretPageHint: editor.caretPageHint,
   );
   if (result == null) return null;
   return _setCaret(
@@ -277,7 +408,7 @@ EditorAction? _resolveMoveLine(
 
 EditorAction? _resolveExpandLine(
   Editor editor,
-  List<PageBox> pages,
+  Object pages,
   String direction,
 ) {
   final newAnchorAffinity = seedAnchorAffinity(editor);
@@ -300,6 +431,7 @@ EditorAction? _resolveExpandLine(
     direction,
     targetX: editor.targetX,
     caretAffinity: editor.caretAffinity ?? 'after',
+    caretPageHint: editor.caretPageHint,
   );
   if (result == null) return null;
   return SetSelectionAction(
@@ -312,7 +444,7 @@ EditorAction? _resolveExpandLine(
 
 EditorAction? _resolveMoveLineBoundary(
   Editor editor,
-  List<PageBox> pages,
+  Object pages,
   String boundary,
 ) {
   final result = moveToLineBoundary(
@@ -321,6 +453,7 @@ EditorAction? _resolveMoveLineBoundary(
     pages,
     boundary,
     caretAffinity: editor.caretAffinity ?? 'after',
+    caretPageHint: editor.caretPageHint,
   );
   if (result == null) return null;
   final affinity = boundary == 'start' ? 'after' : 'before';
@@ -333,7 +466,7 @@ EditorAction? _resolveMoveLineBoundary(
 
 EditorAction? _resolveExpandLineBoundary(
   Editor editor,
-  List<PageBox> pages,
+  Object pages,
   String boundary,
 ) {
   final newAnchorAffinity = seedAnchorAffinity(editor);
@@ -355,6 +488,7 @@ EditorAction? _resolveExpandLineBoundary(
     pages,
     boundary,
     caretAffinity: editor.caretAffinity ?? 'after',
+    caretPageHint: editor.caretPageHint,
   );
   if (result == null) return null;
   final affinity = boundary == 'start' ? 'after' : 'before';

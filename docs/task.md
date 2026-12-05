@@ -1,5 +1,30 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-05 (e):
+- **CI GitHub**: SDK fixado em 3.6.2; jobs `verify` (format, analyze, VM,
+  build JS) e `browser` (Chrome pré-instalado no runner); verde no `main`.
+- **Cascade**: margens/padding/text-indent em `em` resolvidos contra o
+  font-size próprio (TS `flatten-lengths.ts`); antes `0.5em` virava `0.5px`.
+- **Tabelas**: auto-layout por min/max-content (`intrinsic_sizes_pass.dart`,
+  `autoTableColumnWidths`, colSpan); colapso de margens de bloco
+  (`block_margins.dart`) no fluxo principal, células e templates.
+- **Cursor print**: 59 suítes TS portadas (611 testes: 504 passam, 107 skip
+  com motivo); `line_flatten`, `line_bidi`, `cursor_position`,
+  `block_line_collector`, `position_from_pixel`, `selection_geometry`;
+  `moveToLine`/`moveToLineBoundary`/setas laterais no algoritmo TS.
+- **IME digital**: bloco em composição não é reconciliado (mudanças
+  adiadas + `restore()`), commit único, abandono, leitura de volta do DOM
+  via `input` (spellcheck/autocorrect), `dom_text_diff.dart`.
+- **Yjs**: UndoManager com eventos/meta, origens por classe, `deleteFilter`,
+  `ignoreRemoteAttributeChanges`, `undoing`/`redoing`; updates em transações
+  só de deleção (fix no `YDocProvider`); ContentJSON byte-idêntico.
+- **Pendente (layout)**: plano de páginas no `VirtualLayoutTree`; slot de
+  footnotes no `LayoutDriver`/`VirtualLayoutTree`; colapso de espaços em
+  `white-space: normal`; `text-transform` no IFC; `hard-break` como `\n`;
+  modos verticais; transforms e posicionamento absoluto; multicoluna com margens.
+- **Validação**: format, analyze (0), `dart test` (1718 passed, 120 skipped),
+  Chrome (198 passed), `dart compile js -O2` verdes.
+
 Checkpoint 2026-12-05 (d):
 - **Coordenadas de página (bug crítico)**: filhos de `PageBox` passaram de
   coordenadas de documento para relativas à página, com margens aplicadas e

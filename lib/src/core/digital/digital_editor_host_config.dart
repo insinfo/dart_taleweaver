@@ -116,6 +116,7 @@ class DigitalEditorHostConfig {
   final void Function(web.ClipboardEvent event)? onPaste;
   final void Function(web.DragEvent event)? onDrop;
   final void Function(web.CompositionEvent event)? onCompositionStart;
+  final void Function(web.CompositionEvent event)? onCompositionUpdate;
   final void Function(web.CompositionEvent event)? onCompositionEnd;
 
   /// Initial host decorations (view-only; see
@@ -160,6 +161,7 @@ class DigitalEditorHostConfig {
     this.onPaste,
     this.onDrop,
     this.onCompositionStart,
+    this.onCompositionUpdate,
     this.onCompositionEnd,
     this.decorations,
     this.onDecorationPointer,

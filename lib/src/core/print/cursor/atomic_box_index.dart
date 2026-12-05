@@ -53,6 +53,11 @@ class AtomicBoxIndex {
 final Expando<AtomicBoxIndex> _pageAtomicIndexCache =
     Expando<AtomicBoxIndex>('atomicBoxIndex');
 
+/// State-aware memo: the index last built for a page, keyed by the [State]
+/// it was resolved against (states are immutable, so identity suffices).
+final Expando<(State, AtomicBoxIndex)> _pageStateAtomicIndexCache =
+    Expando<(State, AtomicBoxIndex)>('atomicBoxIndexWithState');
+
 /// Build an [AtomicBoxIndex] for [page] in page-local physical coordinates.
 ///
 /// Includes:
@@ -60,13 +65,19 @@ final Expando<AtomicBoxIndex> _pageAtomicIndexCache =
 ///   tables, and multi-column tracks).
 /// - When [state] is supplied, any [BlockBox] or [TableBox] whose key resolves
 ///   to an object block (`image`, `horizontal-line`, or `isObjectBlock`).
-/// - When [state] is omitted, caches the result by [page] identity and indexes
-///   [ImageBox]es plus empty-child horizontal-line [BlockBox]es (height <= 4
-///   with an `ownerBlockId`).
+/// - When [state] is omitted, indexes [ImageBox]es plus empty-child
+///   horizontal-line [BlockBox]es (height <= 4 with an `ownerBlockId`).
+///
+/// Memoized by [page] identity (TS `getAtomicBoxIndex`); with [state] the
+/// memo is also keyed by the state's identity, so a repeat call with the
+/// same page and state returns the same instance.
 AtomicBoxIndex buildAtomicBoxIndex(PageBox page, {State? state}) {
   if (state == null) {
     final cached = _pageAtomicIndexCache[page];
     if (cached != null) return cached;
+  } else {
+    final cached = _pageStateAtomicIndexCache[page];
+    if (cached != null && identical(cached.$1, state)) return cached.$2;
   }
 
   final entries = <AtomicBoxEntry>[];
@@ -93,13 +104,13 @@ AtomicBoxIndex buildAtomicBoxIndex(PageBox page, {State? state}) {
     final y = parentY + box.y;
 
     if (box is ImageBox) {
-      record(BlockId(box.key), box, x, y);
+      record(_blockIdOfKey(box.key), box, x, y);
       return;
     }
 
     if (state != null) {
       if (box is BlockBox || box is TableBox) {
-        final id = BlockId(box.key);
+        final id = _blockIdOfKey(box.key);
         final block = resolveBlock(state, id)?.block;
         if (block != null && isObjectBlock(block)) {
           record(block.id, box, x, y);
@@ -151,6 +162,8 @@ AtomicBoxIndex buildAtomicBoxIndex(PageBox page, {State? state}) {
   );
   if (state == null) {
     _pageAtomicIndexCache[page] = index;
+  } else {
+    _pageStateAtomicIndexCache[page] = (state, index);
   }
   return index;
 }
@@ -169,3 +182,10 @@ AtomicBoxEntry? hitTestAtomicIndex(
   }
   return null;
 }
+
+final RegExp _fragmentSuffix = RegExp(r'(-fragment-\d+)+$');
+
+/// The block id a layout key belongs to: pagination keys a split table /
+/// block fragment `<id>-fragment-N`.
+BlockId _blockIdOfKey(String key) =>
+    BlockId(key.replaceFirst(_fragmentSuffix, ''));

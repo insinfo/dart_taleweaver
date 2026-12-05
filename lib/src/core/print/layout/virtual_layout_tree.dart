@@ -12,6 +12,7 @@ import '../../state/state.dart';
 import '../../styles/computed_style.dart';
 import '../../styles/style.dart';
 import 'bfc.dart';
+import 'block_margins.dart';
 import 'collect_page_fields.dart';
 import 'column_fit.dart';
 import 'layout_box.dart';
@@ -260,15 +261,23 @@ class VirtualLayoutTree {
         final contentHeight = secCfg.pageSize.height - topInset - bottomInset;
 
         // Lay out each top-level flow block in this section at trackWidth.
+        // Adjacent block margins collapse (TS `bfc.ts`); the section flow
+        // has no block boundary, so its first child's start margin and last
+        // child's end margin are suppressed. The multi-column fit stacks by
+        // block size and does not read these offsets.
         final flowBoxes = <LayoutBox>[];
         var y = 0.0;
+        final margins =
+            BlockMarginCollapser(noTopBoundary: true, noBottomBoundary: true);
         for (final blockId in section.blockIds) {
           final elem = byKey[blockId.value];
           if (elem == null) continue;
           final laid = _layoutElement(elem, trackWidth, rootStyle, fieldWidths);
-          final placed = _shiftY(laid, y);
-          flowBoxes.add(placed);
-          y += laid.blockSize;
+          final m = usedBlockMargins(elem.computedStyle, trackWidth);
+          final at = margins.offsetBefore(y, m.start);
+          y = margins.place(at, laid.blockSize, m.start, m.end);
+          flowBoxes.add(_shiftY(
+              laid, laid.blockSize == 0 ? margins.emptyChildOffset : at));
         }
 
         if (colCfg.columnCount > 1) {

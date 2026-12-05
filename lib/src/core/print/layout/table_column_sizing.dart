@@ -63,3 +63,33 @@ void _distribute(List<double> target, List<double> weights, int from, int to,
     target[i] += share;
   }
 }
+
+/// TS `table-fc.ts` automatic table layout (no `columnWidths`): used px
+/// column widths from per-column min/max-content [intrinsics] for a table
+/// whose available inline size is [available].
+///
+/// - everything fits at max-content (`sum(max) <= available`): each column
+///   gets its max-content width (the columns may sum to LESS than the table);
+/// - even min-content overflows (`sum(min) >= available`): each column gets
+///   its min-content width (the table overflows);
+/// - otherwise each column gets `min + slack * (max - min) / (sumMax - sumMin)`
+///   with `slack = available - sumMin` (fills [available] exactly).
+List<double> autoTableColumnWidths(
+    ColumnIntrinsics intrinsics, double available) {
+  final mins = intrinsics.colMins;
+  final maxes = intrinsics.colMaxes;
+  final sumMin = mins.fold(0.0, (a, b) => a + b);
+  final sumMax = maxes.fold(0.0, (a, b) => a + b);
+  if (sumMax <= available) return List.of(maxes);
+  if (sumMin >= available) return List.of(mins);
+  final slack = available - sumMin;
+  final totalRange = sumMax - sumMin;
+  return [
+    for (var i = 0; i < mins.length; i++)
+      mins[i] +
+          (totalRange > 0
+              ? slack *
+                  (((i < maxes.length ? maxes[i] : 0) - mins[i]) / totalRange)
+              : 0),
+  ];
+}

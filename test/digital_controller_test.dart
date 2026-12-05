@@ -61,6 +61,60 @@ void main() {
     expect(controller.compositionEnd('い'), isNull);
   });
 
+  test('composition commit replaces its range as one notified transaction', () {
+    final controller = DigitalEditorController();
+    controller.dispatch(const InsertTextAction('hello world'));
+    final id = controller.editor.selection.focus.blockId;
+    var notifications = 0;
+    controller.addListener((_) => notifications++);
+    controller.compositionStart();
+    final word = Selection(
+      anchor: Position(blockId: id, offset: 0),
+      focus: Position(blockId: id, offset: 5),
+    );
+    controller.compositionEnd('hell', range: word);
+    expect(notifications, 1);
+    final text = (getBlock(controller.editor.state, id)!
+            .inlineContent!
+            .items
+            .single as TextItem)
+        .text;
+    expect(text, 'hell world');
+    expect(controller.editor.selection.focus.offset, 4);
+
+    // Empty data over a range deletes it; null (cancelled) commits nothing.
+    controller.compositionStart();
+    controller.compositionEnd('',
+        range: Selection(
+          anchor: Position(blockId: id, offset: 0),
+          focus: Position(blockId: id, offset: 4),
+        ));
+    expect(
+        (getBlock(controller.editor.state, id)!.inlineContent!.items.single
+                as TextItem)
+            .text,
+        ' world');
+    final before = controller.editor;
+    controller.compositionStart();
+    expect(controller.compositionEnd(null), isNull);
+    controller.compositionStart();
+    expect(controller.compositionEnd(''), isNull);
+    expect(identical(controller.editor, before), isTrue);
+  });
+
+  test('dispatchAll notifies once with the final state', () {
+    final controller = DigitalEditorController();
+    var notifications = 0;
+    controller.addListener((_) => notifications++);
+    controller.dispatchAll(const [
+      InsertTextAction('ab'),
+      SelectAllAction(),
+    ]);
+    expect(notifications, 1);
+    expect(controller.editor.selection.anchor.offset, 0);
+    expect(controller.editor.selection.focus.offset, 2);
+  });
+
   test('controller forwards EditorConfig into reducer dispatch', () {
     final controller = DigitalEditorController(
         config: const EditorConfig(suggestingAuthor: 'alice'));

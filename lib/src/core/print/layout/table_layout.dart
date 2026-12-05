@@ -5,6 +5,7 @@ import '../../render/layout_metadata.dart';
 import '../../state/block_id.dart';
 import '../../styles/writing_mode.dart';
 import 'layout_box.dart';
+import 'table_column_sizing.dart' show autoTableColumnWidths;
 import 'table_grid.dart';
 
 class TableCellInput {
@@ -167,8 +168,10 @@ TableBox composeTableLayout({
 /// specified width is <= 1 they are treated as fractions (re-normalized when
 /// they sum past 1, e.g. DOCX equal weights `[1, 1]`); larger values are
 /// legacy px widths. Missing / non-positive columns share the remainder; no
-/// widths at all split [total] equally (the TS auto-layout intrinsic pass is
-/// not ported).
+/// widths at all split [total] equally. (Without `columnWidths` the template
+/// table FC does not call this: it sizes columns from the cells' intrinsic
+/// min/max-content — [autoTableColumnWidths]; this equal split only serves
+/// callers that compose pre-laid cells without a render tree.)
 List<double> resolveTableColumnWidths(
     List<double>? input, int count, double total) {
   if (count <= 0) return const [];

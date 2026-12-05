@@ -2,6 +2,7 @@
 library;
 
 import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
 
 import 'package:web/web.dart' as web;
 
@@ -32,6 +33,7 @@ import 'decorate_dom.dart' show decoIdAttr;
 import 'decoration_pointer_dom.dart';
 import 'digital_editor_host_config.dart';
 import 'dom_browser_reconciler.dart';
+import 'dom_text_diff.dart';
 import 'editor_controller.dart';
 import 'html_parser.dart';
 import 'map_before_input.dart';
@@ -97,8 +99,24 @@ class DigitalEditorHost {
   /// The document the decoration layers were last advanced to.
   late State _layersDocument;
 
-  /// A decoration-only redraw waits for the active IME composition to end.
-  bool _redrawPending = false;
+  /// The DOM selection focus captured at `compositionstart`: locates the
+  /// composed block when the live selection has left the surface.
+  web.Node? _compositionNode;
+
+  /// The model range the active composition replaces, read from the first
+  /// `insertCompositionText` target range (the DOM still matched the model
+  /// then), with the document it refers to; null: the model selection.
+  Selection? _compositionRange;
+  State? _compositionRangeDocument;
+  bool _compositionTargetSeen = false;
+
+  /// The text the IME currently shows (`compositionupdate` /
+  /// `insertCompositionText` data).
+  String _compositionText = '';
+
+  /// Blocks a native (non-cancelled) browser edit may touch, noted at its
+  /// `beforeinput`; their DOM text is read back on `input`.
+  Set<BlockId>? _nativeInputBlocks;
 
   bool _destroyed = false;
   bool _readOnly = false;
@@ -409,7 +427,26 @@ class DigitalEditorHost {
   void setReadOnly(bool value) {
     if (_destroyed || _readOnly == value) return;
     _readOnly = value;
+    // An in-flight IME composition is abandoned: its composed DOM text is
+    // dropped and the DOM shows the last good projection again.
+    if (value) cancelComposition();
     _applyEditability();
+  }
+
+  /// Whether an IME composition is in progress in this surface.
+  bool get isComposing => controller.isComposing;
+
+  /// The text the active IME composition currently shows (empty when none).
+  String get compositionText => controller.isComposing ? _compositionText : '';
+
+  /// Abandons an in-flight IME composition: nothing is committed, the
+  /// composed DOM text is dropped and the last good projection is restored
+  /// (wholesale, from the model). A no-op when not composing.
+  void cancelComposition() {
+    if (_destroyed || !controller.isComposing) return;
+    controller.compositionCancel();
+    _resetCompositionTracking();
+    _dropComposedDom();
   }
 
   /// Alias for [setReadOnly].
@@ -516,7 +553,9 @@ class DigitalEditorHost {
   void _installListeners() {
     _listen(surface, 'beforeinput', _onBeforeInput);
     _listen(surface, 'keydown', _onKeyDown);
+    _listen(surface, 'input', _onInput);
     _listen(surface, 'compositionstart', _onCompositionStart);
+    _listen(surface, 'compositionupdate', _onCompositionUpdate);
     _listen(surface, 'compositionend', _onCompositionEnd);
     _listen(surface, 'compositioncancel', _onCompositionCancel);
     _listen(surface, 'copy', _onCopy);
@@ -542,8 +581,10 @@ class DigitalEditorHost {
     _lastDocumentRevision = revision;
     _advanceLayers(state, documentChanged: documentChanged);
     if (documentChanged) {
-      _redrawPending = false;
-      _reconciler.reconcile(state.state, decorations: _layers.merged);
+      // Under an active IME composition the composed block (and any
+      // structural change that would rebuild or remove it) is deferred.
+      _reconciler.reconcile(state.state,
+          decorations: _layers.merged, composing: _composingNode());
       _indexBlockElements();
       _remountSelectedParagraphs();
       _pointer?.sync();
@@ -585,7 +626,13 @@ class DigitalEditorHost {
       return;
     }
 
-    if (controller.isComposing && input.inputType != 'insertCompositionText') {
+    // The IME owns the DOM until `compositionend` (which commits once):
+    // composition input is never cancelled nor dispatched, and the model
+    // selection is not re-read from the composed DOM.
+    if (_isCompositionInput(input.inputType) || controller.isComposing) {
+      if (input.inputType == 'insertCompositionText') {
+        _trackCompositionInput(input);
+      }
       return;
     }
 
@@ -593,6 +640,14 @@ class DigitalEditorHost {
     final domSelection = _selectionBridge.readDomSelection();
     final targetRanges = _targetRanges(input);
     _syncSelection(domSelection);
+
+    // A non-cancelable input (e.g. some Android keyboard deletions) mutates
+    // the DOM whatever we do: dispatching it too would apply it twice. Let
+    // the browser edit, then read the text back on `input`.
+    if (!input.cancelable) {
+      _noteNativeInput(targetRanges);
+      return;
+    }
 
     final action = controller.beforeInput(DigitalInputEvent(
       inputType: input.inputType,
@@ -605,7 +660,162 @@ class DigitalEditorHost {
           : null,
       targetRanges: targetRanges,
     ));
-    if (action != null) input.preventDefault();
+    if (action != null) {
+      input.preventDefault();
+      _nativeInputBlocks = null;
+    } else {
+      // Unhandled: the browser edits natively; read it back on `input`.
+      _noteNativeInput(targetRanges);
+    }
+  }
+
+  static bool _isCompositionInput(String inputType) =>
+      inputType == 'insertCompositionText' ||
+      inputType == 'deleteCompositionText' ||
+      inputType == 'insertFromComposition';
+
+  /// Records the model range a composition replaces from its FIRST
+  /// `insertCompositionText` (the DOM still matches the model then): the
+  /// caret, the selection it replaces, or — on Android — the existing word
+  /// the keyboard re-opened for composition.
+  void _trackCompositionInput(web.InputEvent input) {
+    if (!controller.isComposing) {
+      // Some engines send composition input without `compositionstart`.
+      if (_readOnly) return;
+      _beginComposition();
+    }
+    final data = input.data;
+    if (data != null) _compositionText = data;
+    if (_compositionTargetSeen) return;
+    _compositionTargetSeen = true;
+    final ranges = _targetRanges(input);
+    if (ranges.isEmpty) return;
+    _compositionRange = ranges.first;
+    _compositionRangeDocument = controller.editor.state;
+  }
+
+  /// Notes the blocks a native edit may touch (the selection's and the
+  /// target ranges' blocks).
+  void _noteNativeInput(List<Selection> targetRanges) {
+    final selection = controller.editor.selection;
+    _nativeInputBlocks = {
+      selection.anchor.blockId,
+      selection.focus.blockId,
+      for (final range in targetRanges) ...[
+        range.anchor.blockId,
+        range.focus.blockId,
+      ],
+    };
+  }
+
+  /// `input` fires only for an edit the browser made itself (every handled
+  /// `beforeinput` is cancelled): spellcheck / autocorrect replacements
+  /// without target ranges, non-cancelable or unmapped input types. Read the
+  /// edited block's DOM text back into the model as one replacement, or —
+  /// when that is not possible — repair the DOM from the model.
+  void _onInput(web.Event event) {
+    if (_destroyed || _readOnly) return;
+    final input = event as web.InputEvent;
+    if (controller.isComposing ||
+        input.isComposing ||
+        _isCompositionInput(input.inputType)) {
+      return;
+    }
+    final candidates = _nativeInputBlocks ?? _blocksAtDomSelection();
+    _nativeInputBlocks = null;
+    if (candidates.length == 1 && _readBackBlock(candidates.single)) return;
+    _repairDom();
+  }
+
+  Set<BlockId> _blocksAtDomSelection() {
+    web.Node? cur = window.getSelection()?.focusNode;
+    if (cur == null || !surface.contains(cur)) return const {};
+    while (cur != null && !cur.isSameNode(surface)) {
+      if (cur.nodeType == web.Node.ELEMENT_NODE) {
+        final raw = (cur as web.Element).getAttribute('data-block-id');
+        if (raw != null && raw.isNotEmpty) return {BlockId(raw)};
+      }
+      cur = cur.parentNode;
+    }
+    return const {};
+  }
+
+  /// Reads [id]'s DOM text back and dispatches the difference from the model
+  /// as ONE replacement. Only plain-text leaves (every item a text run, no
+  /// soft breaks) are read back — their DOM text maps 1:1 to model offsets.
+  /// Returns false when the block cannot be read back.
+  bool _readBackBlock(BlockId id) {
+    final element = _blockElements[id];
+    if (element == null || !surface.contains(element)) return false;
+    final modelText = _plainBlockText(controller.editor.state, id);
+    if (modelText == null || modelText.contains('\n')) return false;
+    final domText = _selectionBridge.blockText(element);
+    if (domText == null) return false;
+    final caret = _selectionBridge.domCaretOffsetIn(element);
+    final change = diffDomText(modelText, domText, caret: caret);
+    if (change == null) {
+      // Same text (e.g. native formatting): put the model's DOM back.
+      _repairDom();
+      return true;
+    }
+    final span = Selection(
+      anchor: Position(blockId: id, offset: change.start),
+      focus: Position(blockId: id, offset: change.end),
+    );
+    final before = controller.editor.state;
+    controller.dispatchAll([
+      SetSelectionAction(span),
+      change.isDeletion
+          ? DeleteRangeAction(span)
+          : InsertTextAction(change.text, userInput: true),
+    ]);
+    // When the model now reads exactly what the DOM showed (not so in
+    // suggesting mode or after an input rule), the browser's caret maps 1:1:
+    // keep it where the browser put it (e.g. after an autocorrected word).
+    if (caret != null &&
+        !identical(controller.editor.state, before) &&
+        _plainBlockText(controller.editor.state, id) == domText) {
+      final at = Position(blockId: id, offset: caret);
+      _syncSelection(Selection(anchor: at, focus: at));
+    }
+    // Refused by the reducer (e.g. a protected range): the DOM still shows
+    // the native edit, so restore the model's projection.
+    if (identical(controller.editor.state, before)) _repairDom();
+    return true;
+  }
+
+  /// [id]'s text when every inline item is a text run, else null.
+  static String? _plainBlockText(State document, BlockId id) {
+    final content = resolveBlock(document, id)?.block.inlineContent;
+    if (content == null) return null;
+    final out = StringBuffer();
+    for (final item in content.items) {
+      if (item is! TextItem) return null;
+      out.write(item.text);
+    }
+    return out.toString();
+  }
+
+  /// Re-projects the model over a DOM the browser changed natively, then
+  /// restores the model selection.
+  void _repairDom() {
+    if (_destroyed) return;
+    _reconciler.reconcile(controller.editor.state,
+        decorations: _layers.merged, composing: _composingNode());
+    _indexBlockElements();
+    _remountSelectedParagraphs();
+    _pointer?.sync();
+    restoreSelection();
+  }
+
+  /// The DOM node under the active IME composition (the selection focus, or
+  /// the one captured at `compositionstart`), or null when not composing.
+  web.Node? _composingNode() {
+    if (!controller.isComposing) return null;
+    final focus = window.getSelection()?.focusNode;
+    if (focus != null && surface.contains(focus)) return focus;
+    final captured = _compositionNode;
+    return captured != null && surface.contains(captured) ? captured : null;
   }
 
   void _onKeyDown(web.Event event) {
@@ -614,6 +824,13 @@ class DigitalEditorHost {
     config.onKeyDown?.call(key);
     if (key.defaultPrevented) return;
     if (_readOnly) return;
+    // While composing, keys belong to the IME (Enter confirms a candidate,
+    // arrows move within it): never re-read the selection from the composed
+    // DOM nor run a key binding. 229 is the IME-processing key code (Safari
+    // sends the commit's Enter after `compositionend` with it).
+    if (controller.isComposing || key.isComposing || key.keyCode == 229) {
+      return;
+    }
 
     _syncSelection(_selectionBridge.readDomSelection());
 
@@ -676,7 +893,33 @@ class DigitalEditorHost {
     final composition = event as web.CompositionEvent;
     config.onCompositionStart?.call(composition);
     if (_readOnly || composition.defaultPrevented) return;
+    _beginComposition();
+  }
+
+  /// Starts tracking a composition at the current DOM selection. The model
+  /// selection is synced first (selectionchange is asynchronous) and then
+  /// frozen: the commit lands where the composition started, however the
+  /// DOM caret moves inside the composed text.
+  void _beginComposition() {
+    if (controller.isComposing) return;
+    final domSelection = _selectionBridge.readDomSelection();
     controller.compositionStart();
+    // Composing already: the sync never writes the DOM selection back.
+    _syncSelection(domSelection);
+    _compositionNode = window.getSelection()?.focusNode;
+    _compositionRange = null;
+    _compositionRangeDocument = null;
+    _compositionTargetSeen = false;
+    _compositionText = '';
+  }
+
+  void _onCompositionUpdate(web.Event event) {
+    if (_destroyed) return;
+    final composition = event as web.CompositionEvent;
+    config.onCompositionUpdate?.call(composition);
+    if (_readOnly) return;
+    if (!controller.isComposing) _beginComposition();
+    _compositionText = _eventData(composition) ?? '';
   }
 
   void _onCompositionEnd(web.Event event) {
@@ -684,20 +927,81 @@ class DigitalEditorHost {
     final composition = event as web.CompositionEvent;
     config.onCompositionEnd?.call(composition);
     if (_readOnly || composition.defaultPrevented) {
+      // Nothing is committed; drop whatever the IME wrote into the DOM.
       controller.compositionCancel();
-      if (_redrawPending) _redraw();
+      _resetCompositionTracking();
+      _dropComposedDom();
       return;
     }
-    _syncSelection(_selectionBridge.readDomSelection());
-    controller.compositionEnd(composition.data);
-    // Decoration changes deferred while composing are drawn now.
-    if (_redrawPending) _redraw();
+    // A stray end (no start seen) still commits at the model selection.
+    if (!controller.isComposing) controller.compositionStart();
+    final range = _compositionCommitRange();
+    _resetCompositionTracking();
+    final before = controller.editor.state;
+    // `data` is null for a cancelled composition (at runtime, despite the
+    // binding's type).
+    controller.compositionEnd(_eventData(composition), range: range);
+    // Nothing committed (cancelled / empty), or the commit left DOM stale:
+    // apply what was deferred meanwhile, drop the composed DOM text and
+    // re-project the selection (never written while composing).
+    if (identical(controller.editor.state, before) || _reconciler.hasPending) {
+      _repairDom();
+    }
   }
 
   void _onCompositionCancel(web.Event _) {
     if (_destroyed) return;
+    if (!controller.isComposing) return;
     controller.compositionCancel();
-    if (_redrawPending) _redraw();
+    _resetCompositionTracking();
+    _repairDom();
+  }
+
+  /// The model range the ending composition replaces: its recorded target
+  /// range, mapped through any change made meanwhile (a peer edit); null
+  /// (the model selection, already rebased by such changes) when it was not
+  /// recorded or no longer maps.
+  Selection? _compositionCommitRange() {
+    final range = _compositionRange;
+    final from = _compositionRangeDocument;
+    if (range == null || from == null) return null;
+    final current = controller.editor.state;
+    if (identical(from, current)) return range;
+    // A caret: the model selection was rebased by the change itself.
+    if (positionsEqual(range.anchor, range.focus)) return null;
+    final mapping = _log.mappingFrom(from);
+    if (mapping == null) return null;
+    // Target ranges run start → end; text a peer put at either edge is not
+    // part of what the composition replaces.
+    final anchor = mapping.map(range.anchor, Assoc.after);
+    final focus = mapping.map(range.focus, Assoc.before);
+    final anchorAt = anchor.position;
+    final focusAt = focus.position;
+    if (anchor.deleted ||
+        focus.deleted ||
+        anchorAt == null ||
+        focusAt == null) {
+      return null;
+    }
+    return Selection(anchor: anchorAt, focus: focusAt);
+  }
+
+  void _resetCompositionTracking() {
+    _compositionNode = null;
+    _compositionRange = null;
+    _compositionRangeDocument = null;
+    _compositionTargetSeen = false;
+    _compositionText = '';
+  }
+
+  /// Re-materializes the last good projection wholesale (an abandoned
+  /// composition's DOM is dropped), then restores the model selection.
+  void _dropComposedDom() {
+    _reconciler.restore();
+    _indexBlockElements();
+    _remountSelectedParagraphs();
+    _pointer?.sync();
+    if (!_readOnly) restoreSelection();
   }
 
   void _onSelectionChange(web.Event _) {
@@ -955,21 +1259,18 @@ class DigitalEditorHost {
     _redraw();
   }
 
-  /// Re-draws after a decoration-only change (no document transition). Never
-  /// under an active IME composition: the redraw is deferred to its end.
+  /// Re-draws after a decoration-only change (no document transition). Under
+  /// an active IME composition the composed block is not redrawn: it is
+  /// deferred to the composition's end (every other block is drawn now).
   void _redraw() {
     if (_destroyed) return;
-    if (controller.isComposing) {
-      _redrawPending = true;
-      return;
-    }
-    _redrawPending = false;
     // Re-project the selection only if the DOM selection is in this surface:
     // a decoration change made from elsewhere (a find box, a side panel)
     // must not pull the page selection into the editor.
     final focusNode = window.getSelection()?.focusNode;
     final ownsSelection = focusNode != null && surface.contains(focusNode);
-    _reconciler.reconcile(controller.editor.state, decorations: _layers.merged);
+    _reconciler.reconcile(controller.editor.state,
+        decorations: _layers.merged, composing: _composingNode());
     _indexBlockElements();
     _remountSelectedParagraphs();
     if (ownsSelection) restoreSelection();
@@ -1110,6 +1411,15 @@ class DigitalEditorHost {
 }
 
 const FindStatus _emptyFindStatus = FindStatus(total: 0, activeIndex: -1);
+
+/// A composition event's `data`, null when the engine reports none (a
+/// cancelled composition) — the binding types it non-null.
+String? _eventData(web.CompositionEvent event) {
+  final raw = (event as JSObject).getProperty<JSAny?>('data'.toJS);
+  return raw != null && raw.typeofEquals('string')
+      ? (raw as JSString).toDart
+      : null;
+}
 
 /// Pushes [r] unless an identical rect is already in [rects].
 void _addRect(List<web.DOMRect> rects, web.DOMRect r) {

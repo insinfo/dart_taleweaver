@@ -22,6 +22,7 @@ import 'package:taleweaver/src/core/state/list_defs.dart';
 import 'package:taleweaver/src/core/state/ops/insert_cross_reference.dart';
 import 'package:taleweaver/src/core/state/state.dart';
 import 'package:taleweaver/src/core/styles/computed_style.dart';
+import 'package:taleweaver/src/core/styles/length.dart';
 import 'package:taleweaver/src/core/styles/property_meta.dart';
 import 'package:taleweaver/src/core/styles/style.dart';
 import 'package:test/test.dart';
@@ -92,6 +93,27 @@ Iterable<LayoutBox> _descendants(LayoutBox box) sync* {
   }
 }
 
+/// Used `margin-block-end` of the cascaded block [id] in [driver]'s last
+/// layout (the paragraph default is `0.5em`; read rather than hard-coded so
+/// the expectation follows the cascade's em resolution).
+double _marginBlockEnd(LayoutDriver driver, BlockId id) {
+  ElementBox? find(RenderNode node) {
+    if (node is! ElementBox) return null;
+    if (node.key == id.value) return node;
+    for (final child in node.children) {
+      final hit = find(child);
+      if (hit != null) return hit;
+    }
+    return null;
+  }
+
+  final margin = find(driver.lastCascaded!)!.computedStyle!.marginBlockEnd;
+  return switch (margin) {
+    ComputedLengthValue(value: ComputedPxLength(:final value)) => value,
+    _ => 0.0,
+  };
+}
+
 T _only<T>(Iterable<LayoutBox> boxes, bool Function(T) test) =>
     boxes.whereType<T>().where(test).single;
 
@@ -143,11 +165,11 @@ void main() {
         'page-mode cross-reference', () {
       final pages = _driver().layout(state);
       expect(pages.length, greaterThanOrEqualTo(3));
-      // The target really lives on page 3.
-      expect(
-          _descendants(pages[2])
-              .any((b) => b is LineBox && b.ownerBlockId == target),
-          isTrue);
+      // The target lives past page 2 (its exact page depends on paragraph
+      // margins); the cross-reference must show that page's 1-based number.
+      final targetPage = pages.indexWhere((page) => _descendants(page)
+          .any((b) => b is LineBox && b.ownerBlockId == target));
+      expect(targetPage, greaterThanOrEqualTo(2));
 
       final table = pages.first.children.whereType<TableBox>().single;
       // Fractional column widths (create-table writes 1/cols) resolve to px.
@@ -168,7 +190,7 @@ void main() {
       // The cross-reference is ONE atomic unit, bound to the target's page.
       final xref = runs
           .singleWhere((r) => r.metadata?.embedType == crossReferenceEmbedType);
-      expect(xref.text, '3');
+      expect(xref.text, '${targetPage + 1}');
       expect(xref.offsetLength, 1);
       expect(xref.embedKey, '${boldPara.value}/inline/2');
 
@@ -201,7 +223,8 @@ void main() {
     });
 
     test('caret / hit-test round-trip inside a 2-paragraph cell', () {
-      final pages = _driver().layout(state);
+      final driver = _driver();
+      final pages = driver.layout(state);
       final page = pages.first;
       final table = page.children.whereType<TableBox>().single;
       final row0Height = table.rowHeights.first;
@@ -231,7 +254,9 @@ void main() {
           caretRectForPosition(page, Position(blockId: first, offset: 0))!;
       final secondCaret =
           caretRectForPosition(page, Position(blockId: second, offset: 0))!;
-      expect(secondCaret.y - firstCaret.y, 16);
+      // One 16px line plus the first paragraph's collapsed end margin (TS
+      // `bfc.ts` sibling collapse: max(end of First, start of Second)).
+      expect(secondCaret.y - firstCaret.y, 16 + _marginBlockEnd(driver, first));
       expect(secondCaret.x, firstCaret.x);
 
       // A selection spanning both cell paragraphs paints one rect per line.
@@ -265,14 +290,19 @@ void main() {
         createTestAllocator('table-header-repeat'),
       );
       final head = _paragraph(big, 'Head A');
-      final pages = _driver().layout(big);
+      final driver = _driver();
+      final pages = driver.layout(big);
+      // Every row: cell chrome (2 * (4 + 1)) + one 16px line + the cell
+      // paragraph's end margin (kept: the cell has block-end padding, so the
+      // last child's margin does not collapse through it — TS `bfc.ts`).
+      final rowHeight = 26 + _marginBlockEnd(driver, head);
+      final rowsPerPage = (260 / rowHeight).floor();
       expect(pages.length, greaterThan(1));
       final fragments = [
         for (final page in pages) ...page.children.whereType<TableBox>()
       ];
       expect(fragments.length, pages.length);
-      // Every row: cell chrome (2 * (4 + 1)) + one 16px line.
-      expect(fragments.first.rowHeights.first, 26);
+      expect(fragments.first.rowHeights.first, rowHeight);
       for (final fragment in fragments) {
         final headerRow = fragment.children.first as TableRowBox;
         final owners = {
@@ -288,10 +318,11 @@ void main() {
       ];
       expect(bodyRowKeys.toSet().length, bodyRowKeys.length);
       expect(bodyRowKeys, hasLength(24));
-      // One fragment per page, each filling the page (10 rows of 26px in
-      // 260px) except the last; rows re-stack from 0 inside each fragment.
-      expect(fragments.first.children, hasLength(10));
-      expect(fragments[1].children, hasLength(10));
+      // One fragment per page, each filling the page (as many rows of
+      // [rowHeight] as fit in 260px) except the last; rows re-stack from 0
+      // inside each fragment.
+      expect(fragments.first.children, hasLength(rowsPerPage));
+      expect(fragments[1].children, hasLength(rowsPerPage));
       for (final fragment in fragments) {
         var y = 0.0;
         for (final row in fragment.children) {
@@ -556,6 +587,235 @@ void main() {
           _descendants(nested), (b) => b.ownerBlockId == const BlockId('ip1'));
       expect(deep.children.whereType<LineBox>().single.ownerBlockId,
           const BlockId('ip1'));
+    });
+
+    // --- Automatic table layout (no `columnWidths`), TS table-fc.ts. ---
+
+    test(
+        'table with no explicit column widths uses auto-layout from '
+        'per-cell intrinsic sizes', () {
+      // "abc" max 24, "abcde" max 40; sumMax 64 <= 200 -> colMaxes.
+      final out = layOut(
+          tableOf([
+            rowOf('r', [
+              cellOf('c1a', [createTextBox('t1', const Style(), 'abc')]),
+              cellOf('c1b', [createTextBox('t2', const Style(), 'abcde')]),
+            ]),
+          ]),
+          200);
+      expect(out.columnWidths, [24, 40]);
+      // The table box keeps the available inline size.
+      expect(out.inlineSize, 200);
+      final cells = (out.children.single as TableRowBox).children;
+      expect([for (final c in cells) (c.inlineOffset, c.inlineSize)],
+          [(0.0, 24.0), (24.0, 40.0)]);
+      // Max-content columns: each cell holds one unwrapped line.
+      expect(out.rowHeights, [16]);
+    });
+
+    test('auto-layout uses colMin widths when table overflows', () {
+      // Each cell is one unbreakable word: min == max; sumMin 64 >= 30.
+      final out = layOut(
+          tableOf([
+            rowOf('r2', [
+              cellOf('c2a', [createTextBox('t3', const Style(), 'abc')]),
+              cellOf('c2b', [createTextBox('t4', const Style(), 'abcde')]),
+            ]),
+          ]),
+          30);
+      expect(out.columnWidths[0], closeTo(24, 1e-9));
+      expect(out.columnWidths[1], closeTo(40, 1e-9));
+    });
+
+    test('auto-layout distributes the slack between min and max content', () {
+      // Segments keep their trailing space (UAX #14 breaks AFTER it, as in
+      // TS): "aa bb" min 24 ("aa ") / max 40, "cccc dddd" min 40 / max 72.
+      // available 80: slack 80 - 64 = 16 over range 48 ->
+      // col0 24 + 16 * 16/48, col1 40 + 16 * 32/48 (sum 80).
+      final out = layOut(
+          tableOf([
+            rowOf('r', [
+              cellOf('a', [createTextBox('ta', const Style(), 'aa bb')]),
+              cellOf('b', [createTextBox('tb', const Style(), 'cccc dddd')]),
+            ]),
+          ]),
+          80);
+      expect(out.columnWidths[0], closeTo(24 + 16 * 16 / 48, 1e-9));
+      expect(out.columnWidths[1], closeTo(40 + 16 * 32 / 48, 1e-9));
+      expect(out.columnWidths.reduce((a, b) => a + b), closeTo(80, 1e-9));
+    });
+
+    test(
+        "auto-layout distributes a colSpan-2 cell's width across its columns "
+        '(§17.4)', () {
+      // Banner "abcdefgh" (max 64) over span-1 bases [24, 16]: the 24px
+      // shortfall splits proportionally -> [38.4, 25.6].
+      final out = layOut(
+          tableOf([
+            rowOf('r0', [
+              cellOf('c0', [createTextBox('t0', const Style(), 'abcdefgh')],
+                  const LayoutBoxMetadata(colSpan: 2)),
+            ]),
+            rowOf('r1', [
+              cellOf('c1a', [createTextBox('t1', const Style(), 'abc')]),
+              cellOf('c1b', [createTextBox('t2', const Style(), 'ab')]),
+            ]),
+          ]),
+          200);
+      expect(out.columnWidths[0], closeTo(38.4, 1e-9));
+      expect(out.columnWidths[1], closeTo(25.6, 1e-9));
+      final banner =
+          (out.children.first as TableRowBox).children.single as TableCellBox;
+      expect(banner.inlineSize, closeTo(64, 1e-9));
+    });
+
+    test('auto-layout measures anonymous cells around non-cell row content',
+        () {
+      final out = layOut(
+          tableOf([
+            rowOf('r', [
+              createTextBox('bare', const Style(), 'abcdef'),
+              cellOf('c', [createTextBox('t', const Style(), 'ab')]),
+            ]),
+          ]),
+          300);
+      expect(out.columnWidths, [48, 16]);
+    });
+
+    test('an empty table-columnWidths list falls back to auto layout', () {
+      final out = layOut(
+          tableOf([
+            rowOf('r', [
+              cellOf('a', [createTextBox('ta', const Style(), 'abc')]),
+            ]),
+          ], widths: const []),
+          200);
+      expect(out.columnWidths, [24]);
+    });
+  });
+
+  group('auto table layout through LayoutDriver', () {
+    test(
+        'table-component cells (8px padding, 1px border) get max-content '
+        'columns that include their chrome, so no cell text wraps', () {
+      final state = buildDocumentFromTree(
+        ContainerBlockNode(type: 'document', children: [
+          ContainerBlockNode(type: 'table', children: [
+            _row([
+              _cell([_p('Name')]),
+              _cell([_p('Value')]),
+            ]),
+          ]),
+        ]),
+        const <String, ListDef>{},
+        createTestAllocator('auto-table'),
+      );
+      final page = _driver().layout(state).first;
+      final table = page.children.whereType<TableBox>().single;
+      // max-content 4 * 8 / 5 * 8 plus 2 * (8 + 1) chrome each.
+      expect(table.columnWidths, [32 + 18, 40 + 18]);
+      final lines = _descendants(table).whereType<LineBox>().toList();
+      expect(lines, hasLength(2));
+    });
+  });
+
+  group('cell block margins (TS bfc.ts margin collapsing in a cell BFC)', () {
+    final shaper = createMockShaper(8, 16);
+
+    ElementBox para(String key, String text,
+            {double start = 0, double end = 0}) =>
+        createElementBox(
+            key,
+            Style(
+                display: Display.block,
+                marginBlockStart: LengthOrAuto.length(Length.px(start)),
+                marginBlockEnd: LengthOrAuto.length(Length.px(end))),
+            [createTextBox('$key/t', const Style(), text)]);
+
+    TableCellBox cellWith(Style cellStyle, List<RenderNode> children) {
+      final host = cascadePass(
+          createElementBox('host', const Style(display: Display.block), [
+        createElementBox(
+            't',
+            const Style(display: Display.table),
+            [
+              createElementBox('r', const Style(display: Display.tableRow),
+                  [createElementBox('c', cellStyle, children)]),
+            ],
+            const LayoutBoxMetadata(columnWidths: [1])),
+      ])) as ElementBox;
+      final box = layoutTemplateRenderNode(
+          root: host,
+          shaper: shaper,
+          inlineSize: 200,
+          fallbackStyle: initialComputedStyle);
+      final table = box.children.single as TableBox;
+      return (table.children.single as TableRowBox).children.single
+          as TableCellBox;
+    }
+
+    BlockBox child(TableCellBox cell, String key) =>
+        cell.children.whereType<BlockBox>().singleWhere((b) => b.key == key);
+
+    test('adjacent sibling margins collapse to the larger one', () {
+      final cell = cellWith(const Style(display: Display.tableCell), [
+        para('p1', 'a', end: 30),
+        para('p2', 'b', start: 10),
+      ]);
+      expect(child(cell, 'p1').y, 0);
+      // p1 ends at 16; gap = max(30, 10) = 30.
+      expect(child(cell, 'p2').y, 46);
+    });
+
+    test(
+        'first / last child margins are suppressed without block padding or '
+        'border (they collapse through the cell)', () {
+      final cell = cellWith(const Style(display: Display.tableCell), [
+        para('p', 'a', start: 30, end: 20),
+      ]);
+      expect(child(cell, 'p').y, 0);
+      expect(cell.blockSize, 16);
+    });
+
+    test('first / last child margins are honored inside cell padding', () {
+      final cell = cellWith(
+          const Style(
+              display: Display.tableCell,
+              paddingBlockStart: Length.px(4),
+              paddingBlockEnd: Length.px(5)),
+          [para('p', 'a', start: 30, end: 20)]);
+      expect(child(cell, 'p').y, 4 + 30);
+      expect(cell.blockSize, 4 + 30 + 16 + 20 + 5);
+    });
+
+    test('a cell border also keeps the first child margin', () {
+      final cell = cellWith(
+          const Style(
+              display: Display.tableCell,
+              borderBlockStartWidth: 1,
+              borderBlockStartStyle: BorderStyle.solid),
+          [para('p', 'a', start: 12)]);
+      expect(child(cell, 'p').y, 1 + 12);
+    });
+
+    test(
+        'an anonymous inline run carries no margin and swallows the pending '
+        'end margin (TS anonymous box)', () {
+      final cell = cellWith(
+          const Style(
+              display: Display.tableCell, paddingBlockStart: Length.px(2)),
+          [
+            para('p1', 'a', end: 30),
+            createTextBox('bare', const Style(), 'loose'),
+            para('p2', 'b', start: 10),
+          ]);
+      final p1 = child(cell, 'p1');
+      final anonymous = child(cell, 'c/anon[0]');
+      expect(p1.y, 2);
+      // The anonymous box starts right below p1 (TS keeps no gap).
+      expect(anonymous.y, 2 + 16);
+      // p2 collapses against 0 (the anonymous box's margin): its own 10.
+      expect(child(cell, 'p2').y, 2 + 16 + 16 + 10);
     });
   });
 }

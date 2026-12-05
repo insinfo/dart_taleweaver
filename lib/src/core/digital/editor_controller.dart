@@ -4,6 +4,7 @@ import '../editor/editor_action.dart';
 import '../editor/editor_state.dart';
 import '../editor/reconcile_foreign_change.dart' as foreign;
 import '../state/block_id.dart';
+import '../state/block_position.dart';
 import 'map_before_input.dart';
 import 'map_digital_key.dart';
 
@@ -30,13 +31,33 @@ class DigitalEditorController {
 
   void compositionStart() => _isComposing = true;
 
-  /// Commits the IME payload exactly once at composition end. Intermediate
+  /// Ends the composition and commits the IME payload exactly once, as ONE
+  /// transaction (one listener notification, one undo step). Intermediate
   /// `insertCompositionText` beforeinput events remain suppressed.
-  EditorState? compositionEnd(String? data) {
+  ///
+  /// [range] is the model range the composition replaces (default: the
+  /// current selection) — e.g. the word an Android keyboard re-opened for
+  /// composition. A non-empty [data] replaces it (typed as user input, so
+  /// input rules and triggers apply); an empty [data] over a non-collapsed
+  /// [range] deletes it (the IME removed the text); a null [data] (cancelled
+  /// composition) or an empty one at a caret commits nothing.
+  EditorState? compositionEnd(String? data, {Selection? range}) {
     if (!_isComposing) return null;
     _isComposing = false;
-    if (data == null || data.isEmpty) return null;
-    return dispatch(InsertTextAction(data));
+    final target = range ?? _editor.selection;
+    final collapsed = positionsEqual(target.anchor, target.focus);
+    final actions = <EditorAction>[
+      if (!selectionsEqual(target, _editor.selection))
+        SetSelectionAction(target),
+    ];
+    if (data != null && data.isNotEmpty) {
+      actions.add(InsertTextAction(data, userInput: true));
+    } else if (data != null && !collapsed) {
+      actions.add(DeleteRangeAction(target));
+    } else {
+      return null;
+    }
+    return dispatchAll(actions);
   }
 
   void compositionCancel() => _isComposing = false;
@@ -47,6 +68,27 @@ class DigitalEditorController {
 
   EditorState dispatch(EditorAction action) {
     final next = reduceEditor(_editor, action, config);
+    if (!identical(next, _editor)) {
+      _editor = next;
+      for (final listener in List<EditorStateListener>.of(_listeners)) {
+        listener(_editor);
+      }
+    }
+    return _editor;
+  }
+
+  /// Applies [actions] in order as one transaction: listeners are notified
+  /// once, with the final state (e.g. a selection change followed by the
+  /// text that replaces it — an IME commit or a read-back native edit).
+  ///
+  /// At most ONE of [actions] may change the document: listeners see the
+  /// final state's `lastChange` / `lastDirtyIds`, which describe only the
+  /// last document-changing step.
+  EditorState dispatchAll(Iterable<EditorAction> actions) {
+    var next = _editor;
+    for (final action in actions) {
+      next = reduceEditor(next, action, config);
+    }
     if (!identical(next, _editor)) {
       _editor = next;
       for (final listener in List<EditorStateListener>.of(_listeners)) {
