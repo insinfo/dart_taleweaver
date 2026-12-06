@@ -30,3 +30,27 @@ const double pxToPt = 72 / 96; // 0.75
   double heightPx,
 ) =>
     (0, 0, widthPx * pxToPt, heightPx * pxToPt);
+
+/// Conjugate an engine-space affine matrix `[a b c d e f]` (px, y-down, the
+/// canvas `ctx.transform` operands) into the PDF user-space matrix (pt, y-up)
+/// for a `cm` operator: `C = F ∘ M ∘ F⁻¹`, where `F(x, y) = (k·x, k·(H − y))`
+/// is the engine→PDF point map ([pointYUp], `k` = [pxToPt], `H` =
+/// [pageHeightPx]).
+///
+/// Content drawn at PDF point `F(p)` under `cm C` lands at `F(M(p))`, so the
+/// per-coordinate y-flip of every other operator is preserved (glyphs are not
+/// mirrored). Closed form:
+/// `C = [a, −b, −c, d, k·(c·H + e), k·(H − d·H − f)]`.
+(double, double, double, double, double, double) matrixYUp(
+  double a,
+  double b,
+  double c,
+  double d,
+  double e,
+  double f,
+  double pageHeightPx,
+) {
+  const k = pxToPt;
+  final h = pageHeightPx;
+  return (a, -b, -c, d, k * (c * h + e), k * (h - d * h - f));
+}

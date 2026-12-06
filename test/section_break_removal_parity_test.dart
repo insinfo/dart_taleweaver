@@ -420,11 +420,10 @@ void main() {
     });
 
     test('a caret outside the main tree is a no-op', () {
-      final e = _four('p1');
-      final out = reduceEditor(
-          reduceEditor(e, SetSelectionAction(_caret('missing', 0))),
-          const SectionBreakAction(),
-          _direct);
+      // The caret is placed directly: SET_SELECTION refuses a span on an
+      // unknown block (TS `handleSetSelection` cross-context backstop).
+      final e = _four('missing');
+      final out = reduceEditor(e, const SectionBreakAction(), _direct);
       expect(identical(out.state, e.state), isTrue);
     });
   });

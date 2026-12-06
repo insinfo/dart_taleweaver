@@ -75,26 +75,55 @@ void writeCommentRecordInTx(TwDoc doc, CommentRecord record) {
   };
 }
 
-List<CommentRecord> getComments(State state) {
-  final List<CommentRecord> out = [];
+/// A comment thread combined with its RANGE, resolved from the marker scan
+/// (upstream `ResolvedComment`). For an orphaned comment the positions are
+/// still concrete (defensive fill — consumers skip them).
+class ResolvedComment extends CommentRecord {
+  final CommentRange range;
+
+  const ResolvedComment({
+    required super.id,
+    required super.author,
+    required super.body,
+    required super.createdAt,
+    required super.replies,
+    required super.resolved,
+    required this.range,
+  });
+}
+
+/// Every comment record with its resolved range, in the `comments` map's
+/// order. A record whose markers are entirely absent gets the degenerate
+/// orphaned range pinned at the document origin.
+List<ResolvedComment> getComments(State state) {
+  final rangeIndex = buildCommentRangeIndex(state);
+  final out = <ResolvedComment>[];
   for (final entry in state.doc.comments.entries) {
-    out.add(CommentRecord(
-      id: CommentId(entry.key),
-      author: entry.value['author'],
-      body: entry.value['body'],
-      createdAt: entry.value['createdAt'],
-      replies: (entry.value['replies'] as List)
-          .map((r) => CommentReply(
+    final raw = entry.value;
+    final id = CommentId(entry.key);
+    final range = rangeIndex[id] ??
+        CommentRange(
+          start: Position(blockId: state.rootId, offset: 0),
+          end: Position(blockId: state.rootId, offset: 0),
+          orphaned: true,
+        );
+    out.add(ResolvedComment(
+      id: id,
+      author: raw['author'],
+      body: raw['body'],
+      createdAt: raw['createdAt'],
+      replies: List<CommentReply>.unmodifiable(
+          ((raw['replies'] as List?) ?? const []).map((r) => CommentReply(
                 id: r['id'],
                 author: r['author'],
                 body: r['body'],
                 createdAt: r['createdAt'],
-              ))
-          .toList(),
-      resolved: entry.value['resolved'],
+              ))),
+      resolved: raw['resolved'] == true,
+      range: range,
     ));
   }
-  return out;
+  return List<ResolvedComment>.unmodifiable(out);
 }
 
 /// Scanned anchored range of a comment.
@@ -131,7 +160,7 @@ Map<CommentId, CommentRange> buildCommentRangeIndex(Document document) {
             if (isStart) {
               tally.startCount++;
               if (tally.start == null) {
-                tally.start = Position(blockId: block.id, offset: offset + 1);
+                tally.start = Position(blockId: block.id, offset: offset);
                 tally.startSeq = seq;
               }
             } else {

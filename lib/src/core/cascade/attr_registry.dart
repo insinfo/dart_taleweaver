@@ -13,7 +13,10 @@ import 'builtin_attrs.dart';
 abstract class AttrInterpreter {
   String get attrKey;
   Style toStyle(dynamic value, [CascadeContext? ctx]);
-  bool equals(dynamic a, dynamic b) => a == b;
+
+  /// Per-key equality; the default is structural (`deepValueEqual`), as
+  /// upstream's `interpreter.equals ?? deepValueEqual`.
+  bool equals(dynamic a, dynamic b) => deepValueEqual(a, b);
 
   /// Editing semantics of this attr as an inline mark. `null` = plain
   /// character formatting (inclusive, exclusive, not atomic, kept on copy).
@@ -408,7 +411,8 @@ class _MarkInterpreter extends AttrInterpreter {
   Style toStyle(dynamic value, [CascadeContext? ctx]) =>
       _toStyle?.call(value, ctx) ?? const Style();
   @override
-  bool equals(dynamic a, dynamic b) => _equals?.call(a, b) ?? a == b;
+  bool equals(dynamic a, dynamic b) =>
+      _equals?.call(a, b) ?? deepValueEqual(a, b);
 }
 
 /// Register a host inline mark type [key] with its editing semantics.

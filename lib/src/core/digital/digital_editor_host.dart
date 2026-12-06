@@ -12,14 +12,19 @@ import '../cursor/cursor_ops.dart' show caretBeforeMarkers;
 import '../decorations/builtin_highlights.dart';
 import '../decorations/decoration_layers.dart';
 import '../decorations/decorations.dart';
+import '../editor/anchors.dart';
 import '../editor/editor_action.dart';
 import '../editor/editor_state.dart';
+import '../editor/extensions.dart'
+    show Command, KeyBindingResult, KeyEventLike, ModConvention;
 import '../editor/find_session.dart';
 import '../editor/foreign_change.dart' show transitionMappingFromChange;
 import '../editor/mapping_log.dart';
+import '../editor/proposals.dart';
 import '../perf/perf_trace.dart';
 import '../state/block_id.dart';
 import '../state/block_position.dart';
+import '../state/collab.dart' show subscribeForeignChanges;
 import '../state/find_matches.dart';
 import '../state/inline_content.dart';
 import '../state/mark_attrs.dart';
@@ -27,6 +32,7 @@ import '../state/position_mapping.dart';
 import '../state/serialize/fragment_clip.dart';
 import '../state/state.dart';
 import '../state/suggestions.dart';
+import '../state/tw_doc.dart' show TwDoc;
 import 'browser_selection_bridge.dart';
 import 'cell_clip.dart';
 import 'decorate_dom.dart' show decoIdAttr;
@@ -91,6 +97,15 @@ class DigitalEditorHost {
 
   /// The find / replace session (`findStart` … `findClose`).
   final FindSession _find = createFindSession();
+
+  /// Host anchors (`createAnchor`), carried through every document
+  /// transition.
+  final AnchorSet _anchors = createAnchorSet();
+
+  /// Peer-change observation (`config.remoteChanges`): the shared document
+  /// observed and its unsubscribe callback.
+  TwDoc? _observedDoc;
+  void Function()? _unsubscribeRemote;
 
   /// Delegated pointer tracking over decorated DOM (only with
   /// `config.onDecorationPointer`).
@@ -165,8 +180,12 @@ class DigitalEditorHost {
         config.editorConfig.componentRegistry ??
         controller?.config.componentRegistry ??
         createDefaultComponentRegistry();
-    final attrs = config.attrRegistry ?? createDefaultAttrRegistry();
-    final editorConfig = _editorConfigFor(config.editorConfig, components);
+    final attrs = config.attrRegistry ??
+        config.editorConfig.attrRegistry ??
+        controller?.config.attrRegistry ??
+        createDefaultAttrRegistry();
+    final editorConfig = _editorConfigFor(config.editorConfig, components,
+        config.attrRegistry ?? config.editorConfig.attrRegistry);
     final effectiveController = controller ??
         DigitalEditorController(
           initial: config.initialEditorState ??
@@ -232,8 +251,67 @@ class DigitalEditorHost {
   /// Every decoration layer merged — what this host draws.
   DecorationSet get mergedDecorations => _layers.merged;
 
-  /// The current document version (the token for `setDecorations(basedOn:)`).
+  /// The current document version (the token for `setDecorations(basedOn:)`,
+  /// [mapPosition], [createAnchor] and [propose]).
   State get version => _layersDocument;
+
+  /// Maps [position] in the older document [fromVersion] onto the current
+  /// one; null when that version is no longer mappable (or after destroy).
+  MappedPosition? mapPosition(Position position, State fromVersion,
+      {Assoc assoc = Assoc.after}) {
+    if (_destroyed) return null;
+    return mapPositionFrom(_log, _layersDocument, fromVersion, position, assoc);
+  }
+
+  /// Tracks `[from, to]` (or the point [from]) through every later edit,
+  /// undo and peer change. With [basedOn] the positions are in that older
+  /// document and are mapped first; null when it can no longer be mapped or
+  /// the content is gone (or after destroy).
+  Anchor? createAnchor(Position from,
+      {Position? to, State? basedOn, bool? inclusive, Assoc? assoc}) {
+    if (_destroyed) return null;
+    return _anchors.createAt(
+      _log,
+      _layersDocument,
+      basedOn ?? _layersDocument,
+      from,
+      to,
+      AnchorOptions(inclusive: inclusive, assoc: assoc),
+    );
+  }
+
+  /// Applies a host [proposal] as one suggestion group (never moving the
+  /// caret, never entering the user's undo stack) and reports the reducer's
+  /// verdict. [basedOn] is the document the proposal was computed against
+  /// (default: the current one); its ranges are mapped through the edits
+  /// made since, and a range edited meanwhile is `stale`.
+  Future<ProposeResult> propose(Proposal proposal, {State? basedOn}) {
+    if (_destroyed) {
+      return Future.value(const ProposeRejected(
+          InvalidProposalProblem('controller destroyed')));
+    }
+    controller.dispatch(
+        ProposeAction(proposal, basedOn: basedOn ?? controller.editor.state));
+    final outcome = controller.editor.lastProposal;
+    return Future.value(proposeResultOf(
+        outcome != null && identical(outcome.proposal, proposal)
+            ? outcome
+            : null));
+  }
+
+  /// Runs the named host command (`EditorConfig.extensions.commands`).
+  /// Returns whether it exists and ran.
+  bool runCommand(String name) {
+    if (_destroyed || _readOnly) return false;
+    return controller.runCommand(name);
+  }
+
+  /// Runs a host [command] against the current state. Returns whether it
+  /// ran.
+  bool executeCommand(Command command) {
+    if (_destroyed || _readOnly) return false;
+    return controller.executeCommand(command);
+  }
 
   /// Replaces the host decorations. They stay attached through later edits
   /// (position-mapped) until replaced; a decoration whose range is deleted
@@ -471,6 +549,9 @@ class DigitalEditorHost {
       listener.target.removeEventListener(listener.type, listener.callback);
     }
     _listeners.clear();
+    _unsubscribeRemote?.call();
+    _unsubscribeRemote = null;
+    _observedDoc = null;
     _pointer?.destroy();
     _pointer = null;
     controller.removeListener(_controllerListener);
@@ -513,6 +594,7 @@ class DigitalEditorHost {
     _lastDocumentRevision = controller.editor.state.doc.revision;
     _controllerListener = _onControllerState;
     controller.addListener(_controllerListener);
+    _observeRemoteChanges();
     _installListeners();
     final onPointer = config.onDecorationPointer;
     if (onPointer != null) {
@@ -574,8 +656,26 @@ class DigitalEditorHost {
     _listeners.add(_DigitalDomListener(target, type, callback));
   }
 
+  /// Observes peer writes to the shared document (`config.remoteChanges`):
+  /// a transaction with a foreign origin is applied as one
+  /// `ApplyForeignChangeAction` (rendered, selection / decorations / anchors
+  /// rebased, never in the local undo stack). Follows the controller onto a
+  /// replaced document.
+  void _observeRemoteChanges() {
+    if (config.remoteChanges != DigitalRemoteChanges.observe) return;
+    final state = controller.editor.state;
+    if (identical(_observedDoc, state.doc)) return;
+    _unsubscribeRemote?.call();
+    _observedDoc = state.doc;
+    _unsubscribeRemote = subscribeForeignChanges(state, null, (dirtyIds) {
+      if (_destroyed) return;
+      controller.dispatch(ApplyForeignChangeAction(dirtyIds));
+    });
+  }
+
   void _onControllerState(EditorState state) {
     if (_destroyed) return;
+    _observeRemoteChanges();
     final revision = state.state.doc.revision;
     final documentChanged = revision != _lastDocumentRevision;
     _lastDocumentRevision = revision;
@@ -834,6 +934,27 @@ class DigitalEditorHost {
 
     _syncSelection(_selectionBridge.readDomSelection());
 
+    // The host keymap runs BEFORE the defaults (never mid-composition: the
+    // IME owns keys until it commits). A command that runs claims the key; an
+    // unbound (`null`) key is swallowed so neither our default nor the
+    // browser's runs.
+    final outcome = controller.runKeyBinding(
+      KeyEventLike(
+        key: key.key,
+        code: key.code,
+        ctrlKey: key.ctrlKey,
+        metaKey: key.metaKey,
+        altKey: key.altKey,
+        shiftKey: key.shiftKey,
+        getModifierState: (modifier) => key.getModifierState(modifier),
+      ),
+      _mac ? ModConvention.meta : ModConvention.ctrl,
+    );
+    if (outcome != KeyBindingResult.fallback) {
+      key.preventDefault();
+      return;
+    }
+
     // Ctrl/Cmd+Shift+V: paste without formatting (plain text only from the
     // async Clipboard API).
     if (isPasteWithoutFormattingKey(
@@ -876,7 +997,7 @@ class DigitalEditorHost {
     final focusBlock = resolveBlock(
             controller.editor.state, controller.editor.selection.focus.blockId)
         ?.block;
-    final action = controller.key(
+    final action = mapDigitalKey(
       key: key.key,
       ctrl: key.ctrlKey,
       meta: key.metaKey,
@@ -885,7 +1006,12 @@ class DigitalEditorHost {
       inListItem: focusBlock?.type == 'list-item',
     );
     if (action == null) return;
+    // Claim Escape only when it dismisses something (an object selection or
+    // a host trigger); otherwise it must reach the page (e.g. close a
+    // containing dialog).
+    if (action is EscapeAction && !controller.escapeWouldChange()) return;
     key.preventDefault();
+    controller.dispatch(action);
   }
 
   void _onCompositionStart(web.Event event) {
@@ -1142,11 +1268,18 @@ class DigitalEditorHost {
 
   void _syncSelection(Selection? selection) {
     if (selection == null ||
-        selectionsEqual(selection, controller.editor.selection)) {
+        _sameRange(selection, controller.editor.selection)) {
       return;
     }
     controller.dispatch(SetSelectionAction(selection));
   }
+
+  /// Whether [a] and [b] cover the same range in either direction (TS
+  /// `selectionsEqual`): a DOM selection that only flips the model's
+  /// direction is not re-dispatched.
+  static bool _sameRange(Selection a, Selection b) =>
+      selectionsEqual(a, b) ||
+      (positionsEqual(a.anchor, b.focus) && positionsEqual(a.focus, b.anchor));
 
   List<Selection> _targetRanges(web.InputEvent input) {
     try {
@@ -1238,6 +1371,7 @@ class DigitalEditorHost {
     }
     _log.record(prev, next, mapping);
     _layers.advance(prev, next, dirty, mapping: mapping);
+    _anchors.advance(prev, next, mapping);
     if (_find.active) {
       // Re-find only in the edited blocks; redraw only the blocks whose
       // matches changed.
@@ -1448,15 +1582,16 @@ class _DigitalDomListener {
   const _DigitalDomListener(this.target, this.type, this.callback);
 }
 
-EditorConfig _editorConfigFor(
-    EditorConfig source, ComponentRegistry componentRegistry) {
+EditorConfig _editorConfigFor(EditorConfig source,
+    ComponentRegistry componentRegistry, AttrRegistry? attrRegistry) {
   return EditorConfig(
     containerWidth: source.containerWidth,
     now: source.now,
     suggestingAuthor: source.suggestingAuthor,
     componentRegistry: source.componentRegistry ?? componentRegistry,
     pageConfig: source.pageConfig,
-    attrRegistry: source.attrRegistry,
+    // The renderer and the reducer share one attr registry (host marks).
+    attrRegistry: source.attrRegistry ?? attrRegistry,
     htmlParser: source.htmlParser ?? dartHtmlParser,
     extensions: source.extensions,
   );

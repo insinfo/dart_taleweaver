@@ -57,9 +57,13 @@ List<BlockId> getChildIds(State state, BlockId parentId) {
 }
 
 TableContext? resolveTableContext(State state, BlockId blockId) {
+  // `ancestorChain` resolves across ALL trees, but the type check uses
+  // `getBlock` (MAIN-TREE-ONLY): a cell in a header/footer/footnote body never
+  // matches (the main-tree guard). A missing block has no context.
+  final start = resolveBlock(state, blockId)?.block;
+  if (start == null) return null;
   BlockId? cellId;
-  for (final id
-      in ancestorChain(state, getBlock(state, blockId)!).map((b) => b.id)) {
+  for (final id in ancestorChain(state, start).map((b) => b.id)) {
     if (getBlock(state, id)?.type == 'table-cell') {
       cellId = id;
       break;

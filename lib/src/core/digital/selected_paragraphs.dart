@@ -4,6 +4,7 @@
 /// Port of `packages/digital/src/editor-digital/selected-paragraphs.ts`.
 library;
 
+import '../perf/perf_trace.dart';
 import '../state/block_compare.dart';
 import '../state/block_id.dart';
 import '../state/block_position.dart';
@@ -215,6 +216,8 @@ class SelectedParagraphsTracker {
       final path = <BlockId>[];
       var on = false;
       for (BlockId? q = id; q != null; q = _prevBlockId(document, q)) {
+        // Deterministic perf counter (no-op unless tracing).
+        recordSample('digital.selectedParagraphWalk', 0);
         if (--budget.steps < 0) return false;
         final known = verdict[q];
         if (known != null) {
@@ -274,6 +277,8 @@ List<BlockId>? _betweenWithBudget(
   BlockId? f = x;
   BlockId? b = x;
   while ((f != null || b != null) && budget.steps > 0) {
+    // Deterministic perf counter (no-op unless tracing).
+    recordSample('digital.selectedParagraphWalk', 0);
     if (f != null) {
       budget.steps--;
       if (_isTextBlock(document, f)) forward.add(f);

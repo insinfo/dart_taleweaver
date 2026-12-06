@@ -5,7 +5,9 @@ library;
 
 import 'dart:math';
 
+import 'block.dart';
 import 'block_position.dart';
+import 'break_suggestions.dart';
 import 'bookmarks.dart';
 import 'comments.dart';
 import 'inline_content.dart';
@@ -57,15 +59,15 @@ String extractText(
   SuggestionView view = SuggestionView.suggesting,
 ]) {
   final parts = <String>[];
-  List<InlineItem>? prevItems;
+  Block? prev;
 
   for (final iteration in iterateSpan(state, span)) {
     final block = iteration.block;
     final rangeStart = iteration.rangeStart;
     final rangeEnd = iteration.rangeEnd;
 
-    if (prevItems != null) {
-      parts.add(blockBoundaryMergesInView(prevItems, view) ? '' : '\n');
+    if (prev != null) {
+      parts.add(boundaryMergesInView(state, prev, block, view) ? '' : '\n');
     }
 
     final items = block.inlineContent?.items ?? const [];
@@ -73,7 +75,7 @@ String extractText(
       parts.add(_extractTextFromBlock(
           items, rangeStart, rangeEnd, embedSerializer, view));
     }
-    prevItems = items;
+    prev = block;
   }
 
   return parts.join('');

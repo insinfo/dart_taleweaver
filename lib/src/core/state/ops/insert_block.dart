@@ -7,6 +7,7 @@ import '../attrs.dart';
 import '../block_id.dart';
 import '../block_kinds.dart';
 import '../block_schema.dart';
+import '../id_collision_check.dart';
 import '../inline_content.dart';
 import '../state.dart';
 import '../tw_doc.dart';
@@ -67,6 +68,7 @@ OperationResult insertBlock(
 }
 
 void insertBlockInTx(TwDoc doc, InsertBlockPlan plan) {
+  assertNoIdCollision(doc, plan.newId, 'insertBlock');
   // Add new block
   doc.setBlockMap(plan.newId.value, {
     BlockFields.type: plan.type,
@@ -134,9 +136,17 @@ InsertBlockPlan planInsertBlock(
     final parentKind = resolver.getBlockKind(parent.type);
     if (parentKind != Kind.container) {
       throw StateError(
-        'insertBlock: parent "$parentId" is not a container, cannot insert child',
+        'insertBlock: parent "$parentId" (type "${parent.type}") is not a '
+        'container (kind "${kindName(parentKind)}"); cannot insert a child '
+        'block under a non-container',
       );
     }
+  }
+  // A leaf (text block / atomic block) holds no flow: it can never hold
+  // children, resolver or not.
+  if (parent.inlineContent != null ||
+      (isLeafType(parent.type) && parent.type != 'table-cell')) {
+    throw StateError('insertBlock: flow: "$parentId" holds no flow');
   }
 
   BlockId? prevSiblingId;
@@ -152,8 +162,8 @@ InsertBlockPlan planInsertBlock(
           'insertBlock: beforeSibling "$beforeSiblingId" not found');
     }
     if (beforeSibling.parentId != parentId) {
-      throw StateError(
-          'insertBlock: beforeSibling is not a child of "$parentId"');
+      throw StateError('insertBlock: beforeSibling "$beforeSiblingId" is not '
+          'a child of parent "$parentId"');
     }
     nextSiblingId = beforeSiblingId;
     prevSiblingId = beforeSibling.prevSiblingId;

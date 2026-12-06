@@ -140,27 +140,55 @@ String _unitString(Block block) {
 
 /// Compute minimal edit hunks transforming [oldStr] into [newStr].
 ///
-/// Uses O(N) common prefix/suffix trimming, then Myers diff (with a single
-/// replacement hunk fallback for very large diffs to keep worst-case fast).
-List<_EditHunk> _diffStrings(String oldStr, String newStr) {
+/// Port of upstream `diffRegions`: the common suffix, then the common prefix,
+/// are stripped first — neither may cross [hint] (an old-coordinate offset the
+/// edit is known to touch) nor [nextHint] (its new-coordinate counterpart), so
+/// an edit inside repeated text resolves where it happened. A non-trivial
+/// middle gets a bounded Myers diff (one replacement hunk past the bound).
+List<_EditHunk> _diffStrings(String oldStr, String newStr,
+    [int? hint, int? nextHint]) {
   if (oldStr == newStr) return const [];
 
   var prefix = 0;
-  final minLen = math.min(oldStr.length, newStr.length);
-  while (prefix < minLen &&
-      oldStr.codeUnitAt(prefix) == newStr.codeUnitAt(prefix)) {
-    prefix++;
+  var suffix = 0;
+  if (hint == null && nextHint == null) {
+    // No edit hint: strip the common prefix first (the Dart port's
+    // historical order, relied on by hint-less callers).
+    final minLen = math.min(oldStr.length, newStr.length);
+    while (prefix < minLen &&
+        oldStr.codeUnitAt(prefix) == newStr.codeUnitAt(prefix)) {
+      prefix++;
+    }
+    while (suffix < minLen - prefix &&
+        oldStr.codeUnitAt(oldStr.length - 1 - suffix) ==
+            newStr.codeUnitAt(newStr.length - 1 - suffix)) {
+      suffix++;
+    }
+  } else {
+    // Upstream order: suffix, then prefix — neither crossing a hint.
+    var maxSuffix = math.min(oldStr.length, newStr.length);
+    if (hint != null) {
+      maxSuffix = math.min(maxSuffix, math.max(0, oldStr.length - hint));
+    }
+    if (nextHint != null) {
+      maxSuffix = math.min(maxSuffix, math.max(0, newStr.length - nextHint));
+    }
+    while (suffix < maxSuffix &&
+        oldStr.codeUnitAt(oldStr.length - 1 - suffix) ==
+            newStr.codeUnitAt(newStr.length - 1 - suffix)) {
+      suffix++;
+    }
+    var maxPrefix = math.min(oldStr.length - suffix, newStr.length - suffix);
+    if (hint != null) maxPrefix = math.min(maxPrefix, hint);
+    if (nextHint != null) maxPrefix = math.min(maxPrefix, nextHint);
+    while (prefix < maxPrefix &&
+        oldStr.codeUnitAt(prefix) == newStr.codeUnitAt(prefix)) {
+      prefix++;
+    }
   }
 
-  var oldEnd = oldStr.length;
-  var newEnd = newStr.length;
-  while (oldEnd > prefix &&
-      newEnd > prefix &&
-      oldStr.codeUnitAt(oldEnd - 1) == newStr.codeUnitAt(newEnd - 1)) {
-    oldEnd--;
-    newEnd--;
-  }
-
+  final oldEnd = oldStr.length - suffix;
+  final newEnd = newStr.length - suffix;
   final aLen = oldEnd - prefix;
   final bLen = newEnd - prefix;
   if (aLen == 0 || bLen == 0) {
@@ -181,6 +209,26 @@ List<_EditHunk> _diffStrings(String oldStr, String newStr) {
     if (hunks != null) return hunks;
   }
 
+  // When the character-level edit distance is too large (many scattered
+  // edits, e.g. replace-all in one long paragraph), diff WORD tokens — far
+  // fewer edits — before falling back to one replacement hunk that would
+  // swallow the untouched text between the edits (TS `tokenDiff`).
+  final tokens = _tokenDiff(
+    oldStr.substring(prefix, oldEnd),
+    newStr.substring(prefix, newEnd),
+  );
+  if (tokens != null) {
+    return [
+      for (final h in tokens)
+        _EditHunk(
+          from: h.from + prefix,
+          to: h.to + prefix,
+          nextFrom: h.nextFrom + prefix,
+          nextTo: h.nextTo + prefix,
+        ),
+    ];
+  }
+
   // Fallback: single replacement hunk for the trimmed middle.
   return [
     _EditHunk(
@@ -191,6 +239,60 @@ List<_EditHunk> _diffStrings(String oldStr, String newStr) {
     ),
   ];
 }
+
+/// Distinct tokens encodable as Private Use Area chars (U+E000..U+F8FF).
+const int _maxDistinctTokens = 0x1900;
+
+final RegExp _tokenPattern = RegExp(r'\s+|\S+');
+
+/// Word-level diff: Myers over whitespace / non-whitespace token sequences,
+/// hunks mapped back to character offsets (TS `tokenDiff`). Null past the
+/// distance bound.
+List<_EditHunk>? _tokenDiff(String a, String b) {
+  final ta = [for (final m in _tokenPattern.allMatches(a)) m[0]!];
+  final tb = [for (final m in _tokenPattern.allMatches(b)) m[0]!];
+  final codes = <String, int>{};
+  for (final t in [...ta, ...tb]) {
+    if (codes.containsKey(t)) continue;
+    if (codes.length >= _maxDistinctTokens) return null;
+    codes[t] = 0xe000 + codes.length;
+  }
+  final ea = String.fromCharCodes([for (final t in ta) codes[t]!]);
+  final eb = String.fromCharCodes([for (final t in tb) codes[t]!]);
+  if (ea.isEmpty || eb.isEmpty) return null;
+  final hunks = _myersHunks(ea, eb, 0, ea.length, eb.length);
+  if (hunks == null) return null;
+  List<int> offsets(List<String> tokens) {
+    final out = <int>[0];
+    var acc = 0;
+    for (final t in tokens) {
+      acc += t.length;
+      out.add(acc);
+    }
+    return out;
+  }
+
+  final oa = offsets(ta);
+  final ob = offsets(tb);
+  return [
+    for (final h in hunks)
+      _EditHunk(
+        from: oa[h.from],
+        to: oa[h.to],
+        nextFrom: ob[h.nextFrom],
+        nextTo: ob[h.nextTo],
+      ),
+  ];
+}
+
+/// One diff hunk: `a[a0, a1)` replaced by `b[b0, b1)` (upstream `Hunk`).
+typedef DiffHunk = ({int a0, int a1, int b0, int b1});
+
+/// Diff [a] → [b] into ordered hunks (upstream `diffRegions`).
+List<DiffHunk> diffRegions(String a, String b, [int? hint, int? nextHint]) => [
+      for (final h in _diffStrings(a, b, hint, nextHint))
+        (a0: h.from, a1: h.to, b0: h.nextFrom, b1: h.nextTo),
+    ];
 
 List<_EditHunk>? _myersHunks(
   String oldStr,
@@ -360,6 +462,13 @@ class _DiffPositionMapping implements PositionMapping {
   /// block wholly inside a cross-block delete has `keep` = its run's seam and
   /// `whole` set.
   final Map<BlockId, ({BlockId targetId, int keep, bool whole})> _merges;
+
+  /// Merge survivors R (holding `L[0, keep) ⊕ R[cut..)`): R's own content
+  /// keeps its identity, so `(R, o)` maps to `(R, keep + o - cut)` for
+  /// `o >= cut` whatever the assoc (upstream: the deleted ¶ is one unit, the
+  /// seam is not an insertion point), and to the seam `(R, keep)` (deleted)
+  /// for a position inside R's deleted prefix.
+  final Map<BlockId, ({int keep, int cut})> _survivors;
   final Set<BlockId> _restructured;
   final Set<BlockId> _unknown;
 
@@ -370,6 +479,7 @@ class _DiffPositionMapping implements PositionMapping {
         splits,
     Map<BlockId, ({BlockId headId, int splitAt})> headSplits = const {},
     Map<BlockId, ({BlockId targetId, int keep, bool whole})> merges = const {},
+    Map<BlockId, ({int keep, int cut})> survivors = const {},
     required Set<BlockId> restructured,
     required Set<BlockId> unknown,
   })  : _dirty = dirty,
@@ -377,6 +487,7 @@ class _DiffPositionMapping implements PositionMapping {
         _splits = splits,
         _headSplits = headSplits,
         _merges = merges,
+        _survivors = survivors,
         _restructured = restructured,
         _unknown = unknown;
 
@@ -431,6 +542,19 @@ class _DiffPositionMapping implements PositionMapping {
         deleted: !kept,
       );
     }
+    final survivor = _survivors[position.blockId];
+    if (survivor != null) {
+      final inside = position.offset < survivor.cut;
+      return MappedPosition(
+        position: Position(
+          blockId: position.blockId,
+          offset: inside
+              ? survivor.keep
+              : survivor.keep + position.offset - survivor.cut,
+        ),
+        deleted: inside,
+      );
+    }
     final split = _splits[position.blockId];
     if (split != null) {
       if (position.offset > split.splitAt ||
@@ -464,6 +588,8 @@ class _DiffPositionMapping implements PositionMapping {
           _restructured.contains(from.blockId)) {
         return true;
       }
+      final survivor = _survivors[from.blockId];
+      if (survivor != null) return from.offset < survivor.cut;
       final splitAt =
           _splits[from.blockId]?.splitAt ?? _headSplits[from.blockId]?.splitAt;
       if (splitAt != null) {
@@ -495,15 +621,76 @@ class _DiffPositionMapping implements PositionMapping {
       _merges.values.any((m) => m.targetId == id);
 }
 
+/// Whether dirty block [id], uncached in [prev], existed before the
+/// transition: `true` / `false`, or null when it cannot be told (upstream
+/// `existedInPrev`). Walks back over uncached blocks (next-state links) to the
+/// first block prev knows, then forward along prev's links.
+bool? _existedInPrev(BlockId id, Block? after, Document prev, Document next) {
+  if (after == null) return true; // deleted by this transition ⇒ it existed
+  Block? prevGet(BlockId x) => peekBlock(prev, x);
+  Block? nextGet(BlockId x) => resolveBlock(next, x)?.block;
+  final walked = <BlockId>{id};
+  var cur = after;
+  for (var guard = 0; guard < 100000; guard++) {
+    final sibId = cur.prevSiblingId;
+    if (sibId == null) {
+      final parentId = cur.parentId;
+      if (parentId == null) return null;
+      final parent = prevGet(parentId);
+      return parent == null
+          ? null
+          : _linkedForward(parent.firstChildId, id, walked, prevGet, nextGet);
+    }
+    final sib = prevGet(sibId);
+    if (sib != null) {
+      return _linkedForward(sib.nextSiblingId, id, walked, prevGet, nextGet);
+    }
+    final sibNext = nextGet(sibId);
+    if (sibNext == null) return null;
+    walked.add(sibId);
+    cur = sibNext;
+  }
+  return null;
+}
+
+/// From a known block's OLD forward link [start], walk prev's sibling chain
+/// over blocks the transition deleted (upstream `linkedForward`).
+bool? _linkedForward(
+  BlockId? start,
+  BlockId id,
+  Set<BlockId> walked,
+  Block? Function(BlockId) prevGet,
+  Block? Function(BlockId) nextGet,
+) {
+  var x = start;
+  for (var guard = 0; guard < 100000; guard++) {
+    if (x == null)
+      return false; // the run was appended after the old last child
+    if (x == id) return true;
+    if (nextGet(x) != null) return walked.contains(x) ? null : false;
+    final gone = prevGet(x);
+    if (gone == null) return null;
+    x = gone.nextSiblingId;
+  }
+  return null;
+}
+
 /// Build a [PositionMapping] across `prev → next` for the given [dirtyIds].
 ///
 /// Reads `prev` exclusively through [peekBlock] (cache-only, safe on a
 /// superseded [Document]) and `next` through [resolveBlock].
+///
+/// [hint] (optional) is a prev-coordinate position the edit is known to touch
+/// (e.g. the caret before it) and [nextHint] its next-coordinate counterpart
+/// (the caret after it): an edit inside repeated text then maps where it
+/// happened (upstream `createPositionMapping(prev, next, dirty, hint, nextHint)`).
 PositionMapping createPositionMapping(
   Document prev,
   Document next,
-  Set<BlockId>? dirtyIds,
-) {
+  Set<BlockId>? dirtyIds, [
+  Position? hint,
+  Position? nextHint,
+]) {
   if (identical(prev, next)) return identityMapping;
   if (dirtyIds == null) return unknownMapping;
   if (dirtyIds.isEmpty) return identityMapping;
@@ -521,7 +708,9 @@ PositionMapping createPositionMapping(
 
     if (oldBlock == null && newBlock == null) continue;
     if (oldBlock == null) {
-      // Block was newly inserted (or wasn't cached in prev).
+      // Not cached in prev: newly inserted, or a COLD block whose previous
+      // content is unknown — positions in it are then unmappable.
+      if (_existedInPrev(id, newBlock, prev, next) != false) unknown.add(id);
       continue;
     }
     if (newBlock == null) {
@@ -580,7 +769,31 @@ PositionMapping createPositionMapping(
       }
     }
 
-    hunksByBlock[id] = _diffStrings(oldStr, newStr);
+    hunksByBlock[id] = _diffStrings(
+      oldStr,
+      newStr,
+      hint != null && hint.blockId == id
+          ? math.min(hint.offset, oldStr.length)
+          : null,
+      nextHint != null && nextHint.blockId == id
+          ? math.min(nextHint.offset, newStr.length)
+          : null,
+    );
+  }
+
+  // A merge survivor's text is `L[0, keep) ⊕ R[cut..)`: map it by that
+  // shape rather than by a text diff (which would treat the joined prefix as
+  // an insertion at R's offset 0 and split the seam by assoc).
+  final survivors = <BlockId, ({int keep, int cut})>{};
+  for (final m in merges.values) {
+    final oldR = peekBlock(prev, m.targetId);
+    final newR = resolveBlock(next, m.targetId)?.block;
+    if (oldR?.inlineContent == null || newR?.inlineContent == null) continue;
+    final cut =
+        _unitString(oldR!).length - (_unitString(newR!).length - m.keep);
+    if (cut < 0) continue;
+    survivors[m.targetId] = (keep: m.keep, cut: cut);
+    hunksByBlock.remove(m.targetId);
   }
 
   final mapping = _DiffPositionMapping(
@@ -589,6 +802,7 @@ PositionMapping createPositionMapping(
     splits: splits,
     headSplits: headSplits,
     merges: merges,
+    survivors: survivors,
     restructured: restructured,
     unknown: unknown,
   );

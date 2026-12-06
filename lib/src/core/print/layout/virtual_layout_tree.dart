@@ -20,6 +20,7 @@ import 'column_fit.dart';
 import 'layout_box.dart';
 import 'layout_driver.dart';
 import 'layout_field_convergence.dart';
+import 'layout_reuse.dart';
 import 'page_box.dart';
 import 'page_config.dart';
 import 'page_of_field_target.dart';
@@ -85,6 +86,10 @@ class VirtualLayoutTree {
   List<_PageSlicePlan> _pagePlans = const [];
   final Map<int, PageBox> _pageCache = {};
 
+  /// Per-top-level-block layout cache: an edit re-lays out only the blocks
+  /// whose cascaded node changed.
+  final BlockLayoutCache _blockCache = BlockLayoutCache();
+
   /// Late-binding resolver for layout-field runs (page-mode
   /// cross-references, TOC page atoms, page fields) over the current plan.
   FieldRunValue? _fieldRunValue;
@@ -141,6 +146,12 @@ class VirtualLayoutTree {
   /// Total page materializations since construction (cache misses of
   /// [getPage]; TS `__getGetPageDriverCountForTest`).
   int get materializationCount => _materializations;
+
+  /// Cumulative top-level block layout cache hits across plan rebuilds.
+  int get blockCacheHits => _blockCache.hits;
+
+  /// Cumulative top-level block layouts (cache misses and bypasses).
+  int get blockCacheMisses => _blockCache.misses;
 
   /// The render cycle the current plan was built from. An [updateState]
   /// with dirty ids renders incrementally against it
@@ -420,6 +431,14 @@ class VirtualLayoutTree {
     _footnoteBodies = bodies;
     final measureMarker = fieldMeasurerFromShaper(config.shaper);
 
+    // Top-level block → the layout-field embed keys it hosts.
+    final fieldKeysByNode = <String, Set<String>>{};
+    // Deleted blocks leave the block cache.
+    _blockCache.retainKeys({
+      for (final section in _sectionPlans)
+        for (final blockId in section.blockIds) blockId.value,
+    });
+
     List<_PageSlicePlan> buildSlices(Map<String, double> fieldWidths) {
       final slices = <_PageSlicePlan>[];
       var pageIndex = 0;
@@ -454,7 +473,8 @@ class VirtualLayoutTree {
         for (final blockId in section.blockIds) {
           final elem = byKey[blockId.value];
           if (elem == null) continue;
-          final laid = _layoutElement(elem, trackWidth, rootStyle, fieldWidths);
+          final laid = _layoutFlowBlock(
+              elem, trackWidth, rootStyle, fieldWidths, fieldKeysByNode);
           final m = usedBlockMargins(elem.computedStyle, trackWidth);
           final at = margins.offsetBefore(y, m.start);
           y = margins.place(at, laid.blockSize, m.start, m.end);
@@ -596,11 +616,19 @@ class VirtualLayoutTree {
 
     // Layout-dependent fields hosted by the body (page-mode cross-references,
     // TOC page atoms): converge their reservations, then bind late.
-    final fieldSpecs = collectFieldSpecs(const {}, [
-      for (final section in _sectionPlans)
-        for (final blockId in section.blockIds)
-          if (byKey[blockId.value] != null) byKey[blockId.value]!,
-    ]);
+    // Collected per top-level block so a grown reservation only bypasses
+    // the block cache for the blocks that host it.
+    final fieldSpecs = <FieldSpec>[];
+    for (final section in _sectionPlans) {
+      for (final blockId in section.blockIds) {
+        final node = byKey[blockId.value];
+        if (node == null) continue;
+        final specs = collectFieldSpecs(const {}, [node]);
+        if (specs.isEmpty) continue;
+        fieldSpecs.addAll(specs);
+        fieldKeysByNode[node.key] = {for (final s in specs) s.embedKey};
+      }
+    }
     List<_PageSlicePlan> slices;
     PageSpanIndex index;
     var fieldValues = const <String, String>{};
@@ -773,6 +801,31 @@ class VirtualLayoutTree {
     ).blockSize;
   }
 
+  /// Lays out a top-level flow block, reusing the cached box of an
+  /// unchanged block (TS subtree reuse, `layout-reuse.ts`). A block hosting
+  /// a grown layout-field reservation re-wraps outside the cache.
+  LayoutBox _layoutFlowBlock(
+    ElementBox node,
+    double inlineSize,
+    ComputedStyle fallbackStyle,
+    Map<String, double> fieldWidths,
+    Map<String, Set<String>> fieldKeysByNode,
+  ) {
+    final keys = fieldKeysByNode[node.key];
+    final grown = fieldWidths.isEmpty || keys == null
+        ? null
+        : {
+            for (final key in keys)
+              if (fieldWidths[key] != null) key: fieldWidths[key]!,
+          };
+    if (grown != null && grown.isNotEmpty) {
+      return _blockCache
+          .bypass(() => _layoutElement(node, inlineSize, fallbackStyle, grown));
+    }
+    return _blockCache.layoutOrReuse(node, inlineSize,
+        () => _layoutElement(node, inlineSize, fallbackStyle));
+  }
+
   LayoutBox _layoutElement(
     ElementBox node,
     double inlineSize,
@@ -851,7 +904,7 @@ class VirtualLayoutTree {
       );
     }
 
-    return layoutBlockInline(
+    return layoutLeafBlock(
       node: node,
       key: node.key,
       ownerBlockId: BlockId(node.key),

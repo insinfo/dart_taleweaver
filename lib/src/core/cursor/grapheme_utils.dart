@@ -84,7 +84,11 @@ List<(int start, int end)> _graphemes(String text) {
         j++;
         continue;
       }
-      if (_isCombining(rune) || _isVariation(rune) || _isModifier(rune)) {
+      // GB9: never break before Extend or ZWJ.
+      if (_isCombining(rune) ||
+          _isVariation(rune) ||
+          _isModifier(rune) ||
+          rune == 0x200d) {
         j++;
         continue;
       }

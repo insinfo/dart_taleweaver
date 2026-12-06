@@ -4,6 +4,7 @@
 library;
 
 import '../block_id.dart';
+import '../id_collision_check.dart';
 import '../block_position.dart';
 import '../inline_content.dart';
 import '../state.dart';
@@ -19,11 +20,18 @@ class InsertFootnoteResult {
   final BlockId firstParagraphId;
   final Set<String> dirtyIds;
 
+  /// The post-op state (upstream `result.document`).
+  final State state;
+
   const InsertFootnoteResult({
     required this.bodyRootId,
     required this.firstParagraphId,
     required this.dirtyIds,
+    required this.state,
   });
+
+  /// Upstream alias for [state].
+  Document get document => state;
 }
 
 class _AnchorInsertPlan {
@@ -51,9 +59,14 @@ InsertFootnoteResult insertFootnote(
 
   final dirtyIds = <String>{};
 
-  applyOperation(state, (doc) {
+  final result = applyOperation(state, (doc) {
+    assertNoIdCollision(doc, bodyRootId, 'insertFootnote');
+    assertNoIdCollision(doc, firstParagraphId, 'insertFootnote');
     _insertFootnoteBodyInTx(doc, bodyRootId, firstParagraphId);
     _insertAnchorInTx(doc, anchorPlan);
+    doc.markDirty(bodyRootId.value);
+    doc.markDirty(firstParagraphId.value);
+    doc.markDirty(anchorPlan.blockId.value);
 
     dirtyIds.add(bodyRootId.value);
     dirtyIds.add(firstParagraphId.value);
@@ -64,6 +77,7 @@ InsertFootnoteResult insertFootnote(
     bodyRootId: bodyRootId,
     firstParagraphId: firstParagraphId,
     dirtyIds: dirtyIds,
+    state: result.state,
   );
 }
 

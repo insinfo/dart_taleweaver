@@ -9,6 +9,7 @@ import '../../state/block_id.dart';
 import '../../styles/computed_style.dart';
 import '../../styles/length.dart';
 import '../../styles/style.dart';
+import '../../styles/writing_mode.dart';
 import '../../styles/position.dart';
 import 'abs_pos_context.dart';
 import 'block_margins.dart';
@@ -112,6 +113,194 @@ BlockBox layoutBlockInline({
       children: lines,
       ownerBlockId: ownerBlockId);
 }
+
+/// Gap between an `outside` list marker and the item's content edge (TS
+/// `bfc.ts` `markerGap`).
+const double listMarkerGap = 4;
+
+/// Lay out a leaf block (paragraph / heading / list item: inline content
+/// only) as a box of its containing flow — [layoutBlockInline] plus the
+/// leaf's OWN box model and its list marker (TS `bfc.ts` child placement):
+///
+/// - inline margins position the border box inside [inlineSize] (block
+///   margins stay with the flow, which collapses them);
+/// - borders and padding inset the lines (line geometry stays block-
+///   relative); the inline-start side is the physical right in `rtl`;
+/// - a render-baked `markerText` (list items) generates a [MarkerBox]
+///   (TS "Marker generation"): an `outside` marker hangs in the inline-start
+///   padding gutter at `contentEdge − markerWidth − [listMarkerGap]`, an
+///   `inside` one sits at the content edge. When the marker plus gap is
+///   wider than the item's own padding the gutter auto-widens to fit it, so
+///   the marker never hangs outside the item's border box. The marker is
+///   attached to the FIRST line (line-relative, the line's block size), so
+///   it is painted with that line and travels with it through
+///   fragmentation — a continuation fragment never repeats it.
+BlockBox layoutLeafBlock({
+  required ElementBox node,
+  required String key,
+  required BlockId ownerBlockId,
+  required TextShaper shaper,
+  required ComputedStyle style,
+  required double inlineSize,
+  double blockOffset = 0,
+  Hyphenator? hyphenator,
+  Map<String, double>? fieldWidths,
+}) {
+  double len(ComputedLength l) => _resolveComputedLength(l, inlineSize);
+  double border(BorderStyle s, double w) => s == BorderStyle.none ? 0.0 : w;
+  final marginStart =
+      _resolveComputedLengthOrAuto(style.marginInlineStart, inlineSize);
+  final marginEnd =
+      _resolveComputedLengthOrAuto(style.marginInlineEnd, inlineSize);
+  final paddingBlockStart = len(style.paddingBlockStart);
+  final paddingBlockEnd = len(style.paddingBlockEnd);
+  var paddingInlineStart = len(style.paddingInlineStart);
+  final paddingInlineEnd = len(style.paddingInlineEnd);
+  final borderBlockStart =
+      border(style.borderBlockStartStyle, style.borderBlockStartWidth);
+  final borderBlockEnd =
+      border(style.borderBlockEndStyle, style.borderBlockEndWidth);
+  final borderInlineStart =
+      border(style.borderInlineStartStyle, style.borderInlineStartWidth);
+  final borderInlineEnd =
+      border(style.borderInlineEndStyle, style.borderInlineEndWidth);
+
+  // Marker generation: measure first, so the gutter can auto-widen.
+  final markerText = style.markerText;
+  final hasMarker = markerText != null && markerText.isNotEmpty;
+  final inside = style.listStylePosition == ListStylePosition.inside;
+  var markerWidth = 0.0;
+  if (hasMarker) {
+    markerWidth = shaper
+        .shape(markerText, style, style.direction)
+        .unbreakableRunInlineSize;
+    if (!inside && markerWidth + listMarkerGap > paddingInlineStart) {
+      paddingInlineStart = markerWidth + listMarkerGap;
+    }
+  }
+
+  final rtl = style.direction == Direction.rtl;
+  final borderBoxInlineSize =
+      math.max(0.0, inlineSize - marginStart - marginEnd);
+  final contentInlineSize = math.max(
+      0.0,
+      borderBoxInlineSize -
+          borderInlineStart -
+          borderInlineEnd -
+          paddingInlineStart -
+          paddingInlineEnd);
+  // Physical left edges (the layout runs in logical horizontal coordinates;
+  // vertical modes are physicalized afterwards).
+  final boxX = rtl ? marginEnd : marginStart;
+  final contentX = rtl
+      ? borderInlineEnd + paddingInlineEnd
+      : borderInlineStart + paddingInlineStart;
+  final contentY = borderBlockStart + paddingBlockStart;
+
+  final inner = layoutBlockInline(
+    node: node,
+    key: key,
+    ownerBlockId: ownerBlockId,
+    shaper: shaper,
+    style: style,
+    inlineSize: contentInlineSize,
+    hyphenator: hyphenator,
+    fieldWidths: fieldWidths,
+  );
+  final lines = <LayoutBox>[];
+  for (var i = 0; i < inner.children.length; i++) {
+    var line = translateLayoutBox(inner.children[i], contentX, contentY);
+    if (i == 0 && hasMarker && line is LineBox) {
+      final double markerX;
+      if (rtl) {
+        markerX = inside
+            ? contentX + contentInlineSize - markerWidth
+            : contentX + contentInlineSize + listMarkerGap;
+      } else {
+        markerX = inside ? contentX : contentX - markerWidth - listMarkerGap;
+      }
+      line = _withLeadingChild(
+        line,
+        MarkerBox(
+          key: '$key:marker',
+          inlineOffset: markerX - line.x,
+          blockOffset: 0,
+          inlineSize: markerWidth,
+          blockSize: line.blockSize,
+          x: markerX - line.x,
+          y: 0,
+          width: markerWidth,
+          height: line.blockSize,
+          writingMode: style.writingMode,
+          direction: style.direction,
+          computedStyle: style,
+          text: markerText,
+          ownerBlockId: ownerBlockId,
+        ),
+      );
+    }
+    lines.add(line);
+  }
+  final blockSize = borderBlockStart +
+      paddingBlockStart +
+      inner.blockSize +
+      paddingBlockEnd +
+      borderBlockEnd;
+  return BlockBox(
+    key: key,
+    inlineOffset: boxX,
+    blockOffset: blockOffset,
+    inlineSize: borderBoxInlineSize,
+    blockSize: blockSize,
+    x: boxX,
+    y: blockOffset,
+    width: borderBoxInlineSize,
+    height: blockSize,
+    writingMode: style.writingMode,
+    direction: style.direction,
+    computedStyle: style,
+    usedStyle: {
+      'marginInlineStart': marginStart,
+      'marginInlineEnd': marginEnd,
+      'paddingBlockStart': paddingBlockStart,
+      'paddingBlockEnd': paddingBlockEnd,
+      'paddingInlineStart': paddingInlineStart,
+      'paddingInlineEnd': paddingInlineEnd,
+      'borderBlockStart': borderBlockStart,
+      'borderBlockEnd': borderBlockEnd,
+      'borderInlineStart': borderInlineStart,
+      'borderInlineEnd': borderInlineEnd,
+    },
+    relativeOffset: inner.relativeOffset,
+    children: lines,
+    ownerBlockId: ownerBlockId,
+  );
+}
+
+/// [line] with [first] prepended to its children.
+LineBox _withLeadingChild(LineBox line, LayoutBox first) => LineBox(
+      key: line.key,
+      inlineOffset: line.inlineOffset,
+      blockOffset: line.blockOffset,
+      inlineSize: line.inlineSize,
+      blockSize: line.blockSize,
+      x: line.x,
+      y: line.y,
+      width: line.width,
+      height: line.height,
+      writingMode: line.writingMode,
+      direction: line.direction,
+      computedStyle: line.computedStyle,
+      usedStyle: line.usedStyle,
+      relativeOffset: line.relativeOffset,
+      absoluteChildren: line.absoluteChildren,
+      children: [first, ...line.children],
+      baseline: line.baseline,
+      ownerBlockId: line.ownerBlockId,
+      offsetStart: line.offsetStart,
+      endsWithHyphen: line.endsWithHyphen,
+      isBlockBoundaryLine: line.isBlockBoundaryLine,
+    );
 
 double _resolveComputedLength(ComputedLength len, double containingInlineSize) {
   return switch (len) {

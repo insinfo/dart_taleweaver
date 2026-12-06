@@ -8,6 +8,7 @@ import '../../layout/text_tokenize.dart';
 import '../../layout/text_transform.dart';
 import '../../layout/uax14/break_opportunities.dart';
 import '../../layout/uax9/bidi.dart';
+import '../../layout/uax9/bidi_class.dart';
 import '../../render/layout_metadata.dart';
 import '../../state/block_id.dart';
 import '../../styles/computed_style.dart';
@@ -316,6 +317,26 @@ List<int> computeEmbeddingLevels(
     cpIndex++;
   }
   return out;
+}
+
+/// Whether every character of [text] is reset by UAX #9 L1 at a line end
+/// (bidi class WS or an isolate format character).
+bool _isL1Whitespace(String text) {
+  if (text.isEmpty) return false;
+  for (final rune in text.runes) {
+    switch (bidiClass(rune)) {
+      case BidiClass.ws ||
+            BidiClass.lri ||
+            BidiClass.rli ||
+            BidiClass.fsi ||
+            BidiClass.pdi ||
+            BidiClass.s:
+        continue;
+      default:
+        return false;
+    }
+  }
+  return true;
 }
 
 /// Reorder [runs] into visual order according to UAX #9 rule L2.
@@ -1123,6 +1144,22 @@ List<LineBox> layoutInlineSpans({
     }
     if (justified) totalWidth = math.max(totalWidth, maxInlineSize);
 
+    // UAX #9 L1 rule iv is a LINE rule: the whitespace (and segment /
+    // paragraph separators) ending THIS line resets to the paragraph level,
+    // so a wrap point's trailing space hangs at the line end instead of
+    // travelling with an embedded opposite-direction run (TS applies
+    // `applyL1` per line). The paragraph-wide levels only reset the
+    // paragraph's own tail.
+    var l1ResetFrom = lineAtoms.length;
+    for (var k = lineAtoms.length - 1; k >= 0; k--) {
+      final a = lineAtoms[k];
+      if (a.isNewline || a.isTab || (a.isSpace && _isL1Whitespace(a.text))) {
+        l1ResetFrom = k;
+        continue;
+      }
+      break;
+    }
+
     // Group adjacent atoms with the same style & bidi level (tabs and atomic
     // inlines stay distinct).
     final logicalRuns = <_PendingRun>[];
@@ -1131,7 +1168,8 @@ List<LineBox> layoutInlineSpans({
       final globalIdx = raw.start + k;
       final leader = a.isTab ? resolvedTabLeaders[globalIdx] : null;
       final displayText = a.isSoftHyphen || a.isNewline ? '' : a.text;
-      final level = a.isNewline ? paragraphLevel : a.bidiLevel;
+      final level =
+          a.isNewline || k >= l1ResetFrom ? paragraphLevel : a.bidiLevel;
 
       if (logicalRuns.isNotEmpty &&
           !a.isTab &&

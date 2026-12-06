@@ -10,6 +10,8 @@ import '../block_schema.dart';
 import '../bookmarks.dart';
 import '../break_suggestions.dart';
 import '../break_tags.dart';
+import '../grapheme_snap.dart';
+import '../id_collision_check.dart';
 import '../inline_content.dart';
 import '../mark_attrs.dart';
 import '../one_shot_attrs.dart';
@@ -114,6 +116,11 @@ OperationResult splitBlockAtPosition(
 /// LIVE entry (content, previous sibling, parent), so it composes after
 /// prior in-tx ops on that block.
 void splitBlockAtPositionInTx(TwDoc doc, SplitBlockPlan plan) {
+  if (!doc.inTransaction) {
+    throw StateError(
+        'splitBlockAtPosition: must be called inside Y.Doc.transact');
+  }
+  assertNoIdCollision(doc, plan.newBlockId, 'splitBlockAtPosition');
   final yB = _getMap(doc, plan.blockId, plan.kind);
   if (yB == null) {
     throw StateError(
@@ -129,12 +136,8 @@ void splitBlockAtPositionInTx(TwDoc doc, SplitBlockPlan plan) {
     throw StateError(
         'splitBlockAtPositionInTx: block "${plan.blockId}" has no parent');
   }
-  if (_getMap(doc, plan.newBlockId, plan.kind) != null) {
-    throw StateError(
-        'splitBlockAtPositionInTx: id "${plan.newBlockId}" already exists');
-  }
-
-  final offset = plan.offset.clamp(0, inlineContentLength(inlineContent));
+  // The cut is snapped ONCE to a grapheme boundary (upstream `snapOffset`).
+  final offset = snapOffset(inlineContent.items, plan.offset);
   final (prefix, suffix) = splitInlineContentAtOffset(inlineContent, offset);
   final prevId = yB[BlockFields.prevSiblingId];
 
@@ -198,17 +201,18 @@ SplitBlockPlan planSplitBlockAtPosition(
         'splitBlockAtPosition: block "${position.blockId}" not found');
   }
   final block = resolved.block;
-  if (block.inlineContent == null || block.firstChildId != null) {
+  // A tree root is always a flow HOLDER upstream (refused as a container).
+  if (block.inlineContent == null ||
+      block.firstChildId != null ||
+      block.parentId == null) {
     throw StateError(
         'splitBlockAtPosition: block "${position.blockId}" is a container, not a leaf');
-  }
-  if (block.parentId == null) {
-    throw StateError('splitBlockAtPosition: root block cannot be split');
   }
 
   final totalLen = inlineContentLength(block.inlineContent!);
   if (position.offset < 0 || position.offset > totalLen) {
-    throw StateError('splitBlockAtPosition: offset out of range');
+    throw StateError('splitBlockAtPosition: offset ${position.offset} out of '
+        'range [0, $totalLen] for block "${position.blockId}"');
   }
 
   // Marker binding: the new ¶ goes after adjacent end markers and before

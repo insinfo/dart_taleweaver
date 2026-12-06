@@ -8,6 +8,7 @@ import '../block_id.dart';
 import '../embed_content_cascade.dart';
 import '../find_matches.dart';
 import '../inline_content.dart';
+import '../mark_attrs.dart';
 import '../state.dart';
 
 class BlockWrite {
@@ -95,6 +96,12 @@ ReplaceAllPlan planReplaceMatches(
     }
 
     var items = block.inlineContent!.items;
+    // Upstream writes through `attrRegistryOf(doc)`: a registry-equal
+    // neighbour's stored value wins (canonical storage).
+    final equals = customEquals ??
+        boundAttrEquals(state.doc, {
+          for (final it in items) ...it.attrs.keys,
+        });
 
     for (var i = blockMatches.length - 1; i >= 0; i--) {
       final m = blockMatches[i];
@@ -112,8 +119,7 @@ ReplaceAllPlan planReplaceMatches(
       );
 
       final attrs = attrsAtOffset(content, m.start);
-      items =
-          _spliceRun(items, m.start, m.end, replacement, attrs, customEquals);
+      items = _spliceRun(items, m.start, m.end, replacement, attrs, equals);
     }
 
     blockWrites.add(BlockWrite(blockId: blockId, kind: kind, items: items));

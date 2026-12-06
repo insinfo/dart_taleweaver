@@ -11,6 +11,7 @@ import '../block_position.dart';
 import '../block_schema.dart';
 import '../bookmarks.dart';
 import '../embed_content_cascade.dart';
+import '../grapheme_snap.dart';
 import '../inline_content.dart';
 import '../span_iteration.dart';
 import '../state.dart';
@@ -178,6 +179,9 @@ Position? deleteRangeSeam(State state, Span span) {
 }
 
 void deleteRangeInTx(TwDoc doc, DeleteRangePlan plan) {
+  if (!doc.inTransaction) {
+    throw StateError('deleteRange: must be called inside Y.Doc.transact');
+  }
   if (plan is SameBlockDeletePlan) {
     final map = _getMap(doc, plan.blockId, plan.kind);
     if (map != null) {
@@ -213,32 +217,28 @@ void deleteRangeInTx(TwDoc doc, DeleteRangePlan plan) {
         doc.markDirty(plan.survivorId!.value);
       }
 
+      // Only links that change are written (an untouched neighbour or
+      // parent stays clean — upstream dirties exactly the rewired blocks).
+      void link(Map<String, dynamic>? map, BlockId id, String field) {
+        if (map == null || map[field] == plan.survivorId!.value) return;
+        map[field] = plan.survivorId!.value;
+        doc.markDirty(id.value);
+      }
+
       if (plan.prevSurvivorId != null) {
-        final prevMap = _getMap(doc, plan.prevSurvivorId!, plan.kind);
-        if (prevMap != null) {
-          prevMap[BlockFields.nextSiblingId] = plan.survivorId!.value;
-          doc.markDirty(plan.prevSurvivorId!.value);
-        }
+        link(_getMap(doc, plan.prevSurvivorId!, plan.kind),
+            plan.prevSurvivorId!, BlockFields.nextSiblingId);
       } else {
-        final parentMap = _getMap(doc, plan.parentId, plan.kind);
-        if (parentMap != null) {
-          parentMap[BlockFields.firstChildId] = plan.survivorId!.value;
-          doc.markDirty(plan.parentId.value);
-        }
+        link(_getMap(doc, plan.parentId, plan.kind), plan.parentId,
+            BlockFields.firstChildId);
       }
 
       if (plan.nextSurvivorId != null) {
-        final nextMap = _getMap(doc, plan.nextSurvivorId!, plan.kind);
-        if (nextMap != null) {
-          nextMap[BlockFields.prevSiblingId] = plan.survivorId!.value;
-          doc.markDirty(plan.nextSurvivorId!.value);
-        }
+        link(_getMap(doc, plan.nextSurvivorId!, plan.kind),
+            plan.nextSurvivorId!, BlockFields.prevSiblingId);
       } else {
-        final parentMap = _getMap(doc, plan.parentId, plan.kind);
-        if (parentMap != null) {
-          parentMap[BlockFields.lastChildId] = plan.survivorId!.value;
-          doc.markDirty(plan.parentId.value);
-        }
+        link(_getMap(doc, plan.parentId, plan.kind), plan.parentId,
+            BlockFields.lastChildId);
       }
     } else {
       // No survivor: link prevSurvivorId <-> nextSurvivorId directly.
@@ -311,7 +311,7 @@ void assertDeleteRangeEndpoints(State state, Span span) {
           : 'deleteRange: anchor block "${span.anchor.blockId}" not found',
     );
   }
-  if (rawAnchor.inlineContent == null && !isObjectBlock(rawAnchor)) {
+  if (!_isTextOrObject(rawAnchor)) {
     throw StateError(
       sameBlock
           ? 'deleteRange: block "${span.anchor.blockId}" is a container, not a leaf'
@@ -324,7 +324,7 @@ void assertDeleteRangeEndpoints(State state, Span span) {
       throw StateError(
           'deleteRange: focus block "${span.focus.blockId}" not found');
     }
-    if (rawFocus.inlineContent == null && !isObjectBlock(rawFocus)) {
+    if (!_isTextOrObject(rawFocus)) {
       throw StateError(
         'deleteRange: focus block "${span.focus.blockId}" is a container, not a leaf',
       );
@@ -390,22 +390,38 @@ DeleteRangePlan? planDeleteRange(
     final resolved = resolveBlock(state, normalized.anchor.blockId)!;
     final block = resolved.block;
     if (block.inlineContent == null) return null;
+    final totalLen = inlineContentLength(block.inlineContent!);
+    if (normalized.anchor.offset < 0 || normalized.anchor.offset > totalLen) {
+      throw StateError(
+        'deleteRange: anchor offset ${normalized.anchor.offset} out of range '
+        '[0, $totalLen] for block "${normalized.anchor.blockId}"',
+      );
+    }
+    if (normalized.focus.offset < 0 || normalized.focus.offset > totalLen) {
+      throw StateError(
+        'deleteRange: focus offset ${normalized.focus.offset} out of range '
+        '[0, $totalLen] for block "${normalized.anchor.blockId}"',
+      );
+    }
     if (normalized.anchor.offset == normalized.focus.offset) return null;
 
     final items = block.inlineContent!.items;
+    // Snap the range OUT to grapheme boundaries ONCE; every later step uses it.
+    final (startOffset, endOffset) =
+        snapRange(items, normalized.anchor.offset, normalized.focus.offset);
     final removedBookmarks = bookmarksRemovedBy([
       DeletedPart(
         items: items,
-        from: normalized.anchor.offset,
-        to: normalized.focus.offset,
+        from: startOffset,
+        to: endOffset,
         id: block.id.value,
       ),
     ]);
 
     final res = deleteKeepingBookmarksItems(
       items,
-      normalized.anchor.offset,
-      normalized.focus.offset,
+      startOffset,
+      endOffset,
       removedBookmarks,
     );
     final merged =
@@ -431,11 +447,43 @@ DeleteRangePlan? planDeleteRange(
   final focusBlock = resolveBlock(state, normalized.focus.blockId)!.block;
 
   if (anchorBlock.parentId != focusBlock.parentId) {
-    throw StateError('deleteRange: cross-parent spans are not supported.');
+    throw StateError(
+      'deleteRange: cross-parent spans are not supported in this phase '
+      '(anchor parent="${anchorBlock.parentId}", focus '
+      'parent="${focusBlock.parentId}"). Action handlers should decompose '
+      'into per-parent operations.',
+    );
   }
 
   final parentId = anchorBlock.parentId;
   if (parentId == null) throw StateError('deleteRange: null parent (corrupt)');
+
+  final anchorLen = anchorBlock.inlineContent == null
+      ? 0
+      : inlineContentLength(anchorBlock.inlineContent!);
+  if (normalized.anchor.offset < 0 || normalized.anchor.offset > anchorLen) {
+    throw StateError(
+      'deleteRange: anchor offset ${normalized.anchor.offset} out of range '
+      '[0, $anchorLen] for block "${normalized.anchor.blockId}"',
+    );
+  }
+  final focusLen = focusBlock.inlineContent == null
+      ? 0
+      : inlineContentLength(focusBlock.inlineContent!);
+  if (normalized.focus.offset < 0 || normalized.focus.offset > focusLen) {
+    throw StateError(
+      'deleteRange: focus offset ${normalized.focus.offset} out of range '
+      '[0, $focusLen] for block "${normalized.focus.blockId}"',
+    );
+  }
+  // Both endpoints snap OUT to grapheme boundaries ONCE (anchor backward,
+  // focus forward), so the cuts and the seam agree.
+  final anchorCut = anchorBlock.inlineContent == null
+      ? 0
+      : snapOffset(anchorBlock.inlineContent!.items, normalized.anchor.offset);
+  final focusCut = focusBlock.inlineContent == null
+      ? 0
+      : snapOffset(focusBlock.inlineContent!.items, normalized.focus.offset, 1);
 
   final interveningBlocks = <Block>[];
   var cur = anchorBlock.nextSiblingId;
@@ -457,7 +505,7 @@ DeleteRangePlan? planDeleteRange(
   if (anchorBlock.inlineContent != null) {
     deletedParts.add(DeletedPart(
       items: anchorBlock.inlineContent!.items,
-      from: normalized.anchor.offset,
+      from: anchorCut,
       to: inlineContentLength(anchorBlock.inlineContent!),
       id: anchorBlock.id.value,
     ));
@@ -471,7 +519,7 @@ DeleteRangePlan? planDeleteRange(
     deletedParts.add(DeletedPart(
       items: focusBlock.inlineContent!.items,
       from: 0,
-      to: normalized.focus.offset,
+      to: focusCut,
       id: focusBlock.id.value,
     ));
   } else {
@@ -496,7 +544,7 @@ DeleteRangePlan? planDeleteRange(
     final aLen = inlineContentLength(anchorBlock.inlineContent!);
     final aRes = deleteKeepingBookmarksItems(
       aItems,
-      normalized.anchor.offset,
+      anchorCut,
       aLen,
       removedBookmarks,
     );
@@ -504,7 +552,7 @@ DeleteRangePlan? planDeleteRange(
     final fRes = deleteKeepingBookmarksItems(
       fItems,
       0,
-      normalized.focus.offset,
+      focusCut,
       removedBookmarks,
     );
     collectEmbedContentSubtreeFromInlineContent(
@@ -537,7 +585,7 @@ DeleteRangePlan? planDeleteRange(
     final aLen = inlineContentLength(anchorBlock.inlineContent!);
     final aRes = deleteKeepingBookmarksItems(
       aItems,
-      normalized.anchor.offset,
+      anchorCut,
       aLen,
       removedBookmarks,
     );
@@ -565,7 +613,7 @@ DeleteRangePlan? planDeleteRange(
     final fRes = deleteKeepingBookmarksItems(
       fItems,
       0,
-      normalized.focus.offset,
+      focusCut,
       removedBookmarks,
     );
     collectEmbedContentSubtreeFromInlineContent(
@@ -613,6 +661,15 @@ Map<String, dynamic>? _getMap(TwDoc doc, BlockId id, ResolvedBlockKind kind) {
       return doc.getTemplateContentMap(id.value);
   }
 }
+
+/// A span endpoint `deleteRange` accepts: a text leaf, or an object
+/// (`isObjectBlock`) covered whole. A section / row / cell / the document is
+/// never an endpoint, even when childless.
+bool _isTextOrObject(Block block) =>
+    (block.inlineContent != null && block.firstChildId == null) ||
+    (isObjectBlock(block) &&
+        !const {'document', 'section', 'table-row', 'table-cell'}
+            .contains(block.type));
 
 void _deleteFromTree(TwDoc doc, BlockId id, ResolvedBlockKind kind) {
   switch (kind) {

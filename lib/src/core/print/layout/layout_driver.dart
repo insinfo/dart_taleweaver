@@ -23,6 +23,7 @@ import 'block_margins.dart';
 import 'collect_page_fields.dart';
 import 'layout_field_convergence.dart';
 import 'layout_box.dart';
+import 'layout_reuse.dart';
 import 'page_box.dart';
 import 'page_config.dart';
 import 'page_of_field_target.dart';
@@ -51,18 +52,6 @@ class LayoutConfig {
   }) : fallbackStyle = fallbackStyle ?? initialComputedStyle;
 }
 
-class _CachedBlockLayout {
-  final RenderNode cascadedNode;
-  final double inlineSize;
-  final LayoutBox box;
-
-  const _CachedBlockLayout({
-    required this.cascadedNode,
-    required this.inlineSize,
-    required this.box,
-  });
-}
-
 /// Stateful incremental layout driver for print pagination.
 ///
 /// Caches the prior raw render tree, cascaded render tree, and per-block
@@ -73,15 +62,13 @@ class LayoutDriver {
 
   RenderOutput? _prevOutput;
   RenderNode? _prevCascaded;
-  final Map<String, _CachedBlockLayout> _blockCache = {};
+  final BlockLayoutCache _blockCache = BlockLayoutCache();
   List<PageBox> _pages = const [];
 
   /// Anchor host block → page its top-level block starts on, from the last
   /// layout of a `restart-per-page` footnoted document: the page assignment
   /// the render pass numbers the inline footnote calls with.
   Map<BlockId, int>? _footnotePageNumbers;
-  int _cacheHits = 0;
-  int _cacheMisses = 0;
 
   LayoutDriver(this.config);
 
@@ -98,10 +85,10 @@ class LayoutDriver {
   RenderOutput? get lastRenderOutput => _prevOutput;
 
   /// Cumulative block-level layout cache hits across [layout] calls.
-  int get cacheHits => _cacheHits;
+  int get cacheHits => _blockCache.hits;
 
   /// Cumulative block-level layout cache misses across [layout] calls.
-  int get cacheMisses => _cacheMisses;
+  int get cacheMisses => _blockCache.misses;
 
   /// Clear all render and block-level layout caches.
   void invalidateAll() {
@@ -222,7 +209,7 @@ class LayoutDriver {
 
     // Prune deleted blocks from the cache.
     final activeKeys = {for (final node in flowNodes) node.key};
-    _blockCache.removeWhere((key, _) => !activeKeys.contains(key));
+    _blockCache.retainKeys(activeKeys);
 
     // Layout-dependent fields hosted by the body (page-mode cross-references,
     // TOC page atoms), keyed per top-level flow block.
@@ -269,26 +256,14 @@ class LayoutDriver {
         if (grown != null && grown.isNotEmpty) {
           // A grown field reservation re-wraps the host block; the cached
           // (reservation-free) geometry stays valid for the next layout.
-          _cacheMisses++;
-          bodyChildren.add(_layoutBlockNode(node, contentWidth, grown));
+          bodyChildren.add(_blockCache
+              .bypass(() => _layoutBlockNode(node, contentWidth, grown)));
           continue;
         }
-        final cached = _blockCache[node.key];
-        if (cached != null &&
-            identical(cached.cascadedNode, node) &&
-            cached.inlineSize == contentWidth) {
-          _cacheHits++;
-          bodyChildren.add(cached.box);
-        } else {
-          _cacheMisses++;
-          final laidOut = _layoutBlockNode(node, contentWidth);
-          _blockCache[node.key] = _CachedBlockLayout(
-            cascadedNode: node,
-            inlineSize: contentWidth,
-            box: laidOut,
-          );
-          bodyChildren.add(laidOut);
-        }
+        // Unchanged blocks keep their box by reference (TS subtree reuse,
+        // `layout-reuse.ts`).
+        bodyChildren.add(_blockCache.layoutOrReuse(
+            node, contentWidth, () => _layoutBlockNode(node, contentWidth)));
       }
 
       // Stack flow children vertically into a single document BlockBox,
@@ -470,7 +445,7 @@ class LayoutDriver {
     }
 
     // Standard text-bearing block (paragraph, heading, list-item, etc.)
-    return layoutBlockInline(
+    return layoutLeafBlock(
       node: node,
       key: node.key,
       ownerBlockId: BlockId(node.key),

@@ -4,6 +4,7 @@ import 'doc.dart';
 import 'events.dart';
 import 'id.dart';
 import 'ids.dart';
+import 'meta.dart';
 import 'structs.dart';
 import 'types.dart';
 
@@ -259,6 +260,10 @@ class YUndoManager {
   }
 
   List<YUndoStackItem> get undoStack => List.unmodifiable(_undo);
+
+  /// Yjs `um.undoStack.push(stackItem)`: pushes a CRDT stack item (e.g. the
+  /// insert/delete sets of a change to revert) so the next [undo] reverts it.
+  void pushUndoStackItem(YUndoStackItem item) => _undo.add(item);
   List<YUndoStackItem> get redoStack => List.unmodifiable(_redo);
 
   /// Starts a capture. Consecutive captures can be merged by passing timestamps
@@ -967,4 +972,23 @@ bool _jsonEqual(dynamic left, dynamic right) {
             .every((value) => value);
   }
   return left == right;
+}
+
+/// Yjs `undoContentIds(ydoc, contentIds)`: reverts the content described by
+/// [contentIds] (deletes its inserts and restores its deletes; ids that were
+/// both inserted and deleted are left alone).
+void undoContentIds(YDoc ydoc, YContentRanges contentIds,
+    {Set<Object?>? trackedOrigins}) {
+  final um = YUndoManager(ydoc, trackedOrigins: trackedOrigins);
+  final inserts = contentIds.inserts is YIdSet
+      ? contentIds.inserts as YIdSet
+      : createIdSetFromIdMap(contentIds.inserts as YIdMap<dynamic>);
+  final deletes = contentIds.deletes is YIdSet
+      ? contentIds.deletes as YIdSet
+      : createIdSetFromIdMap(contentIds.deletes as YIdMap<dynamic>);
+  um.pushUndoStackItem(YUndoStackItem(
+      insertions: diffIdSet(inserts, deletes),
+      deletions: diffIdSet(deletes, inserts)));
+  um.undo();
+  um.dispose();
 }

@@ -4,6 +4,7 @@
 /// Port of `decorations/decoration-layers.ts`.
 library;
 
+import '../perf/perf_trace.dart';
 import '../state/block.dart';
 import '../state/block_id.dart';
 import '../state/comments.dart';
@@ -103,6 +104,32 @@ class DecorationLayers {
     ]);
   }
 
+  // Each content-derived layer is re-derived on its own (a setter / trigger
+  // never re-scans the others). The perf counters let tests prove it.
+  DecorationSet _deriveComments(Document document) {
+    final comments = _comments;
+    if (comments == null) return emptyDecorationSet;
+    recordSample('decorations.deriveComments', 0);
+    return createDecorationSet(
+        document, commentHighlightDecorations(document, comments));
+  }
+
+  DecorationSet _deriveSuggestions(Document document) {
+    final suggestions = _suggestions;
+    if (suggestions == null) return emptyDecorationSet;
+    recordSample('decorations.deriveSuggestions', 0);
+    return createDecorationSet(
+        document, suggestionHighlightDecorations(document, suggestions));
+  }
+
+  DecorationSet _deriveGroupStyles(Document document) {
+    final groupStyle = _groupStyle;
+    if (groupStyle == null) return emptyDecorationSet;
+    recordSample('decorations.deriveGroupStyles', 0);
+    return createDecorationSet(
+        document, suggestionGroupDecorations(document, groupStyle));
+  }
+
   void setHost(Document document, List<Decoration> decorations) {
     _host = createDecorationSet(document, decorations);
     _remerge();
@@ -133,12 +160,7 @@ class DecorationLayers {
 
   void setComments(Document document, List<CommentHighlight>? highlights) {
     _comments = highlights;
-    _commentSet = highlights == null
-        ? emptyDecorationSet
-        : createDecorationSet(
-            document,
-            commentHighlightDecorations(document, highlights),
-          );
+    _commentSet = _deriveComments(document);
     _remerge();
   }
 
@@ -147,23 +169,13 @@ class DecorationLayers {
     List<SuggestionHighlight>? highlights,
   ) {
     _suggestions = highlights;
-    _suggestionSet = highlights == null
-        ? emptyDecorationSet
-        : createDecorationSet(
-            document,
-            suggestionHighlightDecorations(document, highlights),
-          );
+    _suggestionSet = _deriveSuggestions(document);
     _remerge();
   }
 
   void setSuggestionStyles(Document document, SuggestionGroupStyle? styleOf) {
     _groupStyle = styleOf;
-    _groupStyleSet = styleOf == null
-        ? emptyDecorationSet
-        : createDecorationSet(
-            document,
-            suggestionGroupDecorations(document, styleOf),
-          );
+    _groupStyleSet = _deriveGroupStyles(document);
     _remerge();
   }
 
@@ -203,19 +215,13 @@ class DecorationLayers {
     // split or removed one); otherwise their ranges move like any position.
     if (_comments != null) {
       _commentSet = _markersChanged(prev, next, touched)
-          ? createDecorationSet(
-              next,
-              commentHighlightDecorations(next, _comments!),
-            )
+          ? _deriveComments(next)
           : mapDecorationSet(_commentSet, next, m);
     }
 
     if (_suggestions != null) {
       _suggestionSet = _dirtyTouches(prev, next, touched, _holdsSuggestion)
-          ? createDecorationSet(
-              next,
-              suggestionHighlightDecorations(next, _suggestions!),
-            )
+          ? _deriveSuggestions(next)
           : mapDecorationSet(_suggestionSet, next, m);
     }
 
@@ -226,10 +232,7 @@ class DecorationLayers {
       final records = touched == null || touched.contains(next.rootId);
       _groupStyleSet =
           records || _dirtyTouches(prev, next, touched, _holdsSuggestion)
-              ? createDecorationSet(
-                  next,
-                  suggestionGroupDecorations(next, _groupStyle!),
-                )
+              ? _deriveGroupStyles(next)
               : mapDecorationSet(_groupStyleSet, next, m);
     }
 

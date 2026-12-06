@@ -61,7 +61,8 @@ TableSubtreePlan buildTableSubtreePlan(
   IdAllocator allocator,
 ) {
   if (rows < 1 || cols < 1) {
-    throw ArgumentError('createTable: minimum 1x1, got ${rows}x$cols');
+    throw ArgumentError(
+        'createTable: a table needs at least 1 row and 1 column (got ${rows}×$cols)');
   }
 
   final tableId = allocator.allocate();
@@ -144,21 +145,18 @@ CreateTablePlan planCreateTable(
         'createTable: block "${caretPosition.blockId}" is the root and has no parent');
   }
 
-  final length = inlineContentLength(block.inlineContent!);
-
   SplitBlockPlan? split;
   BlockId? afterId;
   BlockId? beforeId;
 
   if (caretPosition.offset <= 0) {
+    // START: only the table item is written, before the caret's block.
     afterId = block.prevSiblingId;
     beforeId = caretPosition.blockId;
-  } else if (caretPosition.offset >= length) {
-    afterId = caretPosition.blockId;
-    beforeId = block.nextSiblingId;
   } else {
-    // The split's new block is the HEAD (the caret block keeps the tail):
-    // the table goes between them.
+    // k > 0: a ¶ ends the head at the caret, then the table: head H (the
+    // split's new block), table, tail = the caret's block (empty when
+    // k = len) — a paragraph always follows the table (invariant I).
     split = planSplitBlockAtPosition(state, caretPosition, allocator);
     afterId = split.newBlockId;
     beforeId = caretPosition.blockId;

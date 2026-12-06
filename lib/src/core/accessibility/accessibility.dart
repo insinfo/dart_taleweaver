@@ -729,7 +729,10 @@ List<AccessibilityTextRun> _runs(State state, Block block,
           state,
           counters,
           CrossReferenceProps(
-            targetId: target is String ? BlockId(target) : null,
+            // Legacy `targetId` only for a field with no bookmark.
+            targetId: target is String && bookmarkId is! String
+                ? BlockId(target)
+                : null,
             bookmarkId: bookmarkId is String ? bookmarkId : null,
             refMode: mode,
           ),

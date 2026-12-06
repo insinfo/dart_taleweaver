@@ -169,11 +169,23 @@ class BlockDecorations {
 const BlockDecorations emptyBlockDecorations = BlockDecorations();
 
 /// Immutable, block-indexed set of decorations valid against one [Document].
+///
+/// Mapping re-indexes only the decorations in the transition's dirty blocks;
+/// per-block views keep reference identity for untouched blocks.
 class DecorationSet {
   final Map<BlockId, BlockDecorations> _byBlock;
   final List<Decoration> _decorations;
 
-  DecorationSet._(this._byBlock, this._decorations);
+  /// Decoration → the blocks it is indexed in (identity-keyed).
+  final Map<Decoration, List<BlockId>> _blocksOf;
+
+  /// Provenance for cheap diffs: the set this one was mapped / patched from,
+  /// and the blocks it re-indexed.
+  final DecorationSet? _base;
+  final Set<BlockId>? _touched;
+
+  DecorationSet._(this._byBlock, this._decorations, this._blocksOf,
+      [this._base, this._touched]);
 
   /// Every decoration in the set.
   List<Decoration> get decorations => _decorations;
@@ -189,18 +201,57 @@ class DecorationSet {
 }
 
 /// Shared empty [DecorationSet].
-final DecorationSet emptyDecorationSet = DecorationSet._(const {}, const []);
+final DecorationSet emptyDecorationSet = DecorationSet._(
+    const {}, const [], Map<Decoration, List<BlockId>>.identity());
+
+/// The decorations covering [position]: inline slices whose `[start, end)`
+/// contains its offset, and widgets anchored exactly at it (`decorationsAt`).
+List<Decoration> decorationsAt(DecorationSet set, Position position) {
+  final block = set.forBlock(position.blockId);
+  final out = <Decoration>[];
+  for (final seg in block.inline) {
+    if (seg.start <= position.offset && position.offset < seg.end) {
+      out.add(seg.decoration);
+    }
+  }
+  for (final w in block.widgets) {
+    if (w.at.offset == position.offset) out.add(w);
+  }
+  return out;
+}
 
 class _BlockBuilder {
   final inline = <InlineSegment>[];
   final widgets = <WidgetDecoration>[];
   final block = <BlockDecoration>[];
 
+  /// Freeze the slot (TS `freezeBlock`): inline slices by `(start, end)`,
+  /// widgets by `(offset, side)` — both stable.
   BlockDecorations build() => BlockDecorations(
-        inline: List.unmodifiable(inline),
-        widgets: List.unmodifiable(widgets),
+        inline: List.unmodifiable(_stableSorted(
+            inline,
+            (x, y) =>
+                x.start - y.start != 0 ? x.start - y.start : x.end - y.end)),
+        widgets: List.unmodifiable(
+            _stableSorted<WidgetDecoration>(widgets, _widgetOrder)),
         block: List.unmodifiable(block),
       );
+}
+
+List<T> _stableSorted<T>(List<T> xs, int Function(T, T) cmp) {
+  final indexed = [for (var i = 0; i < xs.length; i++) (i, xs[i])];
+  indexed.sort((a, b) {
+    final c = cmp(a.$2, b.$2);
+    return c != 0 ? c : a.$1 - b.$1;
+  });
+  return [for (final e in indexed) e.$2];
+}
+
+int _assocSign(Assoc a) => a == Assoc.before ? -1 : 1;
+
+int _widgetOrder(WidgetDecoration x, WidgetDecoration y) {
+  final d = x.at.offset - y.at.offset;
+  return d != 0 ? d : _assocSign(x.side) - _assocSign(y.side);
 }
 
 /// The offset length of [id]'s inline content, or `null` when [id] is not a
@@ -292,173 +343,303 @@ DecorationSet createDecorationSet(
 ) {
   final builders = <BlockId, _BlockBuilder>{};
   final indexed = <Decoration>[];
+  final blocksOf = Map<Decoration, List<BlockId>>.identity();
   for (final d in decorations) {
-    if (_indexDecoration(document, d, builders) != null) indexed.add(d);
+    if (blocksOf.containsKey(d)) continue;
+    final blocks = _indexDecoration(document, d, builders);
+    if (blocks != null) {
+      indexed.add(d);
+      blocksOf[d] = blocks;
+    }
   }
   if (indexed.isEmpty) return emptyDecorationSet;
   final byBlock = <BlockId, BlockDecorations>{
     for (final entry in builders.entries) entry.key: entry.value.build(),
   };
-  return DecorationSet._(Map.unmodifiable(byBlock), List.unmodifiable(indexed));
+  return DecorationSet._(
+      Map.unmodifiable(byBlock), List.unmodifiable(indexed), blocksOf);
+}
+
+/// Carry one decoration through [mapping] (TS `mapDecoration`): `null` when it
+/// no longer maps; the same instance when nothing moved.
+Decoration? _mapDecoration(
+    Decoration d, PositionMapping mapping, Document next) {
+  switch (d) {
+    case BlockDecoration():
+      // ProseMirror: a node decoration survives only while its node maps
+      // intact — a block split, merged into, renamed or removed drops it.
+      return resolveBlock(next, d.blockId) == null ||
+              mapping.restructured(d.blockId)
+          ? null
+          : d;
+    case WidgetDecoration():
+      final m = mapping.map(d.at, d.side).position;
+      if (m == null) return null;
+      return m == d.at ? d : d.copyWithPosition(m);
+    case InlineDecoration():
+      final from = mapping
+          .map(d.from, d.inclusiveStart ? Assoc.before : Assoc.after)
+          .position;
+      final to = mapping
+          .map(d.to, d.inclusiveEnd ? Assoc.after : Assoc.before)
+          .position;
+      if (from == null || to == null) return null;
+      if (from == d.from && to == d.to) return d;
+      return d.copyWithPositions(from, to);
+  }
 }
 
 /// Map a [DecorationSet] across a state transition using [mapping].
+///
+/// Inline ranges shrink/grow with edits (edge behaviour from
+/// `inclusiveStart`/`inclusiveEnd`); a decoration whose range is entirely
+/// deleted disappears, as does a widget whose position is unmappable and a
+/// block decoration whose block was removed or restructured. Only decorations
+/// indexed in the transition's dirty blocks are re-mapped and re-indexed;
+/// everything else is reused by reference.
 DecorationSet mapDecorationSet(
   DecorationSet set,
   Document nextDocument,
   PositionMapping mapping,
 ) {
   if (set.isEmpty || mapping.identity) return set;
-  if (mapping.dirty == null) return emptyDecorationSet;
+  final dirty = mapping.dirty;
+  if (dirty == null) {
+    // Unknown change set: map everything.
+    final mapped = <Decoration>[];
+    for (final d in set.decorations) {
+      final m = _mapDecoration(d, mapping, nextDocument);
+      if (m != null) mapped.add(m);
+    }
+    return createDecorationSet(nextDocument, mapped);
+  }
+  // Candidates: every decoration drawn in a dirty block (a multi-block inline
+  // range is indexed in each block it covers).
+  final candidates = Set<Decoration>.identity();
+  for (final id in dirty) {
+    final b = set.forBlock(id);
+    for (final x in b.inline) {
+      candidates.add(x.decoration);
+    }
+    candidates.addAll(b.widgets);
+    candidates.addAll(b.block);
+  }
+  if (candidates.isEmpty) return set;
+  final replacements = <Decoration>[];
+  for (final d in candidates) {
+    final m = _mapDecoration(d, mapping, nextDocument);
+    if (m != null) replacements.add(m);
+  }
+  return _rebuild(set, candidates, replacements, nextDocument);
+}
 
-  final dirty = mapping.dirty!;
-  final nextDecorations = <Decoration>[];
-  var anyChanged = false;
+/// [set] with [removed] dropped and [added] indexed against [next]; blocks
+/// whose view did not change keep it by reference (TS `rebuild`).
+DecorationSet _rebuild(
+  DecorationSet set,
+  Set<Decoration> removed,
+  List<Decoration> added,
+  Document next,
+) {
+  final touched = <BlockId>{};
+  for (final d in removed) {
+    touched.addAll(set._blocksOf[d] ?? const <BlockId>[]);
+  }
+  final builders = <BlockId, _BlockBuilder>{};
+  final indexed = Map<Decoration, List<BlockId>>.identity();
+  for (final d in added) {
+    if (indexed.containsKey(d)) continue;
+    final blocks = _indexDecoration(next, d, builders);
+    if (blocks != null) indexed[d] = blocks;
+  }
+  touched.addAll(builders.keys);
 
-  for (final d in set.decorations) {
-    if (d is InlineDecoration) {
-      final touchesStart = dirty.contains(d.from.blockId);
-      final touchesEnd = dirty.contains(d.to.blockId);
-      if (!touchesStart && !touchesEnd && !mapping.touches(d.from, d.to)) {
-        nextDecorations.add(d);
-        continue;
-      }
-      anyChanged = true;
-      final mappedFrom = mapping.map(
-        d.from,
-        d.inclusiveStart ? Assoc.before : Assoc.after,
-      );
-      final mappedTo = mapping.map(
-        d.to,
-        d.inclusiveEnd ? Assoc.after : Assoc.before,
-      );
-      if (mappedFrom.position == null || mappedTo.position == null) continue;
-      if (resolveBlock(nextDocument, mappedFrom.position!.blockId) == null ||
-          resolveBlock(nextDocument, mappedTo.position!.blockId) == null) {
-        continue;
-      }
-      if (comparePositions(
-              nextDocument, mappedFrom.position!, mappedTo.position!) >=
-          0) {
-        continue; // collapsed to empty — drop
-      }
-      nextDecorations
-          .add(d.copyWithPositions(mappedFrom.position!, mappedTo.position!));
-    } else if (d is WidgetDecoration) {
-      if (!dirty.contains(d.at.blockId)) {
-        nextDecorations.add(d);
-        continue;
-      }
-      anyChanged = true;
-      final mapped = mapping.map(d.at, d.side);
-      if (mapped.position == null || mapped.deleted) continue;
-      if (resolveBlock(nextDocument, mapped.position!.blockId) == null) {
-        continue;
-      }
-      nextDecorations.add(d.copyWithPosition(mapped.position!));
-    } else if (d is BlockDecoration) {
-      if (!dirty.contains(d.blockId)) {
-        nextDecorations.add(d);
-        continue;
-      }
-      if (mapping.restructured(d.blockId) ||
-          resolveBlock(nextDocument, d.blockId) == null) {
-        anyChanged = true;
-        continue;
-      }
-      nextDecorations.add(d);
+  final byBlock = Map<BlockId, BlockDecorations>.of(set._byBlock);
+  for (final id in touched) {
+    final old = set.forBlock(id);
+    final slot = builders[id] ?? _BlockBuilder();
+    for (final x in old.inline) {
+      if (!removed.contains(x.decoration)) slot.inline.add(x);
+    }
+    for (final w in old.widgets) {
+      if (!removed.contains(w)) slot.widgets.add(w);
+    }
+    for (final k in old.block) {
+      if (!removed.contains(k)) slot.block.add(k);
+    }
+    final fresh = slot.build();
+    if (fresh.isEmpty) {
+      byBlock.remove(id);
+    } else {
+      byBlock[id] = _blockDecosEqual(old, fresh) ? old : fresh;
     }
   }
 
-  if (!anyChanged) return set;
-  return createDecorationSet(nextDocument, nextDecorations);
+  final blocksOf = Map<Decoration, List<BlockId>>.identity();
+  final decorations = <Decoration>[];
+  for (final d in set.decorations) {
+    if (removed.contains(d)) {
+      final again = indexed.remove(d);
+      if (again == null) continue;
+      blocksOf[d] = again;
+    } else {
+      blocksOf[d] = set._blocksOf[d] ?? const [];
+    }
+    decorations.add(d);
+  }
+  for (final e in indexed.entries) {
+    if (blocksOf.containsKey(e.key)) continue;
+    blocksOf[e.key] = e.value;
+    decorations.add(e.key);
+  }
+  if (decorations.isEmpty) return emptyDecorationSet;
+  return DecorationSet._(Map.unmodifiable(byBlock),
+      List.unmodifiable(decorations), blocksOf, set, touched);
 }
 
-/// Replace decorations touching [blocks] with [replacements], keeping all
-/// decorations in untouched blocks.
+/// The blocks a decoration names directly (its endpoints).
+List<BlockId> _blocksOfDecoration(Decoration d) => switch (d) {
+      BlockDecoration() => [d.blockId],
+      WidgetDecoration() => [d.at.blockId],
+      InlineDecoration() => [d.from.blockId, d.to.blockId],
+    };
+
+/// Replace every decoration drawn in [blocks] with [replacements] (indexed
+/// against [document]), leaving all other blocks untouched.
 DecorationSet patchDecorationSet(
   DecorationSet set,
   Document document,
   Set<BlockId> blocks,
   Iterable<Decoration> replacements,
 ) {
-  if (blocks.isEmpty) return set;
-  final kept = <Decoration>[];
-  for (final d in set.decorations) {
-    if (d is InlineDecoration &&
-        (blocks.contains(d.from.blockId) || blocks.contains(d.to.blockId))) {
-      continue;
+  final added = replacements.toList();
+  final removed = Set<Decoration>.identity();
+  for (final id in blocks) {
+    final b = set.forBlock(id);
+    for (final x in b.inline) {
+      removed.add(x.decoration);
     }
-    if (d is WidgetDecoration && blocks.contains(d.at.blockId)) continue;
-    if (d is BlockDecoration && blocks.contains(d.blockId)) continue;
-    kept.add(d);
+    removed.addAll(b.widgets);
+    removed.addAll(b.block);
   }
-  kept.addAll(replacements);
-  return createDecorationSet(document, kept);
+  // A decoration naming a patched block that did not index there (e.g. an
+  // unresolvable endpoint) is replaced too.
+  for (final d in set.decorations) {
+    if (_blocksOfDecoration(d).any(blocks.contains)) removed.add(d);
+  }
+  if (removed.isEmpty && added.isEmpty) return set;
+  return _rebuild(set, removed, added, document);
 }
 
-/// Merge multiple [DecorationSet] layers bottom-to-top into a single view.
+/// A read-only union of several sets drawn in argument order (later sets
+/// nest inside earlier ones). A block decorated by only one layer returns that
+/// layer's per-block view by reference.
 DecorationSet mergeDecorationSets(List<DecorationSet> layers) {
-  final nonEmpty = layers.where((l) => !l.isEmpty).toList();
-  if (nonEmpty.isEmpty) return emptyDecorationSet;
-  if (nonEmpty.length == 1) return nonEmpty.single;
+  final live = layers.where((l) => !l.isEmpty).toList();
+  if (live.isEmpty) return emptyDecorationSet;
+  if (live.length == 1) return live.single;
 
   final allDecorations = <Decoration>[];
-  final byBlock = <BlockId, _BlockBuilder>{};
-  for (final layer in nonEmpty) {
+  final blocksOf = Map<Decoration, List<BlockId>>.identity();
+  final ids = <BlockId>{};
+  for (final layer in live) {
     allDecorations.addAll(layer.decorations);
-    for (final id in layer.blockIds()) {
-      final bd = layer.forBlock(id);
-      final builder = byBlock[id] ??= _BlockBuilder();
-      builder.inline.addAll(bd.inline);
-      builder.widgets.addAll(bd.widgets);
-      builder.block.addAll(bd.block);
-    }
+    blocksOf.addAll(layer._blocksOf);
+    ids.addAll(layer.blockIds());
+  }
+  final byBlock = <BlockId, BlockDecorations>{};
+  for (final id in ids) {
+    final parts = [
+      for (final l in live)
+        if (!identical(l.forBlock(id), emptyBlockDecorations)) l.forBlock(id),
+    ];
+    if (parts.isEmpty) continue;
+    byBlock[id] = parts.length == 1
+        ? parts.single
+        : BlockDecorations(
+            inline: List.unmodifiable([for (final p in parts) ...p.inline]),
+            widgets: List.unmodifiable(_stableSorted<WidgetDecoration>(
+                [for (final p in parts) ...p.widgets], _widgetOrder)),
+            block: List.unmodifiable([for (final p in parts) ...p.block]),
+          );
   }
   return DecorationSet._(
-    Map.unmodifiable({
-      for (final e in byBlock.entries) e.key: e.value.build(),
-    }),
-    List.unmodifiable(allDecorations),
-  );
+      Map.unmodifiable(byBlock), List.unmodifiable(allDecorations), blocksOf);
 }
 
-/// Return the set of block IDs whose decorations differ between [prev] and [next].
+/// Block ids whose drawn decorations differ between [prev] and [next].
+///
+/// Proportional to the change when [next] was derived from [prev] (mapped /
+/// patched); otherwise a full value comparison over both sets' blocks.
 Set<BlockId> changedDecorationBlocks(DecorationSet prev, DecorationSet next) {
-  if (identical(prev, next)) return const <BlockId>{};
-  final all = <BlockId>{...prev.blockIds(), ...next.blockIds()};
+  if (identical(prev, next)) return <BlockId>{};
   final changed = <BlockId>{};
+  if (identical(next._base, prev) && next._touched != null) {
+    for (final id in next._touched) {
+      if (!_blockDecosEqual(prev.forBlock(id), next.forBlock(id))) {
+        changed.add(id);
+      }
+    }
+    return changed;
+  }
+  final all = <BlockId>{...prev.blockIds(), ...next.blockIds()};
   for (final id in all) {
-    final a = prev.forBlock(id);
-    final b = next.forBlock(id);
-    if (!identical(a, b) && !_blockDecosEqual(a, b)) {
+    if (!_blockDecosEqual(prev.forBlock(id), next.forBlock(id))) {
       changed.add(id);
     }
   }
   return changed;
 }
 
+/// Whether two decorations DRAW the same (id + visual attrs). Value-based,
+/// so a host that rebuilds an equal set every change re-draws nothing. `data`
+/// is not compared (TS `sameLook`).
+bool _sameLook(Decoration x, Decoration y) {
+  if (identical(x, y)) return true;
+  final xs = x.style, ys = y.style;
+  return x.id == y.id &&
+      x.cssClass == y.cssClass &&
+      xs?.backgroundColor == ys?.backgroundColor &&
+      xs?.underline?.color == ys?.underline?.color &&
+      xs?.underline?.style == ys?.underline?.style &&
+      (xs?.underline == null) == (ys?.underline == null) &&
+      _recordEqual(x.attributes, y.attributes);
+}
+
+bool _recordEqual(Map<String, String>? a, Map<String, String>? b) {
+  if (identical(a, b)) return true;
+  if (a == null || b == null) return false;
+  if (a.length != b.length) return false;
+  for (final e in a.entries) {
+    if (b[e.key] != e.value) return false;
+  }
+  return true;
+}
+
 bool _blockDecosEqual(BlockDecorations a, BlockDecorations b) {
+  if (identical(a, b)) return true;
   if (a.inline.length != b.inline.length ||
       a.widgets.length != b.widgets.length ||
       a.block.length != b.block.length) {
     return false;
   }
   for (var i = 0; i < a.inline.length; i++) {
-    if (a.inline[i].decoration.id != b.inline[i].decoration.id ||
-        a.inline[i].start != b.inline[i].start ||
-        a.inline[i].end != b.inline[i].end) {
-      return false;
-    }
+    final x = a.inline[i], y = b.inline[i];
+    if (x.start != y.start || x.end != y.end) return false;
+    if (!_sameLook(x.decoration, y.decoration)) return false;
   }
   for (var i = 0; i < a.widgets.length; i++) {
-    if (a.widgets[i].id != b.widgets[i].id ||
-        a.widgets[i].at != b.widgets[i].at) {
+    final x = a.widgets[i], y = b.widgets[i];
+    if (!_sameLook(x, y)) return false;
+    if (x.at.offset != y.at.offset ||
+        x.side != y.side ||
+        x.text != y.text ||
+        x.toDom != y.toDom) {
       return false;
     }
   }
   for (var i = 0; i < a.block.length; i++) {
-    if (a.block[i].id != b.block[i].id) return false;
+    if (!_sameLook(a.block[i], b.block[i])) return false;
   }
   return true;
 }

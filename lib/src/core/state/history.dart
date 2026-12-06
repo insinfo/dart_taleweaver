@@ -10,6 +10,10 @@ import 'tw_undo_manager.dart';
 // Re-export the types consumers need.
 export 'tw_undo_manager.dart' show SelectionEntry, UndoRedoResult;
 
+/// Typing pause (ms) that closes an open coalesced undo group (upstream
+/// `UNDO_COALESCE_PAUSE_MS`).
+const int undoCoalescePauseMs = TwUndoManager.defaultCoalesceTimeoutMs;
+
 // ---------------------------------------------------------------------------
 // History
 // ---------------------------------------------------------------------------
@@ -119,15 +123,21 @@ class History {
 
 /// Create a [History] for the given [state].
 ///
+/// [maxDepth] caps the undo stack (oldest groups are dropped; default 500).
 /// [excludedOrigins] are transaction origins that should not be tracked
 /// (e.g., 'suggestion-resolve' for non-undoable suggestion accept/reject).
 History createHistory(
   State state, {
   Set<String>? excludedOrigins,
+  int? maxDepth,
 }) {
+  if (maxDepth != null && maxDepth < 1) {
+    throw ArgumentError.value(maxDepth, 'maxDepth', 'maxDepth must be >= 1');
+  }
   final manager = TwUndoManager(
     state.doc,
     excludedOrigins: excludedOrigins,
+    maxStackDepth: maxDepth ?? 500,
   );
   return History._(manager, state);
 }

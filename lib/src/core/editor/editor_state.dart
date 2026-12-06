@@ -1,5 +1,7 @@
 library;
 
+import 'dart:math' as math;
+
 import '../cascade/attr_registry.dart';
 import '../cascade/builtin_attrs.dart';
 import '../cursor/cursor_ops.dart';
@@ -52,6 +54,7 @@ import '../state/ops/delete_table_row_span_aware.dart';
 import '../state/ops/delete_table_column.dart';
 import '../state/ops/delete_table_column_span_aware.dart';
 import '../state/ops/delete_table.dart';
+import '../state/ops/replace_block_with_text.dart';
 import '../state/ops/split_cell.dart';
 import '../state/ops/merge_cells.dart';
 import '../state/table_cell_range.dart';
@@ -86,7 +89,10 @@ import 'editor.dart';
 import 'editor_action.dart';
 import 'extensions.dart';
 import 'foreign_change.dart';
+import 'inline_format_keys.dart';
+import 'selection_guards.dart';
 import 'proposals.dart';
+import 'editor_dev_mode.dart';
 import 'typing_attrs.dart';
 
 class EditorConfig {
@@ -209,16 +215,22 @@ EditorState _reducePasteText(
   if (isCollapsed(selection)) {
     target = selection.anchor;
   } else if (config.suggestingAuthor != null) {
-    target = spanStart(editor.state, selection);
+    // TS: the paste lands in the span's TEXT (past a leading object).
+    target = clipSpanToText(editor.state, selection).anchor;
   } else {
     // The seam the direct delete leaves (document order, surviving block).
     final seam = _expandedSpanCollapsePoint(editor.state, selection);
     if (seam == null) return editor;
     target = seam;
   }
+  // Plain text takes the typing attrs at the caret / selection start, like
+  // typing (TS paste.ts `getTypingAttrs(editor)`).
+  final typingAttrs =
+      getTypingAttrsFor(editor.state, selection, editor.storedAttrs);
 
   if (config.suggestingAuthor != null) {
-    final source = getBlock(editor.state, target.blockId);
+    // resolveBlock: the caret may sit in a footnote body / header tree.
+    final source = resolveBlock(editor.state, target.blockId)?.block;
     if (source == null || source.inlineContent == null) return editor;
     final fragment = text
         .split('\n')
@@ -227,7 +239,7 @@ EditorState _reducePasteText(
               attrs: source.attrs,
               inlineContent: line.isEmpty
                   ? InlineContent.empty
-                  : InlineContent([TextItem(text: line)]),
+                  : InlineContent([TextItem(text: line, attrs: typingAttrs)]),
             ))
         .toList();
     final id =
@@ -275,7 +287,7 @@ EditorState _reducePasteText(
   final first = firstLine.first;
   var position = target;
   if (first.isNotEmpty) {
-    final inserted = insertText(state, position, first, const {});
+    final inserted = insertText(state, position, first, typingAttrs);
     state = inserted.state;
     dirty.addAll(inserted.dirtyIds);
     position = Position(
@@ -298,7 +310,7 @@ EditorState _reducePasteText(
         final last = firstLine.last;
         if (last.isNotEmpty) {
           final inserted = insertText(
-              state, Position(blockId: suffix, offset: 0), last, const {});
+              state, Position(blockId: suffix, offset: 0), last, typingAttrs);
           state = inserted.state;
           dirty.addAll(inserted.dirtyIds);
         }
@@ -311,7 +323,7 @@ EditorState _reducePasteText(
               inlineContent: line.isEmpty
                   ? InlineContent.empty
                   : InlineContent([
-                      TextItem(text: line, attrs: const {}),
+                      TextItem(text: line, attrs: typingAttrs),
                     ]),
             ));
           }
@@ -454,17 +466,10 @@ EditorState _suggestMarkDeletion(
 /// the seam a direct [deleteRange] of [span] leaves, or null when the caller
 /// must refuse (no-op) — an endpoint that does not resolve, a span across two
 /// editing contexts, or a cross-parent span ([deleteRange] throws on it).
-Position? _expandedSpanCollapsePoint(State state, Span span) {
-  final anchor = resolveBlock(state, span.anchor.blockId)?.block;
-  final focus = resolveBlock(state, span.focus.blockId)?.block;
-  if (anchor == null || focus == null) return null;
-  if (selectionContextOf(state, anchor.id) !=
-      selectionContextOf(state, focus.id)) {
-    return null;
-  }
-  if (anchor.id != focus.id && anchor.parentId != focus.parentId) return null;
-  return deleteRangeSeam(state, span);
-}
+Position? _expandedSpanCollapsePoint(State state, Span span) =>
+    isCrossContextSelection(state, span)
+        ? null
+        : expandedSpanCollapsePoint(state, span);
 
 /// The nesting level of a `list-item` (0–8; a missing / non-positive level is
 /// 0). Port of `listLevelOf`.
@@ -923,6 +928,9 @@ EditorState reduceEditor(
   // consumer (decoration layers, mapping logs, incremental renderers).
   if (action is SetSelectionAction) {
     editor.history.breakCoalescing();
+    if (rejectsCrossContextSelection(editor.state, action.selection)) {
+      return editor;
+    }
     return EditorState(
       state: editor.state,
       selection: action.selection,
@@ -976,8 +984,31 @@ EditorState reduceEditor(
         selectionBefore: editor.selection,
         coalesceKey: 'command',
         timestampMs: now);
-    final result = _insertNodeRecursive(
-        editor.state, editor.state.rootId, action.node, registry, dirty);
+    // TS appends at the END of the document body (the final section when
+    // the root holds sections; the root itself otherwise).
+    final rootLast = getBlock(editor.state, editor.state.rootId)?.lastChildId;
+    final body =
+        rootLast != null && getBlock(editor.state, rootLast)?.type == 'section'
+            ? rootLast
+            : editor.state.rootId;
+    var result =
+        _insertNodeRecursive(editor.state, body, action.node, registry, dirty);
+    // Invariant I (TS flow storage): a paragraph always follows an object at
+    // a flow's end — append the fresh trailing paragraph explicitly.
+    if (registry.getBlockKind(action.node.type) != Kind.inlineBearingLeaf &&
+        action.node.type != 'section') {
+      final inserted = insertBlock(
+        result,
+        body,
+        null,
+        const InsertBlockArgs(
+            type: 'paragraph', inlineContent: InlineContent.empty),
+        productionAllocator,
+        registry,
+      );
+      dirty.addAll(inserted.dirtyIds);
+      result = inserted.state;
+    }
     editor.history.commit(selectionAfter: editor.selection);
     return EditorState(
       state: result,
@@ -1002,6 +1033,8 @@ EditorState reduceEditor(
       lastChange: editor.lastChange,
     );
   }
+  final objectEdit = _reduceObjectSelection(editor, action, config, now);
+  if (objectEdit != null) return objectEdit;
   if (action is MoveWordAction) {
     editor.history.breakCoalescing();
     return EditorState(
@@ -1028,17 +1061,34 @@ EditorState reduceEditor(
         lastChange: editor.lastChange);
   }
   if (action is SelectAllAction) {
+    // Context-aware (port of `select-all.ts`): the caret's own tree — the
+    // main body, or the header/footer/footnote body it sits in.
+    final ctxRoot =
+        selectionContextOf(editor.state, editor.selection.focus.blockId);
+    if (ctxRoot == null) return editor;
+    Block? first;
+    Block? last;
+    if (ctxRoot == editor.state.rootId) {
+      for (final block in iterateLeafBlocksInDocumentOrder(editor.state)) {
+        if (block.inlineContent == null) continue;
+        first ??= block;
+        last = block;
+      }
+    } else {
+      final root = resolveBlock(editor.state, ctxRoot)?.block;
+      if (root != null) {
+        first = firstLeafBlock(editor.state, root);
+        last = lastLeafBlock(editor.state, root);
+      }
+    }
+    if (first == null || last == null) return editor;
     editor.history.breakCoalescing();
-    final leaves = iterateBlocksInDocumentOrder(editor.state)
-        .where((block) => block.inlineContent != null)
-        .toList();
-    if (leaves.isEmpty) return editor;
-    final first = leaves.first;
-    final last = leaves.last;
     final start = Position(blockId: first.id, offset: 0);
     final end = Position(
       blockId: last.id,
-      offset: inlineContentLength(last.inlineContent!),
+      offset: last.inlineContent == null
+          ? 0
+          : inlineContentLength(last.inlineContent!),
     );
     return EditorState(
       state: editor.state,
@@ -1050,7 +1100,12 @@ EditorState reduceEditor(
   }
   if (action is MoveDocumentBoundaryAction) {
     editor.history.breakCoalescing();
-    final leaves = iterateBlocksInDocumentOrder(editor.state)
+    // CONTEXT-AWARE (TS `handleMoveDocumentBoundary`): Ctrl+Home / Ctrl+End
+    // stays in the caret's selection context (a footnote / header body).
+    final context =
+        selectionContextOf(editor.state, editor.selection.focus.blockId);
+    if (context == null) return editor;
+    final leaves = iterateLeafBlocksInDocumentOrder(editor.state, context)
         .where((block) => block.inlineContent != null)
         .toList();
     if (leaves.isEmpty) return editor;
@@ -1253,11 +1308,20 @@ EditorState reduceEditor(
     // suggestions exactly — record, tagged runs / attrs and ¶ keys.
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+    // A member of a group (a host proposal) resolves its whole group: groups
+    // are reviewed as one unit (`resolve-one.ts`).
+    String? groupOfMember(String id) {
+      final record = readSuggestionRecord(editor.state.doc, SuggestionId(id));
+      return record?.groupId == null ? null : suggestionGroupOf(record!);
+    }
+
     final result = switch (action) {
-      AcceptSuggestionAction(:final id) =>
-        acceptSuggestion(editor.state, SuggestionId(id)),
-      RejectSuggestionAction(:final id) =>
-        rejectSuggestion(editor.state, SuggestionId(id)),
+      AcceptSuggestionAction(:final id) => groupOfMember(id) != null
+          ? acceptSuggestionGroup(editor.state, groupOfMember(id)!)
+          : acceptSuggestion(editor.state, SuggestionId(id)),
+      RejectSuggestionAction(:final id) => groupOfMember(id) != null
+          ? rejectSuggestionGroup(editor.state, groupOfMember(id)!)
+          : rejectSuggestion(editor.state, SuggestionId(id)),
       AcceptSuggestionGroupAction(:final groupId) =>
         acceptSuggestionGroup(editor.state, groupId),
       RejectSuggestionGroupAction(:final groupId) =>
@@ -1477,6 +1541,12 @@ EditorState reduceEditor(
     }
     if (action is InsertTableAction) {
       if (action.rows < 1 || action.cols < 1) return editor;
+      // TS `handleInsertTable`: only main-body text may host a table (a
+      // header / footer / footnote body is refused).
+      if (resolveBlock(editor.state, span.focus.blockId)?.kind !=
+          ResolvedBlockKind.main) {
+        return editor;
+      }
       final normalized = Span(
         anchor: spanStart(editor.state, span),
         focus: spanEnd(editor.state, span),
@@ -1593,10 +1663,11 @@ EditorState reduceEditor(
         action is InsertPageNumberAction ||
         action is InsertPageCountAction) {
       final context = selectionContextOf(editor.state, span.focus.blockId);
-      final contextBlock =
-          context == null ? null : resolveBlock(editor.state, context)?.block;
-      if (contextBlock == null || contextBlock.type != 'template-body')
-        return editor;
+      // TS `insertPageFieldAtCaret`: header/footer only — the caret's
+      // context root must resolve into the template-content tree.
+      final contextKind =
+          context == null ? null : resolveBlock(editor.state, context)?.kind;
+      if (contextKind != ResolvedBlockKind.template) return editor;
       final normalized = Span(
         anchor: spanStart(editor.state, span),
         focus: spanEnd(editor.state, span),
@@ -1816,6 +1887,19 @@ EditorState reduceEditor(
 
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+    // TS `handleMergeCells`: the selection's cell rectangle unless the action
+    // names one explicitly.
+    final mergeRange = action is! MergeCellsAction
+        ? null
+        : action.tableId == null
+            ? resolveCellRange(editor.state, span)
+            : CellRange(
+                tableId: BlockId(action.tableId!),
+                minRow: action.minRow,
+                maxRow: action.maxRow,
+                minCol: action.minCol,
+                maxCol: action.maxCol,
+              );
     final result = switch (action) {
       InsertTableRowAction(:final position) => context.spanned
           ? insertTableRowSpanAware(
@@ -1851,22 +1935,9 @@ EditorState reduceEditor(
           .result,
       SplitCellAction() =>
         splitCell(editor.state, context, productionAllocator),
-      MergeCellsAction(
-        :final tableId,
-        :final minRow,
-        :final maxRow,
-        :final minCol,
-        :final maxCol
-      ) =>
-        mergeCells(
-            editor.state,
-            CellRange(
-              tableId: BlockId(tableId),
-              minRow: minRow,
-              maxRow: maxRow,
-              minCol: minCol,
-              maxCol: maxCol,
-            )),
+      MergeCellsAction() => mergeRange == null
+          ? OperationResult(state: editor.state, dirtyIds: const {})
+          : mergeCells(editor.state, mergeRange),
       _ => OperationResult(state: editor.state, dirtyIds: const {}),
     };
     if (identical(result.state, editor.state)) {
@@ -1875,6 +1946,21 @@ EditorState reduceEditor(
     }
 
     var selectionAfter = span;
+    if (mergeRange != null) {
+      // The caret collapses into the survivor's first paragraph.
+      final survivor = buildTableGrid(editor.state, mergeRange.tableId)
+          ?.cells
+          .where((c) =>
+              c.gridRow == mergeRange.minRow && c.gridCol == mergeRange.minCol)
+          .firstOrNull;
+      final caretId = survivor == null
+          ? null
+          : getBlock(result.state, survivor.cellId)?.firstChildId;
+      if (caretId != null) {
+        final cursor = Position(blockId: caretId, offset: 0);
+        selectionAfter = Selection(anchor: cursor, focus: cursor);
+      }
+    }
     if (deleteCaretCellId != null) {
       final caretId = getBlock(result.state, deleteCaretCellId)?.firstChildId;
       if (caretId == null) {
@@ -2452,11 +2538,12 @@ EditorState reduceEditor(
     final current = resolveBlock(editor.state, span.focus.blockId)?.block;
     if (current == null) return editor;
     final mainCurrent = getBlock(editor.state, current.id);
-    final section = mainCurrent == null
-        ? getBlock(editor.state, editor.state.rootId)!
-        : ancestorChain(editor.state, mainCurrent).firstWhere(
-            (block) => block.type == 'section',
-            orElse: () => getBlock(editor.state, editor.state.rootId)!);
+    // TS `insertHeaderFooter`: a caret outside the main body (a header /
+    // footnote body) has no active section — no-op.
+    if (mainCurrent == null) return editor;
+    final section = ancestorChain(editor.state, mainCurrent).firstWhere(
+        (block) => block.type == 'section',
+        orElse: () => getBlock(editor.state, editor.state.rootId)!);
     final region = action is InsertHeaderAction ? 'header' : 'footer';
     final attrKey = region == 'header' ? 'headerBlockId' : 'footerBlockId';
     final existingId = section.attrs[attrKey];
@@ -2581,10 +2668,15 @@ EditorState reduceEditor(
         if (block.type == 'list-item') continue;
         final current = (attrs['marginInlineStart'] as num?)?.toDouble() ?? 0;
         final delta = action is IndentAction ? 48.0 : -48.0;
-        final maxIndent = editor.containerWidth - 96;
-        final next = (current + delta)
-            .clamp(0, maxIndent > 0 ? maxIndent : 0)
-            .toDouble();
+        // TS `shiftIndent`: INDENT caps at containerWidth -
+        // MIN_INDENT_CONTENT_WIDTH but never reduces a block already past
+        // the cap; OUTDENT clamps at 0. An unknown width means no cap.
+        final width = editor.containerWidth;
+        final maxIndent =
+            width > 0 ? math.max(0.0, width - 96) : double.infinity;
+        final next = delta > 0
+            ? math.min(current + delta, math.max(current, maxIndent))
+            : math.max(0.0, current + delta);
         if (next == 0) {
           attrs.remove('marginInlineStart');
         } else {
@@ -2637,19 +2729,32 @@ EditorState reduceEditor(
       ClearFormattingAction() => <String, dynamic>{
           for (final key in _formattingKeys) key: null,
         },
-      SetLinkAction(:final url) => <String, dynamic>{'link': url},
-      SetTextColorAction(:final color) => <String, dynamic>{'color': color},
-      SetHighlightAction(:final color) => <String, dynamic>{'highlight': color},
-      SetFontSizeAction(:final size) => <String, dynamic>{'fontSize': size},
+      // Empty strings / non-positive sizes / `none` normalize to a REMOVAL
+      // (port of `set-text-color.ts` & co.: not meaningful values).
+      SetLinkAction(:final url) => <String, dynamic>{
+          'link': url == null || url.isEmpty ? null : url
+        },
+      SetTextColorAction(:final color) => <String, dynamic>{
+          'color': color == null || color.isEmpty ? null : color
+        },
+      SetHighlightAction(:final color) => <String, dynamic>{
+          'highlight': color == null || color.isEmpty ? null : color
+        },
+      SetFontSizeAction(:final size) => <String, dynamic>{
+          'fontSize': size == null || size <= 0 ? null : size
+        },
       SetFontFamilyAction(:final family) => <String, dynamic>{
-          'fontFamily': family
+          'fontFamily': family == null || family.isEmpty ? null : family
         },
       SetTextTransformAction(:final value) => <String, dynamic>{
-          'textTransform': value
+          'textTransform': value == 'none' ? null : value
         },
       _ => const <String, dynamic>{},
     };
     if (isCollapsed(span)) {
+      // A URL needs text to target: setting a link on a caret is a no-op
+      // (only REMOVING it reaches the typing attrs — `set-link.ts`).
+      if (action is SetLinkAction && attrs['link'] != null) return editor;
       final nextStored = mergeAttrs(
         getTypingAttrsFor(editor.state, span, editor.storedAttrs),
         attrs,
@@ -2694,21 +2799,35 @@ EditorState reduceEditor(
     );
   }
   if (action is SetBlockTypeAction) {
+    // TS `handleSetBlockType`: retype the focus LEAF; re-applying its own
+    // type toggles it back to a paragraph. The attrs are REPLACED with the
+    // action's properties ({} on the toggle back).
+    final targetId = span.focus.blockId;
+    final target = getBlock(editor.state, targetId);
+    if (target == null) return editor;
+    final same = target.type == action.blockType;
+    final newType = same ? 'paragraph' : action.blockType;
+    final newAttrs = same ? const <String, dynamic>{} : action.properties;
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
-    final result = setBlockType(
+    final typed = setBlockType(
       editor.state,
-      span.focus.blockId,
-      action.blockType,
+      targetId,
+      newType,
       config.componentRegistry ?? createDefaultComponentRegistry(),
     );
+    final attrsResult = setBlockAttrs(typed.state, targetId, newAttrs);
+    if (identical(attrsResult.state, editor.state)) {
+      editor.history.commit(selectionAfter: span);
+      return editor;
+    }
     editor.history.commit(selectionAfter: span);
     return EditorState(
-      state: result.state,
+      state: attrsResult.state,
       selection: span,
       history: editor.history,
       containerWidth: editor.containerWidth,
-      lastDirtyIds: result.dirtyIds,
+      lastDirtyIds: {...typed.dirtyIds, ...attrsResult.dirtyIds},
     );
   }
   if (action is SetHeadingLevelAction) {
@@ -2763,56 +2882,63 @@ EditorState reduceEditor(
     );
   }
   if (action is ToggleListAction) {
+    return _reduceToggleList(editor, action, span, config, now);
+  }
+  if (action is SetListTypeAction) {
+    // TS `handleSetListType`: rewrite the def of every list the selection
+    // touches, skipping lists already of the requested type.
+    final ids = <String>{};
+    void addFrom(Block? b) {
+      if (b != null && b.type == 'list-item') {
+        final v = b.attrs['listId'];
+        if (v is String) ids.add(v);
+      }
+    }
+
+    if (span.anchor == span.focus) {
+      addFrom(getBlock(editor.state, span.focus.blockId));
+    } else {
+      for (final b in iterateBlocksInSpan(editor.state, span)) {
+        addFrom(b);
+      }
+    }
+    if (ids.isEmpty) return editor;
+    final defs = getListDefsForDocument(editor.state);
+    final todo = [
+      for (final id in ids)
+        if (defs[id] == null || classifyListDef(defs[id]!) != action.listType)
+          id
+    ];
+    if (todo.isEmpty) return editor;
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
-    final current = getBlock(editor.state, span.focus.blockId);
-    if (current == null) return editor;
-    final registry =
-        config.componentRegistry ?? createDefaultComponentRegistry();
-    late final OperationResult typed;
-    if (current.type == 'list-item') {
-      final attrs = Map<String, dynamic>.of(current.attrs)..remove('listId');
-      typed = setBlockType(editor.state, current.id, 'paragraph', registry);
-      final result = setBlockAttrs(typed.state, current.id, attrs);
-      editor.history.commit(selectionAfter: span);
-      return EditorState(
-        state: result.state,
-        selection: span,
-        history: editor.history,
-        containerWidth: editor.containerWidth,
-        lastDirtyIds: {...typed.dirtyIds, ...result.dirtyIds},
-      );
+    var next = editor.state;
+    final dirty = <BlockId>{};
+    for (final id in todo) {
+      final r = setListType(next, id,
+          action.listType == 'ordered' ? ListType.ordered : ListType.unordered);
+      next = r.state;
+      dirty.addAll(r.dirtyIds);
     }
-    final listId = newListId();
-    final attrs = Map<String, dynamic>.of(current.attrs)..['listId'] = listId;
-    typed = setBlockType(editor.state, current.id, 'list-item', registry);
-    final result = setBlockAttrs(typed.state, current.id, attrs);
     editor.history.commit(selectionAfter: span);
     return EditorState(
-      state: result.state,
+      state: next,
       selection: span,
       history: editor.history,
       containerWidth: editor.containerWidth,
-      lastDirtyIds: {...typed.dirtyIds, ...result.dirtyIds},
+      lastDirtyIds: dirty,
     );
   }
-  if (action is SetListTypeAction || action is SetListRestartAction) {
+  if (action is SetListRestartAction) {
+    // TS `handleSetListRestart`: the focus list-item's override (null clears).
     final block = getBlock(editor.state, span.focus.blockId);
-    final listId = block?.attrs['listId'];
-    if (listId is! String) return editor;
+    if (block == null || block.type != 'list-item') return editor;
+    if (block.attrs['listCounterOverride'] == action.value) return editor;
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
-    final result = action is SetListTypeAction
-        ? setListType(
-            editor.state,
-            listId,
-            action.listType == 'ordered'
-                ? ListType.ordered
-                : ListType.unordered,
-          )
-        : setListRestart(editor.state, span.focus.blockId,
-            (action as SetListRestartAction).value);
+    final result = setListRestart(editor.state, block.id, action.value);
     editor.history.commit(selectionAfter: span);
+    if (identical(result.state, editor.state)) return editor;
     return EditorState(
       state: result.state,
       selection: span,
@@ -2868,7 +2994,7 @@ EditorState reduceEditor(
       if (seam == null) return editor;
       target = config.suggestingAuthor == null
           ? seam
-          : spanStart(editor.state, span);
+          : clipSpanToText(editor.state, span).anchor;
     }
     final typingAttrs =
         getTypingAttrsFor(editor.state, span, editor.storedAttrs);
@@ -2947,10 +3073,14 @@ EditorState reduceEditor(
     final atomicTypes = {'image', 'horizontal-line', 'table-of-contents'};
     if (current != null && current.inlineContent != null) {
       final atStart = caret.offset == 0;
-      final atEnd = caret.offset == inlineContentLength(current.inlineContent!);
+      final currentLen = inlineContentLength(current.inlineContent!);
+      final atEnd = caret.offset == currentLen;
+      // Delete in an EMPTY paragraph before an object removes the paragraph
+      // and selects the object instead (`delete-forward.ts`), so the atomic
+      // unit delete only runs for a NON-empty one.
       final adjacentId = action is DeleteBackwardAction && atStart
           ? current.prevSiblingId
-          : action is DeleteForwardAction && atEnd
+          : action is DeleteForwardAction && atEnd && currentLen > 0
               ? current.nextSiblingId
               : null;
       final adjacent =
@@ -2988,7 +3118,13 @@ EditorState reduceEditor(
     final adjacentRange = action is DeleteBackwardAction
         ? Span(anchor: target, focus: caret)
         : Span(anchor: caret, focus: target);
-    final range = isCollapsed(span) ? adjacentRange : span;
+    // Mid-block: a character of an atomic mark deletes the whole mark
+    // (`delete-backward.ts` / `delete-forward.ts` expandSpanOverAtomicMarks).
+    final range = !isCollapsed(span)
+        ? span
+        : target.blockId == caret.blockId
+            ? expandSpanOverAtomicMarks(editor.state, adjacentRange)
+            : adjacentRange;
     if (range.anchor.blockId == range.focus.blockId &&
         range.anchor.offset == range.focus.offset) return editor;
     editor.history.beginCoalescedCapture(
@@ -2999,15 +3135,36 @@ EditorState reduceEditor(
     final suggesting = _isSuggestingDelete(editor.state, range, config);
     final seam = suggesting ? null : deleteRangeSeam(editor.state, range);
     final result = _deleteRangeOrSuggest(editor.state, range, config, now);
-    if (identical(result.state, editor.state)) return editor;
-    final collapse = _liveCaret(
-      editor.state,
-      result.state,
-      seam ??
-          (isCollapsed(span) || action is DeleteBackwardAction
-              ? range.anchor
-              : range.focus),
-    );
+    // A soft-delete leaves the struck text in place: Backspace lands at its
+    // start, Delete PAST it (so a repeated Delete strikes the next char); an
+    // expanded span collapses to the edge of its text (a covered object stays
+    // — `clipSpanToText`).
+    final Position softCaret;
+    if (isCollapsed(span)) {
+      softCaret = suggesting && action is DeleteForwardAction
+          ? range.focus
+          : range.anchor;
+    } else if (suggesting) {
+      final text = clipSpanToText(editor.state, range);
+      softCaret = action is DeleteBackwardAction ? text.anchor : text.focus;
+    } else {
+      softCaret = action is DeleteBackwardAction ? range.anchor : range.focus;
+    }
+    if (identical(result.state, editor.state)) {
+      // Suggesting mode over an already-struck character / selection (any
+      // author): nothing is written; the caret moves across it, no history
+      // entry (`delete-backward.ts` / `delete-forward.ts`).
+      if (!suggesting) return editor;
+      final moved = softCaret;
+      return EditorState(
+        state: editor.state,
+        selection: Selection(anchor: moved, focus: moved),
+        history: editor.history,
+        containerWidth: editor.containerWidth,
+        lastChange: editor.lastChange,
+      );
+    }
+    final collapse = _liveCaret(editor.state, result.state, seam ?? softCaret);
     final nextSelection = Selection(anchor: collapse, focus: collapse);
     editor.history.commit(selectionAfter: nextSelection);
     return EditorState(
@@ -3028,10 +3185,14 @@ EditorState reduceEditor(
     // A cross-block word step is a no-op (upstream: the ¶ is deleted by
     // Backspace / Delete, never by a word delete).
     if (isCollapsed(span) && target.blockId != caret.blockId) return editor;
+    // A word step that ends inside an atomic mark deletes the whole mark
+    // (`delete-word.ts` expandSpanOverAtomicMarks).
     final range = isCollapsed(span)
-        ? (action.direction == 'backward'
-            ? Span(anchor: target, focus: caret)
-            : Span(anchor: caret, focus: target))
+        ? expandSpanOverAtomicMarks(
+            editor.state,
+            action.direction == 'backward'
+                ? Span(anchor: target, focus: caret)
+                : Span(anchor: caret, focus: target))
         : span;
     if (range.anchor.blockId == range.focus.blockId &&
         range.anchor.offset == range.focus.offset) return editor;
@@ -3277,18 +3438,10 @@ EditorState _reduceSplitNode(
   );
 }
 
-const _formattingKeys = <String>[
-  'bold',
-  'italic',
-  'underline',
-  'strikethrough',
-  'link',
-  'color',
-  'highlight',
-  'fontSize',
-  'fontFamily',
-  'textTransform',
-];
+/// What CLEAR_FORMATTING removes: [inlineFormatAttrKeys] (TS
+/// `INLINE_FORMAT_ATTR_KEYS`, incl. `backgroundColor`) plus the Dart
+/// SET_HIGHLIGHT key `highlight`.
+const _formattingKeys = <String>[...inlineFormatAttrKeys, 'highlight'];
 
 /// Stores a direct paragraph-indent value using the document's canonical
 /// attribute representation. Zero and `null` both mean that no direct
@@ -3769,6 +3922,50 @@ EditorState _reducePasteAction(
   return _reducePasteText(editor, normalized, config, now);
 }
 
+bool _insertsAtCaret(EditorAction action) =>
+    action is InsertTextAction ||
+    action is PasteAction ||
+    action is InsertFootnoteAction ||
+    action is InsertCrossReferenceAction ||
+    action is InsertPageNumberAction ||
+    action is InsertPageCountAction ||
+    action is InsertPageFieldAction ||
+    action is InsertTabAction ||
+    action is InsertLineBreakAction ||
+    action is InsertInlineImageAction;
+
+/// Move a collapsed caret past the markers adjacent on its right.
+void _placeCaretAfterMarkers(Editor editor) {
+  final sel = editor.selection;
+  if (sel.anchor != sel.focus) return;
+  final moved = caretAfterMarkers(editor.document, sel.focus);
+  if (moved != sel.focus) {
+    editor.internalFields.selection = Selection(anchor: moved, focus: moved);
+  }
+}
+
+/// The `SET_SELECTION` engine backstop (TS `handleSetSelection`): a span must
+/// keep BOTH endpoints in the SAME selection context (the main tree, OR one
+/// footnote body, OR one header/footer body). A cross-context (or unknown)
+/// span throws in [editorDevMode]; in production it is refused (`true`: keep
+/// the prior in-context selection).
+bool rejectsCrossContextSelection(State state, Selection selection) {
+  final anchorCtx = selectionContextOf(state, selection.anchor.blockId);
+  final focusCtx = selectionContextOf(state, selection.focus.blockId);
+  if (anchorCtx != null && focusCtx != null && anchorCtx == focusCtx) {
+    return false;
+  }
+  if (editorDevMode) {
+    throw StateError(
+      'reduceEditor SET_SELECTION: cross-context selection rejected — anchor '
+      'block "${selection.anchor.blockId}" (context "$anchorCtx") and focus '
+      'block "${selection.focus.blockId}" (context "$focusCtx") are in '
+      'different selection contexts; a span must stay within one context.',
+    );
+  }
+  return true;
+}
+
 bool _isInertAction(EditorAction action) =>
     action is SetContainerWidthAction ||
     action is ApplyForeignChangeAction ||
@@ -3835,6 +4032,10 @@ void reduceEditorInPlace(Editor editor, EditorAction action) {
 void _reduceInPlace(Editor editor, EditorAction action) {
   final fields = editor.internalFields;
   fields.lastDirtyIds = null;
+  // TS `reduceEditor`: markers are not caret stops — every insertion at a
+  // collapsed caret goes after the markers adjacent on its right (inside a
+  // bookmark / comment at its start, outside at its end).
+  if (_insertsAtCaret(action)) _placeCaretAfterMarkers(editor);
 
   final before = editor.snapshot();
   final storedBefore = editor.storedAttrs;
@@ -3871,6 +4072,9 @@ void _reduceInPlace(Editor editor, EditorAction action) {
     );
   } else if (action is SetSelectionAction) {
     editor.history.breakCoalescing();
+    if (rejectsCrossContextSelection(editor.document, action.selection)) {
+      return;
+    }
     fields.selection = action.selection;
     fields.caretPageHint = action.caretPageHint;
     fields.caretAffinity = action.caretAffinity;
@@ -3983,4 +4187,219 @@ void _updateStoredAttrs(
       }
     }
   }
+}
+
+/// TS `handleToggleList` — the Google Docs numbered/bulleted toggle in the
+/// flat list model: OFF only when every eligible target already is a
+/// list-item of the requested type; ON joins an adjacent same-type list
+/// (the BEFORE one first) or allocates a fresh list with its def.
+EditorState _reduceToggleList(EditorState editor, ToggleListAction action,
+    Span span, EditorConfig config, int now) {
+  final document0 = editor.state;
+  bool eligible(Block b) => b.type == 'paragraph' || b.type == 'list-item';
+  final targets = <Block>[];
+  if (span.anchor == span.focus) {
+    final focus = getBlock(document0, span.focus.blockId);
+    if (focus != null && eligible(focus)) targets.add(focus);
+  } else {
+    for (final b in iterateBlocksInSpan(document0, span)) {
+      if (eligible(b)) targets.add(b);
+    }
+  }
+  if (targets.isEmpty) return editor;
+  final defs = getListDefsForDocument(document0);
+  String? typeOfList(String listId) {
+    final def = defs[listId];
+    return def == null ? null : classifyListDef(def);
+  }
+
+  String? listIdOf(Block b) {
+    final v = b.attrs['listId'];
+    return v is String ? v : null;
+  }
+
+  bool isAlreadyThisType(Block b) {
+    if (b.type != 'list-item') return false;
+    final id = listIdOf(b);
+    return id != null && typeOfList(id) == action.listType;
+  }
+
+  final registry = config.componentRegistry ?? createDefaultComponentRegistry();
+  final turningOff = targets.every(isAlreadyThisType);
+  editor.history.beginCoalescedCapture(
+      selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+  var document = document0;
+  final dirty = <BlockId>{};
+  void apply(OperationResult r) {
+    document = r.state;
+    dirty.addAll(r.dirtyIds);
+  }
+
+  if (turningOff) {
+    for (final t in targets) {
+      apply(setBlockType(document, t.id, 'paragraph', registry));
+      apply(mergeBlockAttrs(document, t.id, const {
+        'listId': null,
+        'listLevel': null,
+        'listCounterOverride': null,
+      }));
+    }
+  } else {
+    String? joinId;
+    final first = targets.first;
+    final last = targets.last;
+    final before = first.prevSiblingId == null
+        ? null
+        : getBlock(document0, first.prevSiblingId!);
+    if (before != null && before.type == 'list-item') {
+      final id = listIdOf(before);
+      if (id != null && typeOfList(id) == action.listType) joinId = id;
+    }
+    if (joinId == null) {
+      final after = last.nextSiblingId == null
+          ? null
+          : getBlock(document0, last.nextSiblingId!);
+      if (after != null && after.type == 'list-item') {
+        final id = listIdOf(after);
+        if (id != null && typeOfList(id) == action.listType) joinId = id;
+      }
+    }
+    final listId = joinId ?? newListId();
+    for (final t in targets) {
+      if (t.type != 'list-item') {
+        apply(setBlockType(document, t.id, 'list-item', registry));
+      }
+      apply(mergeBlockAttrs(document, t.id, {'listId': listId}));
+    }
+    if (joinId == null) {
+      apply(setListType(
+          document,
+          listId,
+          action.listType == 'ordered'
+              ? ListType.ordered
+              : ListType.unordered));
+    }
+  }
+  editor.history.commit(selectionAfter: span);
+  if (identical(document, document0)) return editor;
+  return EditorState(
+    state: document,
+    selection: span,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: dirty,
+  );
+}
+
+/// TS object-selection routing (`delete-object-selection.ts`,
+/// `replace-object-with-text.ts`, `move-off-object.ts`, #525 T6): with a
+/// collapsed caret on an atomic-leaf block of the main tree, the text-editing
+/// actions act on the object as a unit. Returns `null` when [action] is not
+/// routed (no object selection, or an action the guard does not own).
+EditorState? _reduceObjectSelection(
+    EditorState editor, EditorAction action, EditorConfig config, int now) {
+  if (action is! DeleteBackwardAction &&
+      action is! DeleteForwardAction &&
+      action is! DeleteWordAction &&
+      action is! InsertTextAction &&
+      action is! SplitNodeAction &&
+      action is! MoveWordAction) {
+    return null;
+  }
+  final objId = objectSelection(editor.state, editor.selection,
+      config.componentRegistry ?? createDefaultComponentRegistry());
+  if (objId == null) return null;
+  final obj = getBlock(editor.state, objId);
+  // Main-tree objects only (`deleteTable` / `removeBlock` are main-tree ops).
+  if (obj == null || obj.parentId == null) return null;
+  final span = editor.selection;
+  // Enter on a selected object does nothing.
+  if (action is SplitNodeAction) return editor;
+  if (action is MoveWordAction) {
+    final moved = moveOffObjectSelection(editor.state, objId,
+        action.direction == 'backward' ? 'backward' : 'forward');
+    if (moved == null) return editor;
+    editor.history.breakCoalescing();
+    return EditorState(
+      state: editor.state,
+      selection: moved,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastChange: editor.lastChange,
+    );
+  }
+  int lengthOf(BlockId id) {
+    final block = getBlock(editor.state, id);
+    final content = block?.inlineContent;
+    return content == null ? 0 : inlineContentLength(content);
+  }
+
+  if (action is InsertTextAction) {
+    if (action.text.isEmpty) return editor;
+    bool isTextLeaf(BlockId? id) =>
+        id != null && getBlock(editor.state, id)?.inlineContent != null;
+    final Position target;
+    if (isTextLeaf(obj.nextSiblingId)) {
+      target = Position(blockId: obj.nextSiblingId!, offset: 0);
+    } else if (isTextLeaf(obj.prevSiblingId)) {
+      target = Position(
+          blockId: obj.prevSiblingId!, offset: lengthOf(obj.prevSiblingId!));
+    } else {
+      return editor;
+    }
+    final attrs = editor.storedAttrs ??
+        getTypingAttrsFor(
+            editor.state, Selection(anchor: target, focus: target), null);
+    editor.history.beginCoalescedCapture(
+        selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+    final result =
+        replaceBlockWithText(editor.state, objId, target, action.text, attrs);
+    if (identical(result.state, editor.state)) return editor;
+    final caret = Position(
+        blockId: target.blockId, offset: target.offset + action.text.length);
+    final selection = Selection(anchor: caret, focus: caret);
+    editor.history.commit(selectionAfter: selection);
+    return EditorState(
+      state: result.state,
+      selection: selection,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastDirtyIds: result.dirtyIds,
+    );
+  }
+  // DELETE_BACKWARD / DELETE_FORWARD / DELETE_WORD: a HARD removal of the
+  // object in both direct and suggesting mode (no whole-block deletion
+  // suggestion exists for an atomic block).
+  editor.history.beginCoalescedCapture(
+      selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+  final next = obj.nextSiblingId;
+  final prev = obj.prevSiblingId;
+  final OperationResult result;
+  final Position caret;
+  if (next != null) {
+    result = deleteTable(editor.state, objId);
+    caret = Position(blockId: next, offset: 0);
+  } else if (prev != null) {
+    result = deleteTable(editor.state, objId);
+    caret = Position(blockId: prev, offset: lengthOf(prev));
+  } else {
+    // A sole object (TS: invariant I's read-model paragraph survives): the
+    // flow keeps a fresh empty paragraph for the caret.
+    final replaced =
+        deleteTableWithReplacement(editor.state, objId, productionAllocator);
+    final paragraphId = replaced.newParagraphId;
+    if (paragraphId == null) return editor;
+    result = replaced.result;
+    caret = Position(blockId: paragraphId, offset: 0);
+  }
+  if (identical(result.state, editor.state)) return editor;
+  final selection = Selection(anchor: caret, focus: caret);
+  editor.history.commit(selectionAfter: selection);
+  return EditorState(
+    state: result.state,
+    selection: selection,
+    history: editor.history,
+    containerWidth: editor.containerWidth,
+    lastDirtyIds: result.dirtyIds,
+  );
 }

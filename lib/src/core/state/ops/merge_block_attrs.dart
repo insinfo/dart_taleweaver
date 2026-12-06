@@ -5,6 +5,7 @@ library;
 
 import '../attrs.dart';
 import '../block_id.dart';
+import '../mark_attrs.dart';
 import '../state.dart';
 
 OperationResult mergeBlockAttrs(
@@ -22,7 +23,9 @@ OperationResult mergeBlockAttrs(
   final merged = mergeAttrs(block.attrs, incoming);
 
   return applyOperation(state, (doc) {
-    if (attrsEqual(block.attrs, merged, customEquals: customEquals)) {
+    final equals = customEquals ??
+        boundAttrEquals(doc, {...block.attrs.keys, ...merged.keys});
+    if (attrsEqual(block.attrs, merged, customEquals: equals)) {
       return;
     }
 

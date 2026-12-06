@@ -10,9 +10,12 @@ import '../footnotes/policy.dart';
 import '../footnotes/types.dart';
 import '../numbering/list_collector.dart';
 import '../numbering/types.dart';
+import '../state/attrs.dart';
 import '../state/block.dart';
 import '../state/block_id.dart';
 import '../state/bookmarks.dart';
+import '../state/break_suggestions.dart';
+import '../state/comments.dart' show commentStartEmbedType, commentEndEmbedType;
 import '../state/inline_content.dart';
 import '../state/list_defs.dart';
 import '../state/ops/insert_cross_reference.dart' hide brokenCrossReferenceText;
@@ -21,6 +24,8 @@ import '../state/outline.dart';
 import '../state/page_field.dart';
 import '../state/state.dart';
 import '../state/suggestions.dart';
+import '../styles/author_color.dart';
+import '../styles/color.dart';
 import '../styles/format_counter.dart';
 import '../styles/property_meta.dart';
 import '../styles/style.dart';
@@ -43,6 +48,10 @@ class RenderOutput {
   final OutlineSignature outlineSignature;
   final SuggestionView suggestionView;
 
+  /// This cycle's list-item numbering (TS `RenderOutput.listCounters`): the
+  /// next incremental cycle diffs against it to re-render renumbered items.
+  final Map<BlockId, CounterValue> listCounters;
+
   const RenderOutput(
     this.root, {
     this.embedContents = const <BlockId, RenderNode>{},
@@ -51,6 +60,7 @@ class RenderOutput {
     this.footnoteNumbers = const <BlockId, FootnoteNumber>{},
     this.outlineSignature = emptyOutlineSignature,
     this.suggestionView = SuggestionView.suggesting,
+    this.listCounters = const <BlockId, CounterValue>{},
   });
 }
 
@@ -81,12 +91,20 @@ class _RenderContext implements RenderContext {
     Map<BlockId, FootnoteNumber>? footnoteNumbersOverride,
     RenderOutput? reusedFootnotes,
   }) {
+    // FN-8: a footnote-free document skips the O(N_blocks) anchor walk and
+    // shares the empty constants (TS `EMPTY_FOOTNOTE_ANCHORS` / `_NUMBERS`),
+    // so consecutive footnote-free cycles hand out the same arrays.
     final anchors = reusedFootnotes?.footnoteAnchors ??
-        List<FootnoteAnchorRef>.unmodifiable(collectFootnoteAnchors(state));
+        (docHasFootnotes(state)
+            ? List<FootnoteAnchorRef>.unmodifiable(
+                collectFootnoteAnchors(state))
+            : emptyFootnoteAnchors);
     final numbers = footnoteNumbersOverride ??
         reusedFootnotes?.footnoteNumbers ??
-        Map<BlockId, FootnoteNumber>.unmodifiable(
-            _computeFootnoteNumbers(state, anchors, pageNumbers));
+        (anchors.isEmpty
+            ? const <BlockId, FootnoteNumber>{}
+            : Map<BlockId, FootnoteNumber>.unmodifiable(
+                _computeFootnoteNumbers(state, anchors, pageNumbers)));
     return _RenderContext._(
       state,
       suggestionView,
@@ -250,6 +268,7 @@ RenderOutput renderState(
     footnoteNumbers: context._footnoteNumbers,
     outlineSignature: outlineSignature,
     suggestionView: suggestionView,
+    listCounters: context._counters,
   );
 }
 
@@ -301,13 +320,47 @@ RenderOutput renderStateIncremental(
 
   final prevByKey = <String, RenderNode>{};
   _indexRenderNodesByKey(prevRoot, prevByKey);
+  // Side-tree bodies are reused from [prev] (TS `render-incremental.ts`) only
+  // when it was built under the same view; a dirty body re-renders reusing
+  // its unchanged children, so its prev trees join the key index too (a
+  // body ROOT never clobbers an in-body occurrence of the same key).
+  final prevBodies =
+      prev != null && prev.suggestionView == suggestionView ? prev : null;
+  if (prevBodies != null) {
+    for (final body in prevBodies.embedContents.values) {
+      _indexBodyRenderNodesByKey(body, prevByKey);
+    }
+    for (final body in prevBodies.templateContents.values) {
+      _indexBodyRenderNodesByKey(body, prevByKey);
+    }
+  }
+  // TOC outline (TS `outlineMightHaveChanged`): reuse the cached signature
+  // unless a dirty block is (now) or was (in prev's outline) a heading, or no
+  // longer resolves. Without a comparable prev signature, recompute.
+  final prevOutline = prevBodies?.outlineSignature;
+  final prevOutlineIds = {
+    for (final e in prevOutline?.signature ?? const <OutlineSigEntry>[])
+      e.blockId
+  };
+  final outlineChanged = prevOutline == null ||
+      dirtyIds.any((id) {
+        if (prevOutlineIds.contains(id)) return true;
+        final block = getBlock(state, id);
+        return block == null || block.type == 'heading';
+      });
+  final outlineSignature = outlineChanged
+      ? computeOutlineSignature(state, suggestionView)
+      : prevOutline;
   final invalidated = _expandInvalidatedBlocks(state, dirtyIds, suggestionView,
+      outlineSignature: outlineSignature,
+      prevOutlineSignature: prevOutline,
+      outlineChanged: outlineChanged,
       context: context,
       prevByKey: prevByKey,
       // Reused anchors (and no override) ⇒ identical numbers ⇒ no call
       // marker can be stale: the renumber diff is skipped.
-      checkFootnoteRenumber:
-          !reuseFootnotes || footnoteNumbersOverride != null);
+      checkFootnoteRenumber: !reuseFootnotes || footnoteNumbersOverride != null,
+      prevListCounters: prev?.listCounters);
 
   final root = _renderTreeBlockIncremental(
     state,
@@ -320,35 +373,55 @@ RenderOutput renderStateIncremental(
     prevByKey,
   );
 
+  // A footnote BODY root bakes its number as a leading marker: invalidate
+  // every body whose number changed (TS adds `anchor.contentBlockId` in the
+  // renumber pass). A dirty root (document-level policy) re-renders them all.
+  if (prevBodies != null) {
+    final rootDirty = dirtyIds.contains(state.rootId);
+    for (final anchor in context._footnoteAnchors) {
+      final id = anchor.contentBlockId;
+      if (rootDirty ||
+          prevBodies.footnoteNumbers[id]?.formatted !=
+              context.footnoteCallNumber(id)) {
+        invalidated.add(id);
+      }
+    }
+  }
+
+  // Embed / template contents: reuse prev's RenderNode unless the body root
+  // is invalidated or the body is new (no prev entry).
+  RenderNode renderBody(BlockId id, Block? Function(State, BlockId) readBlock) {
+    if (prevBodies == null) {
+      return _renderTreeBlock(
+          state, id, registry, context, readBlock, resolvedAttrs);
+    }
+    return _renderTreeBlockIncremental(state, id, registry, context, readBlock,
+        resolvedAttrs, invalidated, prevByKey);
+  }
+
   final embedContents = <BlockId, RenderNode>{};
   for (final id in getEmbedContentIds(state)) {
+    final cached = prevBodies?.embedContents[id];
+    if (cached != null && !invalidated.contains(id)) {
+      embedContents[id] = cached;
+      continue;
+    }
     final block = getEmbedContent(state, id);
     if (block == null) continue;
-    embedContents[id] = _renderTreeBlock(
-      state,
-      id,
-      registry,
-      context,
-      getEmbedContent,
-      resolvedAttrs,
-    );
+    embedContents[id] = renderBody(id, getEmbedContent);
   }
 
   final templateContents = <BlockId, RenderNode>{};
   for (final id in getTemplateContentIds(state)) {
+    final cached = prevBodies?.templateContents[id];
+    if (cached != null && !invalidated.contains(id)) {
+      templateContents[id] = cached;
+      continue;
+    }
     final block = getTemplateContent(state, id);
     if (block == null) continue;
-    templateContents[id] = _renderTreeBlock(
-      state,
-      id,
-      registry,
-      context,
-      getTemplateContent,
-      resolvedAttrs,
-    );
+    templateContents[id] = renderBody(id, getTemplateContent);
   }
-
-  final outlineSignature = computeOutlineSignature(state, suggestionView);
 
   return RenderOutput(
     root,
@@ -358,6 +431,7 @@ RenderOutput renderStateIncremental(
     footnoteNumbers: context._footnoteNumbers,
     outlineSignature: outlineSignature,
     suggestionView: suggestionView,
+    listCounters: context._counters,
   );
 }
 
@@ -406,9 +480,13 @@ Set<BlockId> _expandInvalidatedBlocks(
   State state,
   Set<BlockId> dirtyIds,
   SuggestionView suggestionView, {
+  required OutlineSignature outlineSignature,
+  OutlineSignature? prevOutlineSignature,
+  required bool outlineChanged,
   _RenderContext? context,
   Map<String, RenderNode>? prevByKey,
   bool checkFootnoteRenumber = true,
+  Map<BlockId, CounterValue>? prevListCounters,
 }) {
   final invalidated = <BlockId>{};
 
@@ -435,21 +513,41 @@ Set<BlockId> _expandInvalidatedBlocks(
     }
   }
 
-  var headingDirty = false;
   for (final id in dirtyIds) {
     addWithAncestors(id);
     addDescendants(id);
-    final block = getBlock(state, id);
-    if (block == null || block.type == 'heading') {
-      headingDirty = true;
+  }
+
+  // TOC outline invalidation (TS `render-incremental.ts`): a TOC derives its
+  // entries from headings it does not own, so when the outline actually
+  // changed (not merely a format-only heading edit) every TOC re-derives.
+  if (outlineChanged &&
+      outlineSignature.tocAnchorIds.isNotEmpty &&
+      (prevOutlineSignature == null ||
+          !outlineSignaturesEqual(outlineSignature, prevOutlineSignature))) {
+    for (final tocId in outlineSignature.tocAnchorIds) {
+      addWithAncestors(tocId);
     }
   }
 
-  // If any heading was touched (or deleted), invalidate all TOC anchor blocks.
-  if (headingDirty) {
-    final sig = computeOutlineSignature(state, suggestionView);
-    for (final tocId in sig.tocAnchorIds) {
-      addWithAncestors(tocId);
+  // List renumber diff (TS `listCounterRenumberedBlocks`): an edit that
+  // shifts a FOLLOWING item's number (insert / delete / reorder / restart)
+  // leaves that item out of dirtyIds, so it would be reused with a stale
+  // marker. Diff this cycle's counters against the previous cycle's. Runs
+  // before the cross-reference expansion so a number-mode field whose target
+  // renumbered re-renders too.
+  if (context != null && prevListCounters != null) {
+    final now = context._counters;
+    for (final e in now.entries) {
+      final p = prevListCounters[e.key];
+      if (p == null ||
+          p.value != e.value.value ||
+          p.formatted != e.value.formatted) {
+        addWithAncestors(e.key);
+      }
+    }
+    for (final id in prevListCounters.keys) {
+      if (!now.containsKey(id)) addWithAncestors(id);
     }
   }
 
@@ -460,6 +558,39 @@ Set<BlockId> _expandInvalidatedBlocks(
       final hosts = xrefIndex[id];
       if (hosts == null) continue;
       for (final host in hosts) {
+        addWithAncestors(host);
+      }
+    }
+  }
+
+  // A bookmark's PAIRING changes when a block holding one of its markers is
+  // edited or moved (e.g. its end moved before its start breaks it): every
+  // field naming that bookmark is stale although neither the host nor a
+  // covered block need be dirty (TS `updateCrossReferenceIndex` stale hosts).
+  // Without a previous document, a dirty block that no longer resolves (a
+  // removal) may have carried a marker: conservatively refresh every field.
+  final bookmarkHosts = buildBookmarkCrossReferenceIndex(state).hosts;
+  if (bookmarkHosts.isNotEmpty) {
+    final stale = <String>{};
+    var refreshAll = false;
+    for (final id in dirtyIds) {
+      if (resolveBlock(state, id) == null) refreshAll = true;
+    }
+    for (final id in List<BlockId>.of(invalidated)) {
+      final content = resolveBlock(state, id)?.block.inlineContent;
+      if (content == null) continue;
+      for (final item in content.items) {
+        if (item is EmbedItem &&
+            (item.embedType == bookmarkStartEmbedType ||
+                item.embedType == bookmarkEndEmbedType)) {
+          final bid = item.properties['bookmarkId'];
+          if (bid is String) stale.add(bid);
+        }
+      }
+    }
+    for (final e in bookmarkHosts.entries) {
+      if (!refreshAll && !stale.contains(e.key)) continue;
+      for (final host in e.value) {
         addWithAncestors(host);
       }
     }
@@ -523,6 +654,18 @@ String? _cachedFootnoteMarkerText(RenderNode host, FootnoteAnchorRef anchor) {
     if (found != null) return found;
   }
   return null;
+}
+
+/// Index a prev side-tree body: its ROOT only fills an absent key (it must
+/// not clobber an in-body occurrence indexed from another tree), its
+/// descendants always overwrite (TS `indexRenderNodesByKey`).
+void _indexBodyRenderNodesByKey(RenderNode body, Map<String, RenderNode> out) {
+  out.putIfAbsent(body.key, () => body);
+  if (body is ElementBox) {
+    for (final child in body.children) {
+      _indexRenderNodesByKey(child, out);
+    }
+  }
 }
 
 void _indexRenderNodesByKey(RenderNode node, Map<String, RenderNode> out) {
@@ -636,7 +779,8 @@ RenderNode _renderTreeBlockImpl(
     for (var index = 0; index < block.inlineContent!.items.length; index++) {
       final item = block.inlineContent!.items[index];
       if (!itemVisibleInView(item, context.suggestionView)) continue;
-      final itemStyle = attrs.applyAll(item.attrs);
+      final itemStyle = _resolveSuggestionStyle(item.attrs,
+          attrs.applyAll(item.attrs), state, attrs, context.suggestionView);
       if (item is TextItem) {
         final rawLink = item.attrs['link'];
         final marks = _collectMarkDom(item.attrs, attrs);
@@ -671,6 +815,13 @@ RenderNode _renderTreeBlockImpl(
         // bare multi-character TextBox — see [buildCrossReferenceAtom].
         children.add(context.crossReferenceAtom(
             '${block.id.value}/inline/$index', itemStyle, item));
+      } else if (item is EmbedItem &&
+          (item.embedType == commentStartEmbedType ||
+              item.embedType == commentEndEmbedType)) {
+        // A comment-range marker is a ZERO-WIDTH inline-block atom: one IFC
+        // token (its 1-unit state offset), no glyph (TS `expandInlineItems`).
+        children.add(buildCommentMarkerAtom('${block.id.value}/inline/$index',
+            itemStyle, LayoutBoxMetadata(embedType: item.embedType)));
       } else if (item is EmbedItem && item.embedType == pageFieldEmbedType) {
         // A page-number / page-count field is ONE inline-block atom (one IFC
         // token = one cursor stop), like the cross-reference — never a bare
@@ -716,6 +867,49 @@ RenderNode _renderTreeBlockImpl(
         children);
   } else {
     throw StateError('render: unsupported component definition');
+  }
+
+  // The list marker's character style comes from the ¶'s `markAttrs` (Word
+  // formats the number with the paragraph mark's rPr — TS `withMarkerStyle`).
+  final markAttrs = block.markAttrs;
+  if (rendered is ElementBox &&
+      markAttrs != null &&
+      markAttrs.isNotEmpty &&
+      rendered.metadata?.list != null) {
+    final list = rendered.metadata!.list!;
+    rendered = ElementBox(
+      key: rendered.key,
+      style: rendered.style,
+      children: rendered.children,
+      computedStyle: rendered.computedStyle,
+      metadata: rendered.metadata!.withList(ListMetadata(
+        level: list.level,
+        listId: list.listId,
+        ordered: list.ordered,
+        markerStyle: attrs.applyAll(
+            markAttrs, CascadeContext(parentStyle: rendered.style)),
+      )),
+    );
+  }
+
+  // A tracked ¶ rides on the text block's own box as `endMark` metadata (no
+  // IFC token, no offset) — only in the literal "suggesting" view (TS
+  // `withBoundaryMetadata`).
+  if (rendered is ElementBox &&
+      context.suggestionView == SuggestionView.suggesting &&
+      definition is LeafComponentDefinition &&
+      definition.leafShape != 'atomic') {
+    final endMark = _boundaryMarkMetadata(state, block.id);
+    if (endMark != null) {
+      rendered = ElementBox(
+        key: rendered.key,
+        style: rendered.style,
+        children: rendered.children,
+        computedStyle: rendered.computedStyle,
+        metadata: (rendered.metadata ?? const LayoutBoxMetadata())
+            .withEndMark(endMark),
+      );
+    }
   }
 
   // Synthesize live TOC entries for table-of-contents blocks.
@@ -833,7 +1027,10 @@ extension on _RenderContext {
     final bookmarkId = rawBookmarkId is String ? rawBookmarkId : null;
     final legacyTarget = rawTargetId is String ? BlockId(rawTargetId) : null;
     final range = bookmarkId == null ? null : _bookmarks[bookmarkId];
-    final targetId = range?.start.blockId ?? legacyTarget;
+    // TS: a field targets a bookmark — once the bookmark is gone the
+    // reference is broken. The legacy `targetId` is honoured only for a
+    // field that carries no `bookmarkId` (a pre-bookmark field).
+    final targetId = bookmarkId != null ? range?.start.blockId : legacyTarget;
 
     String resolve(String refMode, [String numberStyle = 'decimal']) {
       if (targetId == null) return brokenCrossReferenceText;
@@ -842,7 +1039,7 @@ extension on _RenderContext {
         _counters,
         CrossReferenceProps(
           bookmarkId: bookmarkId,
-          targetId: legacyTarget,
+          targetId: bookmarkId == null ? legacyTarget : null,
           range: range,
           refMode: refMode,
           numberStyle: numberStyle,
@@ -885,4 +1082,85 @@ extension on _RenderContext {
       ),
     );
   }
+}
+
+/// Change-tracking: the final style of a text run (or visible embed) carrying
+/// suggestion tags (TS `resolveSuggestionStyle`, `render-core.ts`). A run with
+/// no suggestion dimension returns [baseStyle] unchanged. Otherwise:
+/// insertion → author color + underline; deletion → author color +
+/// lineThrough; formatting → the pending proposals composited over the live
+/// attrs plus the newest author's color + underline indicator. Preview views
+/// drop the decoration; `finalView` applies the proposals for real.
+Style _resolveSuggestionStyle(
+  ReadonlyAttrs attrs,
+  Style baseStyle,
+  State state,
+  AttrRegistry registry,
+  SuggestionView view,
+) {
+  final insertionId = attrs[insertionSuggestionAttr];
+  final deletionId = attrs[deletionSuggestionAttr];
+  SuggestionRecord? read(SuggestionId id) =>
+      readSuggestionRecord(state.doc, id);
+  final pending = pendingFormattingSuggestions(attrs, read);
+  if (insertionId is! String && deletionId is! String && pending.isEmpty) {
+    return baseStyle;
+  }
+
+  Style composite() {
+    if (pending.isEmpty) return baseStyle;
+    final byId = {for (final p in pending) p.record.id: p.record};
+    final finalAttrs = resolveFormattingSuggestionTags(
+        attrs, (_) => 'accept', (id) => byId[id]);
+    return registry.applyAll(finalAttrs);
+  }
+
+  if (view != SuggestionView.suggesting) {
+    return view == SuggestionView.finalView ? composite() : baseStyle;
+  }
+
+  // Author tint preference: insertion → deletion → newest formatting.
+  Color? authorColor;
+  for (final id in [insertionId, deletionId]) {
+    if (id is! String) continue;
+    final record = read(SuggestionId(id));
+    if (record != null) {
+      authorColor = authorColorOf(record.author);
+      break;
+    }
+  }
+  if (authorColor == null && pending.isNotEmpty) {
+    authorColor = authorColorOf(pending.last.record.author);
+  }
+  final wantUnderline = insertionId is String || pending.isNotEmpty;
+  final wantLineThrough = deletionId is String;
+  return composite().overlay(Style(
+    color: authorColor,
+    underline: wantUnderline ? true : null,
+    lineThrough: wantLineThrough ? true : null,
+  ));
+}
+
+/// The tracked ¶ metadata of text block [blockId] — kind, the author color of
+/// its first suggestion (null when that record is gone) and its suggestion ids
+/// — or null when it has no live tracked ¶ (TS `markMetadata(endMarkOf(...))`).
+BoundaryMarkMetadata? _boundaryMarkMetadata(State state, BlockId blockId) {
+  final mark = endMarkOf(state, blockId);
+  if (mark == null) return null;
+  final first = mark.suggestionIds.isEmpty ? null : mark.suggestionIds.first;
+  final record = first == null ? null : readSuggestionRecord(state.doc, first);
+  return BoundaryMarkMetadata(
+    kind: switch (mark.kind) {
+      BoundaryMarkKind.split => 'split',
+      BoundaryMarkKind.join => 'join',
+      BoundaryMarkKind.splitAndJoin => 'split+join',
+      BoundaryMarkKind.sectionJoin => 'section-join',
+      BoundaryMarkKind.sectionInsert => 'section-insert',
+      BoundaryMarkKind.sectionInsertAndSectionJoin =>
+        'section-insert+section-join',
+    },
+    color: record == null ? null : authorColorOf(record.author),
+    suggestionIds:
+        List<String>.unmodifiable(mark.suggestionIds.map((id) => id.value)),
+  );
 }

@@ -532,7 +532,7 @@ void main() {
       );
 
       final html = encodeHtml(state);
-      expect(html, contains('<a id="bm-intro">Introduction</a>'));
+      expect(html, contains('<a id="bm-intro"></a>Introduction'));
       expect(html, contains('<a href="#bm-intro">Introduction</a>'));
       expect(html, contains('<a href="#xr-1">Introduction</a>'));
       expect(

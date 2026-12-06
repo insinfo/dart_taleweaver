@@ -2,22 +2,36 @@ library;
 
 import '../styles/computed_style.dart';
 import '../styles/length.dart';
+import '../styles/physical_sides.dart';
 import '../styles/property_meta.dart';
+import '../styles/style.dart';
+import '../styles/writing_mode.dart';
+
+/// Formats a CSS number the way JS `String(n)` does: integral values carry no
+/// fractional part (`20`, not the Dart VM's `20.0`), so the emitted
+/// declarations are identical on the VM and in the browser.
+String _num(num value) {
+  if (value is double && value.isFinite && value == value.truncateToDouble()) {
+    return value.toInt().toString();
+  }
+  return value.toString();
+}
 
 String _length(dynamic value) {
-  if (value is num) return '${value}px';
+  if (value is num) return '${_num(value)}px';
   return switch (value) {
-    PxLength(:final value) => '${value}px',
-    PercentLength(:final value) => '${value}%',
-    ComputedPxLength(:final value) => '${value}px',
-    ComputedPercentLength(:final value) => '${value}%',
+    PxLength(:final value) => '${_num(value)}px',
+    PercentLength(:final value) => '${_num(value)}%',
+    ComputedPxLength(:final value) => '${_num(value)}px',
+    ComputedPercentLength(:final value) => '${_num(value)}%',
     _ => 'auto',
   };
 }
 
 String _lengthOrAuto(dynamic value) {
-  if (value is AutoLength || value is ComputedAutoLength || value == 'auto')
+  if (value is AutoLength || value is ComputedAutoLength || value == 'auto') {
     return 'auto';
+  }
   if (value is LengthValue) return _length(value.value);
   if (value is ComputedLengthValue) return _length(value.value);
   return _length(value);
@@ -28,18 +42,58 @@ String _lengthOrAuto(dynamic value) {
 /// `none`, `normal`, intrinsic sizing keywords) for parity with the source.
 String _cssValue(dynamic value) {
   if (value is String) return value;
-  if (value is num) return '$value';
+  if (value is num) return _num(value);
   if (value is LengthOrAuto || value is ComputedLengthOrAuto) {
     return _lengthOrAuto(value);
   }
   return _length(value);
 }
 
-String _border(double width, dynamic style, String color) =>
-    '${width}px ${style.value} $color';
+/// `ListStyleType` has no value equality (the custom `{content}` form wraps a
+/// fresh map), so compare by keyword / marker content as the TS
+/// `listStyleTypeEquals` does.
+bool _listStyleTypeEquals(ListStyleType a, ListStyleType b) {
+  final av = a.value;
+  final bv = b.value;
+  if (av is String || bv is String) return av == bv;
+  return (av as Map)['content'] == (bv as Map)['content'];
+}
 
-String computedStyleToInlineStyle(ComputedStyle style) {
-  final initial = initialComputedStyle;
+/// Renders a `ListStyleType` as a CSS `list-style-type` value. The keyword
+/// forms are already valid CSS keywords. The custom `{content}` form maps to a
+/// CSS `<string>` (CSS Lists 3), escaped for a CSS string token so a `"`, `\`
+/// or newline in the marker cannot break out of the quoted value. All three
+/// CSS newline characters (LF/CR/FF) are escaped: CSS Syntax §3.3
+/// input-preprocessing folds CR and FF to LF.
+String _listStyleTypeToCss(ListStyleType type) {
+  final value = type.value;
+  if (value is String) return value;
+  final content = (value as Map)['content'] as String;
+  final escaped = content
+      .replaceAll('\\', '\\\\')
+      .replaceAll('"', '\\"')
+      .replaceAll(RegExp('[\n\r\f]'), '\\A ');
+  return '"$escaped"';
+}
+
+class _SideContext implements LogicalSideContext {
+  @override
+  final WritingMode writingMode;
+  @override
+  final Direction direction;
+  const _SideContext(this.writingMode, this.direction);
+}
+
+/// Maps a node's cascaded [ComputedStyle] to an inline `style=""` declaration
+/// string, emitting ONLY non-default props (compared against [base], default
+/// [initialComputedStyle] — e.g. a generated child's own character props over
+/// its block's). Logical box-model sides map to physical CSS sides via
+/// [resolveLogicalSides] so RTL / vertical-writing-mode documents render
+/// correctly when the browser flows them.
+///
+/// Port of `computedStyleToInlineStyle` (`dom-view/computed-style-to-css.ts`).
+String computedStyleToInlineStyle(ComputedStyle style, [ComputedStyle? base]) {
+  final initial = base ?? initialComputedStyle;
   final output = <String>[];
   void add(String property, String value) => output.add('$property: $value');
   if (style.display != initial.display) add('display', style.display.value);
@@ -68,8 +122,9 @@ String computedStyleToInlineStyle(ComputedStyle style) {
     add('font-family', style.fontFamily);
   if (style.fontSize != initial.fontSize)
     add('font-size', _length(style.fontSize));
-  if (style.fontWeight != initial.fontWeight)
+  if (style.fontWeight.value != initial.fontWeight.value) {
     add('font-weight', '${style.fontWeight.value}');
+  }
   if (style.fontStyle != initial.fontStyle)
     add('font-style', style.fontStyle.value);
   if (style.lineHeight != initial.lineHeight)
@@ -87,10 +142,12 @@ String computedStyleToInlineStyle(ComputedStyle style) {
   if (style.hyphens != initial.hyphens) add('hyphens', style.hyphens.value);
   if (style.overflowWrap != initial.overflowWrap)
     add('overflow-wrap', style.overflowWrap.value);
-  if (style.letterSpacing != initial.letterSpacing)
+  if (style.letterSpacing != 'normal') {
     add('letter-spacing', _cssValue(style.letterSpacing));
-  if (style.wordSpacing != initial.wordSpacing)
+  }
+  if (style.wordSpacing != 'normal') {
     add('word-spacing', _cssValue(style.wordSpacing));
+  }
   if (style.textTransform != initial.textTransform)
     add('text-transform', style.textTransform.value);
   if (style.fontFeatureSettings.isNotEmpty &&
@@ -106,53 +163,83 @@ String computedStyleToInlineStyle(ComputedStyle style) {
     add('text-decoration-line',
         decorations.isEmpty ? 'none' : decorations.join(' '));
   }
-  if (style.marginBlockStart != initial.marginBlockStart)
-    add('margin-block-start', _lengthOrAuto(style.marginBlockStart));
-  if (style.marginBlockEnd != initial.marginBlockEnd)
-    add('margin-block-end', _lengthOrAuto(style.marginBlockEnd));
-  if (style.marginInlineStart != initial.marginInlineStart)
-    add('margin-inline-start', _lengthOrAuto(style.marginInlineStart));
-  if (style.marginInlineEnd != initial.marginInlineEnd)
-    add('margin-inline-end', _lengthOrAuto(style.marginInlineEnd));
-  if (style.paddingBlockStart != initial.paddingBlockStart)
-    add('padding-block-start', _length(style.paddingBlockStart));
-  if (style.paddingBlockEnd != initial.paddingBlockEnd)
-    add('padding-block-end', _length(style.paddingBlockEnd));
-  if (style.paddingInlineStart != initial.paddingInlineStart)
-    add('padding-inline-start', _length(style.paddingInlineStart));
-  if (style.paddingInlineEnd != initial.paddingInlineEnd)
-    add('padding-inline-end', _length(style.paddingInlineEnd));
-  if (style.borderBlockStartWidth != initial.borderBlockStartWidth ||
-      style.borderBlockStartStyle != initial.borderBlockStartStyle ||
-      style.borderBlockStartColor != initial.borderBlockStartColor) {
-    add(
-        'border-block-start',
-        _border(style.borderBlockStartWidth, style.borderBlockStartStyle,
-            style.borderBlockStartColor));
+  // List numbering format, emitted on the (cascaded) list-item box so its
+  // <li> keeps the document's format instead of the <ol>/<ul> defaults.
+  if (!_listStyleTypeEquals(style.listStyleType, initial.listStyleType)) {
+    add('list-style-type', _listStyleTypeToCss(style.listStyleType));
   }
-  if (style.borderBlockEndWidth != initial.borderBlockEndWidth ||
-      style.borderBlockEndStyle != initial.borderBlockEndStyle ||
-      style.borderBlockEndColor != initial.borderBlockEndColor) {
-    add(
-        'border-block-end',
-        _border(style.borderBlockEndWidth, style.borderBlockEndStyle,
-            style.borderBlockEndColor));
+
+  // Logical box-model → physical sides.
+  final sides =
+      resolveLogicalSides(_SideContext(style.writingMode, style.direction));
+  final margins = <(ComputedLengthOrAuto, ComputedLengthOrAuto, PhysicalSide)>[
+    (style.marginBlockStart, initial.marginBlockStart, sides.blockStart),
+    (style.marginBlockEnd, initial.marginBlockEnd, sides.blockEnd),
+    (style.marginInlineStart, initial.marginInlineStart, sides.inlineStart),
+    (style.marginInlineEnd, initial.marginInlineEnd, sides.inlineEnd),
+  ];
+  for (final (value, init, side) in margins) {
+    if (value != init) add('margin-${side.name}', _lengthOrAuto(value));
   }
-  if (style.borderInlineStartWidth != initial.borderInlineStartWidth ||
-      style.borderInlineStartStyle != initial.borderInlineStartStyle ||
-      style.borderInlineStartColor != initial.borderInlineStartColor) {
-    add(
-        'border-inline-start',
-        _border(style.borderInlineStartWidth, style.borderInlineStartStyle,
-            style.borderInlineStartColor));
+  final paddings = <(ComputedLength, ComputedLength, PhysicalSide)>[
+    (style.paddingBlockStart, initial.paddingBlockStart, sides.blockStart),
+    (style.paddingBlockEnd, initial.paddingBlockEnd, sides.blockEnd),
+    (style.paddingInlineStart, initial.paddingInlineStart, sides.inlineStart),
+    (style.paddingInlineEnd, initial.paddingInlineEnd, sides.inlineEnd),
+  ];
+  for (final (value, init, side) in paddings) {
+    if (value != init) add('padding-${side.name}', _length(value));
   }
-  if (style.borderInlineEndWidth != initial.borderInlineEndWidth ||
-      style.borderInlineEndStyle != initial.borderInlineEndStyle ||
-      style.borderInlineEndColor != initial.borderInlineEndColor) {
-    add(
-        'border-inline-end',
-        _border(style.borderInlineEndWidth, style.borderInlineEndStyle,
-            style.borderInlineEndColor));
+  final borders = <(
+    double,
+    BorderStyle,
+    String,
+    double,
+    BorderStyle,
+    String,
+    PhysicalSide
+  )>[
+    (
+      style.borderBlockStartWidth,
+      style.borderBlockStartStyle,
+      style.borderBlockStartColor,
+      initial.borderBlockStartWidth,
+      initial.borderBlockStartStyle,
+      initial.borderBlockStartColor,
+      sides.blockStart
+    ),
+    (
+      style.borderBlockEndWidth,
+      style.borderBlockEndStyle,
+      style.borderBlockEndColor,
+      initial.borderBlockEndWidth,
+      initial.borderBlockEndStyle,
+      initial.borderBlockEndColor,
+      sides.blockEnd
+    ),
+    (
+      style.borderInlineStartWidth,
+      style.borderInlineStartStyle,
+      style.borderInlineStartColor,
+      initial.borderInlineStartWidth,
+      initial.borderInlineStartStyle,
+      initial.borderInlineStartColor,
+      sides.inlineStart
+    ),
+    (
+      style.borderInlineEndWidth,
+      style.borderInlineEndStyle,
+      style.borderInlineEndColor,
+      initial.borderInlineEndWidth,
+      initial.borderInlineEndStyle,
+      initial.borderInlineEndColor,
+      sides.inlineEnd
+    ),
+  ];
+  for (final (w, st, co, iw, ist, ico, side) in borders) {
+    if (w != iw) add('border-${side.name}-width', '${_num(w)}px');
+    if (st != ist) add('border-${side.name}-style', st.value);
+    if (co != ico) add('border-${side.name}-color', co);
   }
   if (style.float != initial.float) add('float', style.float.value);
   if (style.clear != initial.clear) add('clear', style.clear.value);
@@ -169,8 +256,8 @@ String computedStyleToInlineStyle(ComputedStyle style) {
     add('break-after', style.breakAfter.value);
   if (style.breakInside != initial.breakInside)
     add('break-inside', style.breakInside.value);
-  if (style.widows != initial.widows) add('widows', '${style.widows}');
-  if (style.orphans != initial.orphans) add('orphans', '${style.orphans}');
+  if (style.widows != initial.widows) add('widows', _num(style.widows));
+  if (style.orphans != initial.orphans) add('orphans', _num(style.orphans));
   if (style.position != initial.position) add('position', style.position.value);
   if (style.insetBlockStart != initial.insetBlockStart)
     add('inset-block-start', _cssValue(style.insetBlockStart));
@@ -181,6 +268,6 @@ String computedStyleToInlineStyle(ComputedStyle style) {
   if (style.insetInlineEnd != initial.insetInlineEnd)
     add('inset-inline-end', _cssValue(style.insetInlineEnd));
   if (style.zIndex != initial.zIndex) add('z-index', _cssValue(style.zIndex));
-  if (style.opacity != initial.opacity) add('opacity', '${style.opacity}');
+  if (style.opacity != initial.opacity) add('opacity', _num(style.opacity));
   return output.join('; ');
 }

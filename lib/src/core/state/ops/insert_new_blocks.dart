@@ -6,6 +6,7 @@ library;
 import '../attrs.dart';
 import '../block_id.dart';
 import '../block_schema.dart';
+import '../id_collision_check.dart';
 import '../inline_content.dart';
 import '../state.dart';
 import '../tw_doc.dart';
@@ -34,6 +35,7 @@ class NewBlockSpec {
 
 void insertNewBlocksInTx(TwDoc doc, List<NewBlockSpec> specs) {
   for (final s in specs) {
+    assertNoIdCollision(doc, s.id, 'insertNewBlocks');
     final map = <String, dynamic>{
       BlockFields.type: s.type,
       BlockFields.attrs: Map<String, dynamic>.of(s.attrs),

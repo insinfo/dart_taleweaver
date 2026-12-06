@@ -127,14 +127,16 @@ ReparentPlan planReparentChildren(
     throw StateError('reparentChildren: newParent "$newParentId" not found');
   }
   if (newParent.inlineContent != null) {
-    throw StateError('reparentChildren: newParent is a leaf, not container');
+    throw StateError('reparentChildren: newParent "$newParentId" is a leaf '
+        'block, not a container');
   }
 
   final first = blockIds.first;
   final firstBlock = getBlock(state, first)!;
   final sourceParentId = firstBlock.parentId;
   if (sourceParentId == null) {
-    throw StateError('reparentChildren: root has no parent');
+    throw StateError('reparentChildren: block "$first" has no parent '
+        '(cannot reparent the document root)');
   }
 
   for (int i = 0; i < blockIds.length - 1; i++) {
@@ -142,7 +144,9 @@ ReparentPlan planReparentChildren(
     final nxt = blockIds[i + 1];
     final curBlock = getBlock(state, cur)!;
     if (curBlock.nextSiblingId != nxt) {
-      throw StateError('reparentChildren: blockIds must be contiguous');
+      throw StateError(
+          'reparentChildren: blockIds must be a contiguous sibling run '
+          '(block "$nxt" is not the next sibling of "$cur")');
     }
   }
 
@@ -150,20 +154,24 @@ ReparentPlan planReparentChildren(
   final movedSet = blockIds.toSet();
   for (final ancestorId in newParentChain.map((b) => b.id)) {
     if (movedSet.contains(ancestorId)) {
-      throw StateError('reparentChildren: cycle');
+      throw StateError(
+          'reparentChildren: cannot reparent a block under its own descendant');
     }
   }
 
   if (beforeSiblingId != null) {
     if (movedSet.contains(beforeSiblingId)) {
-      throw StateError('reparentChildren: beforeSiblingId is in moved');
+      throw StateError(
+          'reparentChildren: beforeSiblingId cannot be one of the moved blocks');
     }
     final beforeSibling = getBlock(state, beforeSiblingId);
     if (beforeSibling == null) {
-      throw StateError('beforeSiblingId not found');
+      throw StateError(
+          'reparentChildren: beforeSiblingId "$beforeSiblingId" not found');
     }
     if (beforeSibling.parentId != newParentId) {
-      throw StateError('beforeSiblingId not child of newParent');
+      throw StateError('reparentChildren: beforeSiblingId "$beforeSiblingId" '
+          'is not a child of newParent "$newParentId"');
     }
   }
 
@@ -189,6 +197,9 @@ ReparentPlan planReparentChildren(
 }
 
 void reparentChildrenInTx(TwDoc doc, ReparentPlan plan) {
+  if (!doc.inTransaction) {
+    throw StateError('reparentChildren: must be called inside Y.Doc.transact');
+  }
   for (final w in plan.writes) {
     final map = doc.getBlockMap(w.blockId.value);
     if (map != null) {

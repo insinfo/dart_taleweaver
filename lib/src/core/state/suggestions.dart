@@ -55,7 +55,9 @@ int _lastSuggestionOrder = 0;
 
 /// Next strictly increasing suggestion mint sequence number.
 int nextSuggestionOrder() {
-  _lastSuggestionOrder += 1;
+  // Saturates at the largest safe integer (only reachable via a peer-written
+  // maximal order); ties there fall back to `createdAt`, then id.
+  if (_lastSuggestionOrder < 9007199254740991) _lastSuggestionOrder += 1;
   return _lastSuggestionOrder;
 }
 
@@ -67,7 +69,8 @@ void observeSuggestionOrder(int order) {
 }
 
 /// True iff [value] is a valid non-negative integer suggestion order.
-bool isValidSuggestionOrder(dynamic value) => value is int && value >= 0;
+bool isValidSuggestionOrder(dynamic value) =>
+    value is int && value >= 0 && value <= 9007199254740991; // safe integer
 
 /// Deterministic (`order`, `createdAt`, `id`) comparison for suggestions.
 int compareSuggestionOrder(SuggestionRecord a, SuggestionRecord b) {

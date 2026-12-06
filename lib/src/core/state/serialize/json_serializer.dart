@@ -3,6 +3,8 @@
 /// Port of `serialize/json-serializer.ts`.
 library;
 
+import '../../styles/format_counter.dart' show isCounterStyle;
+import '../upgrade.dart' as upgrade show normalizeLegacyAttrs;
 import 'dart:convert';
 
 import '../attrs.dart';
@@ -454,18 +456,24 @@ InlineItem _decodeInlineItem(dynamic raw) {
   if (map['text'] is String) {
     return TextItem(
       text: map['text'] as String,
-      attrs: _decodeAttrs(map['attrs']),
+      attrs: _decodeInlineAttrs(map['attrs']),
     );
   }
   if (map['embed'] is String) {
     return EmbedItem(
       embedType: map['embed'] as String,
-      attrs: _decodeAttrs(map['attrs']),
+      attrs: _decodeInlineAttrs(map['attrs']),
       properties: _decodeProps(map['props']),
     );
   }
   throw MalformedDocumentError(jsonFormat);
 }
+
+/// Inline-run attrs: the same normalization as `upgradeDocument` (stored
+/// `null` values are dropped and a legacy single `formattingSuggestionId`
+/// becomes its per-suggestion tag) — upstream `decodeInlineAttrs`.
+ReadonlyAttrs _decodeInlineAttrs(dynamic raw) =>
+    upgrade.normalizeLegacyAttrs(_decodeAttrs(raw));
 
 ReadonlyAttrs _decodeAttrs(dynamic raw) {
   if (raw == null) return const {};
@@ -502,9 +510,9 @@ ListLevelConfig _decodeListLevel(dynamic raw) {
   if (!_isRecord(raw)) throw MalformedDocumentError(jsonFormat);
   final map = raw as Map<String, dynamic>;
   final style = map['style'];
-  if (style is! String)
-    throw MalformedDocumentError(
-        jsonFormat); // Simple check, real impl could validate format-counter
+  if (style is! String || !isCounterStyle(style)) {
+    throw MalformedDocumentError(jsonFormat);
+  }
   final start = map['start'];
   if (start is! num) throw MalformedDocumentError(jsonFormat);
   final restart = map['restart'];
@@ -576,6 +584,10 @@ List<SuggestionRecord>? _decodeSuggestions(dynamic raw) {
       throw MalformedDocumentError(jsonFormat);
     if (recMap['author'] is! String) throw MalformedDocumentError(jsonFormat);
     if (recMap['createdAt'] is! num) throw MalformedDocumentError(jsonFormat);
+    if (recMap.containsKey('order') &&
+        !isValidSuggestionOrder(recMap['order'])) {
+      throw MalformedDocumentError(jsonFormat);
+    }
 
     out.add(SuggestionRecord(
       id: SuggestionId(entry.key),

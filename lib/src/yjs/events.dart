@@ -1,6 +1,7 @@
 library;
 
 import 'doc.dart';
+import 'renderer.dart';
 import 'types.dart';
 
 class YKeyChange {
@@ -59,6 +60,19 @@ class YEvent {
   }) : _currentTarget = currentTarget;
 
   YType get currentTarget => _currentTarget ?? target;
+
+  /// Yjs `event.getDelta({ renderer })`: the change of this event's
+  /// transaction on [target], rendered with [renderer] (default: the
+  /// target's active renderer, see [YType.useRenderer]). Without any
+  /// renderer this is [delta] (sequence types) or the rendered attribute
+  /// change (maps). Returns an empty delta when nothing changed.
+  Object getDelta({YAbstractRenderer? renderer}) {
+    final r = renderer ?? target.renderer;
+    final tr = transaction;
+    if (tr == null || (r == null && target is! YMap)) return delta;
+    return target.renderTransactionChange(tr, r) ??
+        (target is YMap ? const <String, Map<String, dynamic>>{} : const []);
+  }
 
   YEventChanges get changes => YEventChanges(
         added: added,

@@ -3,6 +3,17 @@ library;
 import '../editor/editor_action.dart';
 import '../state/block_position.dart';
 
+/// The DOM-free projection of a `beforeinput` `InputEvent` plus the TS
+/// `MapBeforeInputCtx`.
+///
+/// - [data] is `InputEvent.data`.
+/// - [dataTransferText] is `dataTransfer.getData('text/plain')` (null when the
+///   event has no `dataTransfer`).
+/// - [selection] is the controller's live selection (`ctx.selection`); only
+///   `deleteByCut` / `deleteByDrag` consume it.
+/// - [targetRanges] is `getTargetRanges()` already mapped through
+///   `ctx.domToPosition` (a range whose ends cannot be mapped must be
+///   omitted by the host).
 class DigitalInputEvent {
   final String inputType;
   final String? data;
@@ -21,27 +32,55 @@ class DigitalInputEvent {
       this.targetRanges = const []});
 }
 
+/// The first target range (TS `targetRangeSpan`), or null when absent. Like
+/// the TS mapper this never falls back to the live selection: word / line
+/// deletes then use their caret-relative fallback action instead.
 Selection? _effectiveSelection(DigitalInputEvent event) =>
-    event.selection ??
-    (event.targetRanges.isEmpty ? null : event.targetRanges.first);
+    event.targetRanges.isEmpty ? null : event.targetRanges.first;
+
+/// Text inserted via `dataTransfer` when `data` is null (Safari dictation /
+/// replacement). An empty payload counts as absent.
+String? _insertedTextFallback(DigitalInputEvent event) {
+  final text = event.dataTransferText;
+  return text == null || text.isEmpty ? null : text;
+}
+
+/// For `insertReplacementText`, the controller needs both the delete
+/// (returned by [mapBeforeInput]) and the replacement insert: this exposes the
+/// replacement text so the follow-on `INSERT_TEXT` can be dispatched. Returns
+/// null when [event] is not a replacement event.
+///
+/// Falls back to the `dataTransfer` `text/plain` payload when `data` is null:
+/// some engines deliver the replacement only there.
+String? replacementInsertText(DigitalInputEvent event) {
+  if (event.inputType != 'insertReplacementText') return null;
+  if (event.data != null) return event.data;
+  return _insertedTextFallback(event);
+}
 
 EditorAction? mapBeforeInput(DigitalInputEvent event) {
   switch (event.inputType) {
     case 'insertText':
-      if (event.data != null) return InsertTextAction(event.data!);
-      final text = event.dataTransferText;
-      return text == null || text.isEmpty ? null : InsertTextAction(text);
+      // User typing: input rules and triggers apply.
+      if (event.data != null) {
+        return InsertTextAction(event.data!, userInput: true);
+      }
+      final text = _insertedTextFallback(event);
+      return text == null ? null : InsertTextAction(text, userInput: true);
     case 'insertFromPaste':
       // Native paste is handled by the ClipboardEvent listener; mapping it
       // here would dispatch the same insertion twice.
       return null;
-    case 'insertParagraph':
     case 'insertLineBreak':
+      // Shift+Enter: a soft break, never a new paragraph.
+      return const InsertLineBreakAction();
+    case 'insertParagraph':
       return const SplitNodeAction();
     case 'insertCompositionText':
       return null;
     case 'insertFromDrop':
-      final dropText = event.data ?? event.dataTransferText;
+      // Drop has no ClipboardEvent peer, so beforeinput owns it.
+      final dropText = event.dataTransferText;
       return dropText == null || dropText.isEmpty
           ? null
           : PasteTextAction(dropText);

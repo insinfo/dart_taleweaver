@@ -2,15 +2,16 @@
 library;
 
 import '../../attrs.dart';
-import '../../block_compare.dart';
 import '../../block_id.dart';
 import '../../block_position.dart';
 import '../../break_suggestions.dart';
 import '../../break_tags.dart';
 import '../../inline_content.dart';
+import '../../span_iteration.dart' show clipSpanToText;
 import '../../state.dart';
 import '../../suggestions.dart';
 
+import 'fragment.dart' show snapSpanOut;
 import 'insert.dart'; // for ReplaceSuggestionInput
 import 'mark.dart';
 import '../split_block.dart'; // needs planSplitBlockAtPosition, splitBlockAtPositionInTx, splitWithSuggestion
@@ -19,8 +20,13 @@ OperationResult splitWithSuggestionOverSelection(
     State state, Span span, IdAllocator allocator, ReplaceSuggestionInput input,
     [Map<String, dynamic>? newBlockInit,
     Map<String, AttrEqualsFn>? customEquals]) {
-  final start = spanStart(state, span);
-  final end = spanEnd(state, span);
+  // Snapped ONCE: the strike, the split offset and the split tag share one
+  // cut. The split lands in the span's TEXT (`clipSpanToText`).
+  final rawSpan = span;
+  span = snapSpanOut(state, rawSpan);
+  final text = snapSpanOut(state, clipSpanToText(state, rawSpan));
+  final start = text.anchor;
+  final end = text.focus;
   final blockB = start.blockId;
 
   final delPlan = planMarkDeletion(

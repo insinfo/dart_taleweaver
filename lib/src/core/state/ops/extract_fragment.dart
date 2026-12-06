@@ -257,19 +257,10 @@ void _collectFromAncestor(
             suggestionRecords,
           );
         }
-      } else if (_isSubtreeFullyCovered(document, child, startPos, endPos)) {
-        _cloneWholeSubtree(
-          document,
-          child.id,
-          alloc,
-          topEntries,
-          allEmbedContents,
-          allListDefs,
-          usedListDefs,
-          seenSuggestions,
-          suggestionRecords,
-        );
       } else {
+        // Container holding BOTH ends: the span never covers the container
+        // unit (Word: selecting a cell's text copies the text, not the
+        // table). Recurse to extract the covered sub-range.
         _collectFromAncestor(
           document,
           child.id,
@@ -470,15 +461,6 @@ bool _isSubtreeEndFullyCovered(Document doc, Block sub, Position endPos) {
   final last = lastLeafBlock(doc, sub);
   return last.id == endPos.blockId && endPos.offset == _leafLength(last);
 }
-
-bool _isSubtreeFullyCovered(
-  Document doc,
-  Block sub,
-  Position startPos,
-  Position endPos,
-) =>
-    _isSubtreeStartFullyCovered(doc, sub, startPos) &&
-    _isSubtreeEndFullyCovered(doc, sub, endPos);
 
 void _cloneWholeSubtree(
   Document document,

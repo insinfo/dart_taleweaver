@@ -2,12 +2,12 @@
 library;
 
 import '../../attrs.dart';
-import '../../block_compare.dart';
 import '../../block_position.dart';
 import '../../block_schema.dart';
 import '../../inline_content.dart';
 import '../../state.dart';
 import '../../suggestions.dart';
+import '../../span_iteration.dart' show clipSpanToText;
 
 import '../insert_text.dart'; // need to import planInsertText, insertTextInTx etc
 import 'mark.dart';
@@ -182,7 +182,9 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
         createdAt: input.createdAt,
       ));
 
-  final start = spanStart(state, span);
+  // TS: the insert lands in the span's TEXT (a span starting on an object
+  // inserts at the first text position after it).
+  final start = clipSpanToText(state, span).anchor;
   if (delPlan == null) {
     return mintInsertion(
         state,

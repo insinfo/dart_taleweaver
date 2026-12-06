@@ -9,6 +9,7 @@ import 'block.dart';
 import 'block_id.dart';
 import 'block_schema.dart';
 import 'break_tags.dart';
+import 'embed_content_cascade.dart';
 import 'inline_content.dart';
 import 'snapshot.dart';
 import 'tw_doc.dart';
@@ -172,6 +173,10 @@ class OperationResult {
 /// Returns a new [OperationResult] with an overlay [SnapshotCache] so [state]'s
 /// cache is never mutated in-place (preserving view stability for superseded
 /// handles). Compacts the overlay chain at depth [_chainDepthCompactThreshold].
+///
+/// [mutationFn] may return a `Set<BlockId>` of EXTRA dirty ids (e.g. a
+/// listDefs-only write → the affected blocks); they are unioned with the
+/// transaction-captured ids BEFORE the no-op short-circuit, as upstream.
 OperationResult applyOperation(
   State state,
   void Function(TwDoc doc) mutationFn, {
@@ -182,23 +187,33 @@ OperationResult applyOperation(
   listener = (ids, _) {
     dirtyIds.addAll(ids.map(BlockId.new));
   };
+  Object? extra;
   state.doc.onAfterTransaction(listener);
   try {
     state.doc.transact(() {
-      mutationFn(state.doc);
+      // A `void` closure that returns a `Set<BlockId>` hands back extra ids.
+      extra = (mutationFn as Object? Function(TwDoc))(state.doc);
     }, origin: origin);
   } finally {
     state.doc.offAfterTransaction(listener);
   }
+  final extraIds = extra;
+  if (extraIds is Set<BlockId>) dirtyIds.addAll(extraIds);
 
   if (dirtyIds.isEmpty) {
     return OperationResult(state: state, dirtyIds: dirtyIds);
   }
 
-  return OperationResult(
-    state: freshDocument(state, dirtyIds),
-    dirtyIds: dirtyIds,
-  );
+  final next = freshDocument(state, dirtyIds);
+  // Dev-mode post-op invariants (upstream `isDevMode()`; here: asserts
+  // enabled): every `contentBlockId` resolves to an embedContent root, and
+  // every root has at most ONE owning anchor. Scoped by [dirtyIds].
+  assert(() {
+    assertNoOrphanedEmbedContent(next, 'applyOperation', dirtyIds: dirtyIds);
+    assertNoSharedEmbedContent(next, 'applyOperation', dirtyIds: dirtyIds);
+    return true;
+  }());
+  return OperationResult(state: next, dirtyIds: dirtyIds);
 }
 
 /// Mint a [Document] referencing the same [TwDoc] with an overlay cache

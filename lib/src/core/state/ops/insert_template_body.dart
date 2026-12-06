@@ -6,6 +6,7 @@ library;
 import '../attrs.dart';
 import '../block_id.dart';
 import '../block_schema.dart';
+import '../id_collision_check.dart';
 import '../inline_content.dart';
 import '../state.dart';
 
@@ -65,6 +66,8 @@ InsertTemplateBodyResult insertTemplateBody(
   final firstParagraphId = allocator.allocate();
 
   final result = applyOperation(state, (doc) {
+    assertNoIdCollision(doc, bodyRootId, 'insertTemplateBody');
+    assertNoIdCollision(doc, firstParagraphId, 'insertTemplateBody');
     doc.setTemplateContentMap(bodyRootId.value, {
       BlockFields.type: 'template-body',
       BlockFields.attrs: <String, dynamic>{},

@@ -217,9 +217,12 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
             large: true),
       ]))
       ..appendChild(_group('Cabeçalho e Rodapé', [
-        _command('header', 'Cabeçalho', const InsertHeaderAction(),
+        _commandCallback('header', 'Cabeçalho',
+            () => _insertHeaderFooter(const InsertHeaderAction()),
             large: true),
-        _command('footer', 'Rodapé', const InsertFooterAction(), large: true),
+        _commandCallback('footer', 'Rodapé',
+            () => _insertHeaderFooter(const InsertFooterAction()),
+            large: true),
         _command('page-number', 'Número', const InsertPageNumberAction(),
             large: true),
       ]));
@@ -547,6 +550,26 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
         'find' => TaleweaverEditorIcon.find,
         _ => TaleweaverEditorIcon.rectangle,
       };
+
+  /// Word's Header / Footer commands also switch regions from inside a
+  /// header or footer. The reducer (TS `insertHeaderFooter`) is a no-op for a
+  /// caret outside the main body, so a caret in a template body is first
+  /// re-anchored at the start of the main-tree section (or root) owning that
+  /// template, then [action] opens / creates the requested region there.
+  void _insertHeaderFooter(EditorAction action) {
+    final state = editorState;
+    final resolved = resolveBlock(state.state, state.selection.focus.blockId);
+    if (resolved?.kind == ResolvedBlockKind.template) {
+      final owner = _activeSectionForState(state) ??
+          getBlock(state.state, state.state.rootId);
+      if (owner != null) {
+        final first = firstLeafBlock(state.state, owner);
+        final caret = Position(blockId: first.id, offset: 0);
+        dispatch(SetSelectionAction(Selection(anchor: caret, focus: caret)));
+      }
+    }
+    dispatch(action);
+  }
 
   web.HTMLButtonElement _command(String id, String label, EditorAction action,
           {bool large = false,

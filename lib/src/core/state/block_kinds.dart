@@ -51,3 +51,13 @@ enum Kind { inlineBearingLeaf, atomicLeaf, container }
 abstract interface class BlockKindResolver {
   Kind? getBlockKind(String type);
 }
+
+/// The upstream string spelling of [kind] (`"container"`,
+/// `"inline-bearing-leaf"`, `"atomic-leaf"`, or `"null"` for an unregistered
+/// type) — used in error messages.
+String kindName(Kind? kind) => switch (kind) {
+      Kind.container => 'container',
+      Kind.inlineBearingLeaf => 'inline-bearing-leaf',
+      Kind.atomicLeaf => 'atomic-leaf',
+      null => 'null',
+    };

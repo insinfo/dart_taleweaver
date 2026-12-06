@@ -6,6 +6,7 @@ library;
 import '../block_id.dart';
 import '../block_schema.dart';
 import '../embed_content_cascade.dart';
+import '../inline_content.dart';
 import '../state.dart';
 import '../tw_doc.dart';
 
@@ -23,6 +24,11 @@ class RemoveBlockPlan {
   final Set<BlockId> subtreeIds;
   final Set<BlockId> embedContentIds;
 
+  /// The block is its flow's last paragraph (Word: the final ¶ is never
+  /// deleted — upstream invariant I2): only its content goes, the paragraph
+  /// stays in place.
+  final bool keepsParagraph;
+
   const RemoveBlockPlan({
     required this.blockId,
     required this.parentId,
@@ -32,6 +38,7 @@ class RemoveBlockPlan {
     required this.removingLastChild,
     required this.subtreeIds,
     required this.embedContentIds,
+    this.keepsParagraph = false,
   });
 }
 
@@ -50,6 +57,17 @@ void removeBlockInTx(TwDoc doc, RemoveBlockPlan plan) {
   // Cascade delete embed contents
   for (final id in plan.embedContentIds) {
     doc.deleteEmbedContent(id.value);
+  }
+
+  // The flow's last paragraph keeps its ¶: only its content goes.
+  if (plan.keepsParagraph) {
+    final map = doc.getBlockMap(plan.blockId.value);
+    final content = map?[BlockFields.inlineContent];
+    if (map != null && content is InlineContent && content.items.isNotEmpty) {
+      map[BlockFields.inlineContent] = const InlineContent([]);
+      doc.markDirty(plan.blockId.value);
+    }
+    return;
   }
 
   // Rewire prev sibling
@@ -100,11 +118,14 @@ RemoveBlockPlan planRemoveBlock(State state, BlockId blockId) {
     throw StateError('removeBlock: block "$blockId" not found');
   }
   if (blockId == state.rootId) {
-    throw StateError('removeBlock: cannot remove root "$blockId"');
+    throw StateError('removeBlock: cannot remove the document root "$blockId"');
   }
   final parentId = block.parentId;
   if (parentId == null) {
-    throw StateError('removeBlock: block "$blockId" is an orphan (no parent)');
+    // Upstream's read model holds only flow-resident blocks: a parentless
+    // non-root block is not found.
+    throw StateError(
+        'removeBlock: block "$blockId" not found (no parentId: orphan)');
   }
   final parent = getBlock(state, parentId);
   if (parent == null) {
@@ -135,7 +156,24 @@ RemoveBlockPlan planRemoveBlock(State state, BlockId blockId) {
     removingLastChild: parent.lastChildId == blockId,
     subtreeIds: subtreeIds,
     embedContentIds: embedContentIds,
+    keepsParagraph:
+        block.inlineContent != null && _isFlowLastParagraph(state, blockId),
   );
+}
+
+/// Whether [blockId] ends its holder's flow: no next sibling up through its
+/// enclosing sections (a section's content is part of the root's flow).
+bool _isFlowLastParagraph(State state, BlockId blockId) {
+  var cur = getBlock(state, blockId);
+  while (cur != null) {
+    if (cur.nextSiblingId != null) return false;
+    final parentId = cur.parentId;
+    if (parentId == null) return true;
+    final parent = getBlock(state, parentId);
+    if (parent == null || parent.type != 'section') return true;
+    cur = parent;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------

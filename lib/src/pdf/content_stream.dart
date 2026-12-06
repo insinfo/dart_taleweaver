@@ -32,6 +32,53 @@ String _hexString(Uint8List bytes) {
   return sb.toString();
 }
 
+/// A graphics-state parameter dictionary (`/Type /ExtGState`) carrying the
+/// constant fill alpha (`/ca`) and stroke alpha (`/CA`) — the PDF counterpart
+/// of the canvas `globalAlpha` used for CSS `opacity`.
+///
+/// Value-equal instances share one page resource: [key] is the dedupe key and
+/// [toPdfDict] the dictionary written under the page's `/ExtGState` resources.
+class PdfExtGState {
+  /// Constant alpha for non-stroking (fill/text) operations: `/ca`.
+  final double fillAlpha;
+
+  /// Constant alpha for stroking operations: `/CA`.
+  final double strokeAlpha;
+
+  /// Throws [RangeError] when an alpha is non-finite or outside `[0, 1]`.
+  PdfExtGState({required this.fillAlpha, required this.strokeAlpha}) {
+    _checkAlpha(fillAlpha, 'ca');
+    _checkAlpha(strokeAlpha, 'CA');
+  }
+
+  /// One alpha for both fill and stroke (CSS `opacity`).
+  factory PdfExtGState.opacity(double alpha) =>
+      PdfExtGState(fillAlpha: alpha, strokeAlpha: alpha);
+
+  static void _checkAlpha(double a, String op) {
+    if (!a.isFinite || a < 0 || a > 1) {
+      throw RangeError('pdf: ExtGState /$op must be in [0, 1], got $a');
+    }
+  }
+
+  /// Dedupe key: the formatted operands, so two alphas that print the same
+  /// share one resource.
+  String get key => 'ca${pdfNum(fillAlpha)}:CA${pdfNum(strokeAlpha)}';
+
+  /// The ExtGState dictionary body.
+  String toPdfDict() =>
+      '<< /Type /ExtGState /ca ${pdfNum(fillAlpha)} /CA ${pdfNum(strokeAlpha)} >>';
+
+  @override
+  bool operator ==(Object other) => other is PdfExtGState && other.key == key;
+
+  @override
+  int get hashCode => key.hashCode;
+
+  @override
+  String toString() => 'PdfExtGState($key)';
+}
+
 /// Accumulates PDF content-stream operators for one page as a Latin-1 string,
 /// flushed to bytes.
 class ContentStreamBuilder {
@@ -64,6 +111,24 @@ class ContentStreamBuilder {
   /// Restore the graphics state (`Q`).
   void restoreState() {
     _out.write('Q\n');
+  }
+
+  /// Concatenate `[a b c d e f]` onto the current transformation matrix
+  /// (`cm`, PDF §8.4.4): subsequent coordinates `(x, y)` map to
+  /// `(a·x + c·y + e, b·x + d·y + f)`. Operands are in PDF user space (pt,
+  /// y-up) — see `coordinate.dart`'s `matrixYUp` for the engine conjugation.
+  void concatMatrix(
+      double a, double b, double c, double d, double e, double f) {
+    _out.write(
+      '${pdfNum(a)} ${pdfNum(b)} ${pdfNum(c)} ${pdfNum(d)} '
+      '${pdfNum(e)} ${pdfNum(f)} cm\n',
+    );
+  }
+
+  /// Set the graphics-state parameters from the page's `/ExtGState`
+  /// resource [resourceName] (`/GSn gs`), e.g. a [PdfExtGState] alpha.
+  void setGraphicsState(String resourceName) {
+    _out.write('$resourceName gs\n');
   }
 
   /// Intersect the clip with an axis-aligned rect (PDF point space): `re W n`.
@@ -125,6 +190,14 @@ class ContentStreamBuilder {
   /// Close the innermost artifact sequence: `EMC`.
   void endArtifact() {
     _out.write('EMC\n');
+  }
+
+  /// Whether no operator has been written yet.
+  bool get isEmpty => _out.isEmpty;
+
+  /// Append every operator written to [other] (a nested scratch stream).
+  void append(ContentStreamBuilder other) {
+    _out.write(other._out);
   }
 
   Uint8List toBytes() {

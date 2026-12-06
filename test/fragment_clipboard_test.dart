@@ -261,7 +261,7 @@ void main() {
         createTestAllocator('he'),
       );
       final html = encodeHtml(doc);
-      expect(html, contains('<a id="sec1">Intro</a>'));
+      expect(html, contains('<a id="sec1"></a>Intro'));
       expect(html, contains('<col style="width:50%">'));
     });
 

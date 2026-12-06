@@ -17,6 +17,7 @@
 /// out like [buildFootnoteMarker] (`render/footnote_marker.dart`).
 library;
 
+import '../styles/length.dart';
 import '../styles/style.dart';
 import 'layout_metadata.dart';
 import 'render_node.dart';
@@ -50,12 +51,31 @@ ElementBox buildCrossReferenceAtom(
   );
 }
 
-/// `{...s, display: inline-block}` — `display` always wins.
-Style _asInlineBlock(Style s) => Style(
+/// Build the atom for a comment-range marker embed (`comment-start` /
+/// `comment-end`) at inline render key [key]: a ZERO-WIDTH, childless
+/// `display: inline-block` box — one IFC token (the marker's 1-unit state
+/// offset) that paints nothing. TS spreads `{...itemStyle, inlineSize: 0,
+/// display: "inline-block"}`, so both overrides win over [itemStyle].
+ElementBox buildCommentMarkerAtom(
+  String key,
+  Style itemStyle,
+  LayoutBoxMetadata metadata,
+) {
+  return createElementBox(
+    key,
+    _asInlineBlock(itemStyle, inlineSize: const Length.px(0)),
+    const [],
+    metadata,
+  );
+}
+
+/// `{...s, display: inline-block}` — `display` always wins (and
+/// [inlineSize], when given).
+Style _asInlineBlock(Style s, {Object? inlineSize}) => Style(
       display: Display.inlineBlock,
       writingMode: s.writingMode,
       direction: s.direction,
-      inlineSize: s.inlineSize,
+      inlineSize: inlineSize ?? s.inlineSize,
       blockSize: s.blockSize,
       minInlineSize: s.minInlineSize,
       minBlockSize: s.minBlockSize,

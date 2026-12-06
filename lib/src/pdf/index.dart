@@ -12,8 +12,8 @@ export 'composite_font.dart'
         TrueTypeEmbed,
         sanitizePdfName,
         writeCompositeFontObjects;
-export 'content_stream.dart' show ContentStreamBuilder, pdfNum;
-export 'coordinate.dart' show mediaBoxOf, pointYUp, pxToPt, rectYUp;
+export 'content_stream.dart' show ContentStreamBuilder, PdfExtGState, pdfNum;
+export 'coordinate.dart' show matrixYUp, mediaBoxOf, pointYUp, pxToPt, rectYUp;
 export 'embedded_font_provider.dart' show createEmbeddedFontProvider;
 export 'emit_pdf.dart'
     show EmitPdfInput, PdfDestination, PdfOutlineNode, emitPdf;
@@ -38,6 +38,7 @@ export 'page_emitter.dart'
         PdfInternalLinkRect,
         PdfLinkRect,
         PdfStructRef,
+        defaultInternalTargetOf,
         emitPageContent;
 export 'pdf_emitter.dart' show PrintPdfEmitInput, createPdfEmitter;
 export 'pdf_parse.dart' show ParsedPdf, ParsedStreamObject, parsePdf;
@@ -63,3 +64,6 @@ export 'truetype_parser.dart'
     show FontDescriptor, MalformedFontError, ParsedFont, TableRecord, parseSfnt;
 export 'winansi.dart' show WinAnsiResult, encodeWinAnsi;
 export 'zlib.dart' show adler32, zlibCompress, zlibDecompress;
+
+/// Package marker (TS `PDF_PACKAGE_NAME`): identifies the PDF exporter.
+const String pdfPackageName = '@taleweaver/pdf';

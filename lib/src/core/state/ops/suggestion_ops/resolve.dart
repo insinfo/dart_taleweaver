@@ -4,7 +4,6 @@ library;
 import '../../attrs.dart';
 import '../../block_id.dart';
 import '../../block.dart';
-import '../../block_traversal.dart';
 import '../../break_suggestions.dart'; // fallback if doc order not there // need iterateBlocksInDocumentOrder
 import '../../inline_content.dart';
 import '../../state.dart';
@@ -123,7 +122,8 @@ _BlockScanResult _resolveBlockScan(
   final writes = <ResolveDecisionWrite>[];
   final mergeOwners = <_MergeOwner>[];
 
-  for (final block in iterateBlocksInDocumentOrder(state)) {
+  // Every tree (main, footnote / template bodies), as upstream.
+  for (final block in iterateAllBlocksInDocumentOrder(state)) {
     final content = block.inlineContent;
     if (content == null) continue;
     var touched = false;
@@ -482,7 +482,7 @@ List<SuggestionId> _collectResolveRecordDeletes(
   final droppedCoTenants = <SuggestionId>{};
   final survivors = <SuggestionId>{...boundarySurvivors};
 
-  for (final block in iterateBlocksInDocumentOrder(state)) {
+  for (final block in iterateAllBlocksInDocumentOrder(state)) {
     final content = block.inlineContent;
     if (content == null) continue;
     for (final item in content.items) {

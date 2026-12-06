@@ -226,15 +226,15 @@ class ComputedStyle {
           other.textWrap == textWrap &&
           other.hyphens == hyphens &&
           other.language == language &&
-          // lists using simple equality or identical since we freeze them usually
-          // using listEquality would be safer, but for now simple identical is fine in this port
-          other.hyphenateLimitChars == hyphenateLimitChars &&
+          // Lists compare structurally (TS `styleValueEqual`): a
+          // reference-distinct but equal list must not defeat reuse.
+          _listEq(other.hyphenateLimitChars, hyphenateLimitChars) &&
           other.overflowWrap == overflowWrap &&
           other.letterSpacing == letterSpacing &&
           other.wordSpacing == wordSpacing &&
           other.textTransform == textTransform &&
-          other.fontFeatureSettings == fontFeatureSettings &&
-          other.tabStops == tabStops &&
+          _listEq(other.fontFeatureSettings, fontFeatureSettings) &&
+          _listEq(other.tabStops, tabStops) &&
           other.defaultTabStop == defaultTabStop &&
           other.float == float &&
           other.clear == clear &&
@@ -304,13 +304,13 @@ class ComputedStyle {
         textWrap,
         hyphens,
         language,
-        hyphenateLimitChars,
+        Object.hashAll(hyphenateLimitChars),
         overflowWrap,
         letterSpacing,
         wordSpacing,
         textTransform,
-        fontFeatureSettings,
-        tabStops,
+        Object.hashAll(fontFeatureSettings),
+        Object.hashAll(tabStops),
         defaultTabStop,
         float,
         clear,
@@ -332,4 +332,14 @@ class ComputedStyle {
         transformOrigin,
         opacity
       ]);
+}
+
+/// Structural list equality (TS `styleValueEqual` on arrays).
+bool _listEq<T>(List<T> a, List<T> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }

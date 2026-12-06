@@ -1,5 +1,30 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-05 (i):
+- **Paridade de testes TS** (auditoria por arquivo): pacote `pdf` (35/35
+  arquivos), `digital` (16/16), `editor/*.test.ts` (25/25), editor actions,
+  render/cascade/styles, layout de impressão (bidi, clusters,
+  fragmentação, reuso incremental + oráculo de equivalência).
+- **PDF**: `cm`/ExtGState (`/ca`) para transform/opacidade; tabulação sem
+  `?`, avanço por cluster, RTL, hífen de quebra, column-rule.
+- **Layout**: bidi L1 por linha; `BlockLayoutCache` (só o bloco editado é
+  refeito) no driver e no VLT; marcador e recuo de lista na impressão.
+- **Editor/render**: seleção de objeto (Delete/Backspace/digitação), TOGGLE_LIST,
+  SET_BLOCK_TYPE e listas no modelo TS; backstop de seleção entre contextos;
+  visuais de sugestão (cor do autor), TOC incremental, marcadores de
+  comentário de largura zero.
+- **Digital**: dispatch pelo `Editor` mutável (input rules/gatilhos),
+  `insertLineBreak` = quebra suave, CSS físico por writing-mode.
+- **Yjs**: `DiffRenderer`, `SnapshotRenderer`, `useRenderer`, cache de delta;
+  suítes `attribution` e `delta` portadas.
+- **Pendente**: undo por item (TwUndoManager é por snapshot); floats na
+  impressão (wrap de imagem); células implícitas de tabela; remoção de
+  bookmarks em accept/replace_matches/delete cross-block; `markerStyle` na
+  pintura; regra GB11 (ZWJ) em `grapheme_utils`; `BlockBox.metadata` e
+  marcas de fronteira no PDF; `Y.Type` unificado e y-xml v14.
+- **Validação**: format, analyze (0), `dart test` (5635 passed, 138 skipped),
+  Chrome (356 passed, 9 skipped), `dart compile js -O2` verdes.
+
 Checkpoint 2026-12-05 (h):
 - **Posicionamento**: `transform` (matriz em torno da origem, hit-test pela
   inversa), `position: relative/absolute`, bloco de contenção absoluto e

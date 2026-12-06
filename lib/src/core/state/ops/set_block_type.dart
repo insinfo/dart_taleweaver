@@ -35,9 +35,21 @@ OperationResult setBlockType(
   if (oldKind != newKind) {
     throw StateError(
       'setBlockType: cross-kind change refused — '
-      'block "$blockId" is $oldKind ("${block.type}"), '
-      'new type "$type" is $newKind. '
+      'block "$blockId" is ${_kindName(oldKind)} ("${block.type}"), '
+      'new type "$type" is ${_kindName(newKind)}. '
       'Compose remove + insert instead of changing kind.',
+    );
+  }
+
+  // Same kind, different STORAGE shape (e.g. a `table` → a `table-row`): the
+  // stored entry cannot change shape in place.
+  final oldShape = _storageShape(block.type, oldKind);
+  final newShape = _storageShape(type, newKind);
+  if (oldShape != newShape) {
+    throw StateError(
+      'setBlockType: cross-storage-shape change refused — '
+      'block "$blockId" is stored as $oldShape ("${block.type}"), '
+      'new type "$type" as $newShape. Compose remove + insert instead.',
     );
   }
 
@@ -60,3 +72,24 @@ OperationResult setBlockType(
     doc.markDirty(blockId.value);
   });
 }
+
+/// Upstream's kebab-case `BlockKind` spelling.
+String _kindName(Kind kind) => switch (kind) {
+      Kind.inlineBearingLeaf => 'inline-bearing-leaf',
+      Kind.atomicLeaf => 'atomic-leaf',
+      Kind.container => 'container',
+    };
+
+/// Upstream `getStorageShape`: the built-in table / row / cell / section
+/// components declare their own storage; otherwise by kind.
+String _storageShape(String type, Kind kind) => switch (type) {
+      'table' => 'table',
+      'table-row' => 'row',
+      'table-cell' => 'cell',
+      'section' => 'section',
+      _ => switch (kind) {
+          Kind.inlineBearingLeaf => 'text',
+          Kind.atomicLeaf => 'atomic',
+          Kind.container => 'container',
+        },
+    };

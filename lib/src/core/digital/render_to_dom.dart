@@ -17,6 +17,7 @@ import '../state/state.dart';
 import '../state/suggestions.dart';
 import '../styles/author_color.dart';
 import '../styles/column_config.dart';
+import '../styles/computed_style.dart';
 import '../styles/style.dart';
 import '../url_safety.dart';
 import 'computed_style_to_css.dart';
@@ -170,11 +171,13 @@ web.Node? _elementBoxToDom(
     element.setAttribute('src', isSafeImageUrl(image.src) ? image.src : '');
     // width/height="0" hides an otherwise valid intrinsic image. Imported
     // images without explicit dimensions should remain visible.
+    // `_cssNumber` keeps the attribute compiler-independent (TS `String(10)`
+    // is "10"; a Dart double prints "10.0" outside dart2js).
     if (image.width.isFinite && image.width > 0) {
-      element.setAttribute('width', '${image.width}');
+      element.setAttribute('width', _cssNumber(image.width));
     }
     if (image.height.isFinite && image.height > 0) {
-      element.setAttribute('height', '${image.height}');
+      element.setAttribute('height', _cssNumber(image.height));
     }
     element.setAttribute('alt', image.alt ?? '');
     // Block decorations only (an image has no inline content).
@@ -446,10 +449,13 @@ void _spanDirectSectionsAcrossParentColumns(web.Element parent) {
   }
 }
 
-String _cssPixels(double value) {
+String _cssPixels(double value) => '${_cssNumber(value)}px';
+
+/// [value] formatted like a JS number (`10`, not `10.0`).
+String _cssNumber(double value) {
   final normalized = value == 0 ? 0.0 : value;
   final integral = normalized.truncateToDouble() == normalized;
-  return '${integral ? normalized.toInt() : normalized}px';
+  return '${integral ? normalized.toInt() : normalized}';
 }
 
 bool _isBlockLevelDisplay(String display) =>
@@ -1224,8 +1230,36 @@ void _fillEmptyLineHost(
   }
   final filler = document.createElement('br');
   filler.setAttribute('data-tw-empty-line', '');
+  // The line takes the ¶'s character props (render's strut sentinel carries
+  // `markAttrs`), as print's strut: the <br>'s own font sizes the empty line.
+  final strut = box.children.length == 1 ? box.children.first : null;
+  final strutStyle = strut is TextBox ? strut.computedStyle : null;
+  final blockStyle = box.computedStyle;
+  if (strutStyle != null && blockStyle != null) {
+    final css = _characterCss(strutStyle, blockStyle);
+    if (css.isNotEmpty) filler.setAttribute('style', css);
+  }
   // AFTER the generated ¶ anchor: the ¶ precedes the filler.
   element.appendChild(filler);
+}
+
+final _characterDeclaration =
+    RegExp(r'^(font-|color|background-color|text-decoration|letter-spacing|'
+        r'word-spacing|text-transform)');
+
+/// The character declarations (font, colour, decoration, spacing) of [style]
+/// that its DOM parent (rendered from [base]) does not already declare.
+///
+/// Port of `characterCss` from `render-to-dom.ts`. TS diffs against [base]
+/// inside `computedStyleToInlineStyle`; here the two declaration lists are
+/// diffed instead — equivalent in the DOM, where the element inherits every
+/// declaration [base] already carries.
+String _characterCss(ComputedStyle style, ComputedStyle base) {
+  final inherited = computedStyleToInlineStyle(base).split('; ').toSet();
+  return computedStyleToInlineStyle(style)
+      .split('; ')
+      .where((d) => _characterDeclaration.hasMatch(d) && !inherited.contains(d))
+      .join('; ');
 }
 
 /// Engine-generated, offset-less DOM (the boundary ¶ anchor).

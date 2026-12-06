@@ -6,6 +6,7 @@ library;
 import '../attrs.dart';
 import '../block_id.dart';
 import '../block_schema.dart';
+import '../id_collision_check.dart';
 import '../inline_content.dart';
 import '../state.dart';
 import '../tw_doc.dart';
@@ -85,10 +86,12 @@ InsertBlocksAfterPlan? planInsertBlocksAfter(
 ) {
   final afterBlock = getBlock(state, afterBlockId);
   if (afterBlock == null) {
-    throw StateError('insertBlocksAfter: block not found');
+    throw StateError('insertBlocksAfter: afterBlock "$afterBlockId" not found');
   }
   if (afterBlock.parentId == null) {
-    throw StateError('insertBlocksAfter: root has no parent');
+    throw StateError(
+        'insertBlocksAfter: afterBlock "$afterBlockId" has null parent '
+        '(cannot insert siblings of the root)');
   }
   if (inits.isEmpty) return null;
 
@@ -110,6 +113,12 @@ InsertBlocksAfterPlan? planInsertBlocksAfter(
 }
 
 void insertBlocksAfterInTx(TwDoc doc, InsertBlocksAfterPlan plan) {
+  if (!doc.inTransaction) {
+    throw StateError('insertBlocksAfter: must be called inside Y.Doc.transact');
+  }
+  for (final entry in plan.entries) {
+    assertNoIdCollision(doc, entry.id, 'insertBlocksAfter');
+  }
   final lastIndex = plan.entries.length - 1;
   for (int i = 0; i < plan.entries.length; i++) {
     final entry = plan.entries[i];

@@ -64,6 +64,9 @@ void applyAttrsToRangeInTx(
   ReadonlyAttrs attrs, {
   Map<String, AttrEqualsFn>? customEquals,
 }) {
+  if (!doc.inTransaction) {
+    throw StateError('applyAttrsToRange: must be called inside Y.Doc.transact');
+  }
   final last = plan.segments.isEmpty ? null : plan.segments.last;
   for (final seg in plan.segments) {
     final len = seg.block.inlineContent == null
@@ -84,11 +87,17 @@ void applyAttrsToRangeInTx(
             attrs,
             customEquals,
           );
-          final merged =
-              mergeAdjacentTextItems(newItems, customEquals: customEquals);
-
-          map[BlockFields.inlineContent] = InlineContent(merged);
-          doc.markDirty(seg.block.id.value);
+          // Per-item no-op guard (#358): a block whose items are unchanged
+          // is neither rewritten nor dirtied.
+          final unchanged = newItems.length == content.items.length &&
+              Iterable<int>.generate(newItems.length)
+                  .every((i) => identical(newItems[i], content.items[i]));
+          if (!unchanged) {
+            final merged =
+                mergeAdjacentTextItems(newItems, customEquals: customEquals);
+            map[BlockFields.inlineContent] = InlineContent(merged);
+            doc.markDirty(seg.block.id.value);
+          }
         }
       }
     }
@@ -184,12 +193,14 @@ List<InlineItem> _applyAttrsToBlockRange(
       final localStart = max(0, start - cursor);
       final localEnd = min(itemLen, end - cursor);
 
+      if (attrsEqual(item.attrs, merged, customEquals: customEquals)) {
+        // Nothing changes for this run (in whole or in part): keep it.
+        result.add(item);
+        cursor = itemEnd;
+        continue;
+      }
       if (localStart == 0 && localEnd == itemLen) {
-        if (!attrsEqual(item.attrs, merged, customEquals: customEquals)) {
-          result.add(TextItem(text: item.text, attrs: merged));
-        } else {
-          result.add(item);
-        }
+        result.add(TextItem(text: item.text, attrs: merged));
         cursor = itemEnd;
         continue;
       }

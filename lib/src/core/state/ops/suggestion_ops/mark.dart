@@ -7,6 +7,7 @@ import '../../block_id.dart';
 import '../../block_position.dart';
 import '../../break_suggestions.dart';
 import '../../break_tags.dart';
+import '../../grapheme_snap.dart';
 import '../../inline_content.dart';
 import '../../state.dart';
 import '../../suggestions.dart';
@@ -37,6 +38,31 @@ OperationResult markFormatting(
     return OperationResult(state: state, dirtyIds: {});
   }
 
+  // The formatting records tagged inside the span, and the ids shadowed on
+  // some span character (upstream `formattingRecordsInSegments`).
+  final inSpanIds = <SuggestionId>{};
+  final shadowedInSpan = <SuggestionId>{};
+  for (final seg in plan.segments) {
+    var pos = 0;
+    for (final item in seg.block.inlineContent?.items ?? const <InlineItem>[]) {
+      final end = pos + (item is TextItem ? item.text.length : 1);
+      if (end > seg.rangeStart && pos < seg.rangeEnd) {
+        for (final sid in formattingSuggestionIds(item.attrs)) {
+          inSpanIds.add(sid);
+          if (item.attrs[formattingSuggestionKey(sid)] != true) {
+            shadowedInSpan.add(sid);
+          }
+        }
+      }
+      pos = end;
+    }
+  }
+  final inSpan = [
+    for (final sid in inSpanIds) readSuggestionRecord(state.doc, sid),
+  ].whereType<SuggestionRecord>().toList();
+
+  // Never reuse an id shadowed on a span character, nor one that a newer
+  // formatting suggestion in the span ranks above.
   final decision = input.noCoalesce
       ? CoalesceDecision(id: input.id, reusing: false)
       : resolveCoalesce(
@@ -48,29 +74,29 @@ OperationResult markFormatting(
               record.kind == 'formatting' &&
               record.author == input.author &&
               record.groupId == input.groupId &&
-              attrsEqual(record.proposedAttrs ?? {}, proposedAttrs),
+              attrsEqual(record.proposedAttrs ?? {}, proposedAttrs) &&
+              !shadowedInSpan.contains(record.id) &&
+              !inSpan.any((other) =>
+                  other.id != record.id &&
+                  compareSuggestionOrder(other, record) > 0),
         );
 
   // Lamport order bump: rank strictly above every formatting suggestion this
-  // range already carries.
+  // span already carries, clamped to a safe integer. An invalid input order
+  // counts as absent.
+  const maxSafeOrder = 9007199254740991;
   var maxExistingOrder = 0;
-  for (final seg in plan.segments) {
-    final content = seg.block.inlineContent;
-    if (content == null) continue;
-    for (final item in content.items) {
-      for (final sid in formattingSuggestionIds(item.attrs)) {
-        final rec = readSuggestionRecord(state.doc, sid);
-        if (rec?.order != null && rec!.order! > maxExistingOrder) {
-          maxExistingOrder = rec.order!;
-        }
-      }
-    }
+  for (final rec in inSpan) {
+    final o = rec.order ?? 0;
+    if (o > maxExistingOrder) maxExistingOrder = o;
   }
-  var order = input.order ?? nextSuggestionOrder();
-  if (order <= maxExistingOrder) {
-    order = maxExistingOrder + 1;
+  final inputOrder = isValidSuggestionOrder(input.order) ? input.order : null;
+  var order = inputOrder ?? (inSpan.isEmpty ? nextSuggestionOrder() : 0);
+  if (inSpan.isNotEmpty && order <= maxExistingOrder) {
+    order =
+        maxExistingOrder >= maxSafeOrder ? maxSafeOrder : maxExistingOrder + 1;
   }
-  observeSuggestionOrder(order);
+  if (!decision.reusing) observeSuggestionOrder(order);
 
   return applyOperation(state, (doc) {
     applyAttrsToRangeInTx(
@@ -104,7 +130,11 @@ class DeletionRebuild {
   final List<InlineItem> items;
   final bool tagged;
 
-  const DeletionRebuild({required this.items, required this.tagged});
+  /// Whether anything changes (a run tagged, or an own insertion removed).
+  final bool changed;
+
+  const DeletionRebuild(
+      {required this.items, required this.tagged, this.changed = true});
 }
 
 class MarkDeletionPlan {
@@ -120,6 +150,10 @@ class MarkDeletionPlan {
   final bool reusing;
   final ResolvedBlockKind kind;
 
+  /// False when nothing would change (every run and ¶ in the span already
+  /// carries a live deletion): [markDeletion] is then an identity no-op.
+  final bool changesAny;
+
   const MarkDeletionPlan({
     required this.writes,
     this.steps = const [],
@@ -127,6 +161,7 @@ class MarkDeletionPlan {
     required this.id,
     required this.reusing,
     required this.kind,
+    this.changesAny = true,
   });
 }
 
@@ -240,7 +275,9 @@ class ResolveWrite {
 OperationResult markDeletion(State state, Span span, SuggestionMintInput input,
     [Map<String, AttrEqualsFn>? customEquals]) {
   final plan = planMarkDeletion(state, span, input);
-  if (plan == null) {
+  // Nothing to mark / nothing would change (every run and ¶ already carries a
+  // live deletion) → identity no-op: a caret-only outcome, no history entry.
+  if (plan == null || !plan.changesAny) {
     return OperationResult(state: state, dirtyIds: {});
   }
 
@@ -310,6 +347,7 @@ MarkDeletionPlan? planMarkDeletion(
   final writes = <ResolveWrite>[];
   final steps = planMarkSteps(state, span, input.author);
   var taggedAny = steps.any((m) => !m.remove);
+  var changesAny = steps.isNotEmpty;
 
   for (final seg in plan.segments) {
     if (seg.rangeStart >= seg.rangeEnd) continue;
@@ -325,6 +363,7 @@ MarkDeletionPlan? planMarkDeletion(
       doc,
     );
     if (result.tagged) taggedAny = true;
+    if (result.changed) changesAny = true;
     writes.add(ResolveWrite(
       blockId: seg.block.id,
       kind: plan.kind,
@@ -343,7 +382,14 @@ MarkDeletionPlan? planMarkDeletion(
     id: decision.id,
     reusing: decision.reusing,
     kind: plan.kind,
+    changesAny: changesAny,
   );
+}
+
+/// True iff [attrs] carry a deletion id whose record exists (a live deletion).
+bool _hasLiveDeletion(ReadonlyAttrs attrs, TwDoc doc) {
+  final raw = attrs[deletionSuggestionAttr];
+  return raw is String && doc.suggestions.containsKey(raw);
 }
 
 DeletionRebuild rebuildBlockForDeletion(
@@ -356,6 +402,7 @@ DeletionRebuild rebuildBlockForDeletion(
 ) {
   final out = <InlineItem>[];
   var tagged = false;
+  var changed = false;
   var cursor = 0;
 
   for (final item in items) {
@@ -369,8 +416,15 @@ DeletionRebuild rebuildBlockForDeletion(
       continue;
     }
 
+    // An embed (length 1, wholly in range here): the deleter's own pending
+    // inserted embed (a tracked soft line break) goes for real; any other is
+    // kept untagged (embed soft-deletion is not tracked).
     if (item is! TextItem) {
-      out.add(item);
+      if (isOwnInsertion(item, author, doc)) {
+        changed = true;
+      } else {
+        out.add(item);
+      }
       continue;
     }
 
@@ -385,20 +439,25 @@ DeletionRebuild rebuildBlockForDeletion(
     }
 
     if (isOwnInsertion(item, author, doc)) {
-      // omit
+      // The deleter's OWN pending insertion: removed for real (omitted).
+      changed = true;
+    } else if (_hasLiveDeletion(item.attrs, doc)) {
+      // Already suggested for deletion (any author): left untouched.
+      out.add(TextItem(text: middle, attrs: item.attrs));
     } else {
       out.add(TextItem(
         text: middle,
         attrs: {...item.attrs, deletionSuggestionAttr: id.value},
       ));
       tagged = true;
+      changed = true;
     }
 
     if (after.isNotEmpty) {
       out.add(TextItem(text: after, attrs: item.attrs));
     }
   }
-  return DeletionRebuild(items: out, tagged: tagged);
+  return DeletionRebuild(items: out, tagged: tagged, changed: changed);
 }
 
 bool isOwnInsertionAttrs(
@@ -414,10 +473,9 @@ bool isOwnInsertionAttrs(
       record.author == author;
 }
 
-bool isOwnInsertion(InlineItem item, String author, TwDoc doc) {
-  if (item is! TextItem) return false;
-  return isOwnInsertionAttrs(item.attrs, author, doc);
-}
+/// [isOwnInsertionAttrs] for a whole item (a text run or an embed revision).
+bool isOwnInsertion(InlineItem item, String author, TwDoc doc) =>
+    isOwnInsertionAttrs(item.attrs, author, doc);
 
 bool applyDeletionStrikeInTx(
   TwDoc doc,
@@ -440,8 +498,10 @@ bool applyDeletionStrikeInTx(
   if (content is! InlineContent) return false;
 
   final yItems = List<InlineItem>.from(content.items);
-  final tagged =
-      _strikeBlockRange(yItems, rangeStart, rangeEnd, id, author, doc);
+  if (rangeStart >= rangeEnd) return false;
+  // The range is snapped OUT to grapheme boundaries once (upstream).
+  final (start, end) = snapRange(yItems, rangeStart, rangeEnd);
+  final tagged = _strikeBlockRange(yItems, start, end, id, author, doc);
 
   yBlock['inlineContent'] =
       InlineContent(mergeAdjacentSameAttrsTextItems(yItems, customEquals));
@@ -474,13 +534,24 @@ bool _strikeBlockRange(
     }
     if (cursor >= end) break;
     if (yItem is! TextItem) {
+      // An own inserted embed is deleted for real; other embeds stay.
+      if (isOwnInsertionAttrs(yItem.attrs, author, doc)) {
+        yItems.removeAt(i);
+      } else {
+        i++;
+      }
       cursor = itemEnd;
-      i++;
       continue;
     }
 
     final existing = yItem.attrs;
     final ownIns = isOwnInsertionAttrs(existing, author, doc);
+    // A run already carrying a live deletion (any author) is left untouched.
+    if (!ownIns && _hasLiveDeletion(existing, doc)) {
+      cursor = itemEnd;
+      i++;
+      continue;
+    }
     final localStart = (start - cursor).clamp(0, itemLen);
     final localEnd = (end - cursor).clamp(0, itemLen);
 

@@ -246,7 +246,10 @@ void _convertBreakSuggestionsInTx(
 
       if (kept.length == rawIc.items.length) continue;
 
-      fields[BlockFields.inlineContent] = InlineContent(kept);
+      // Dropping a mid-content embed leaves two abutting runs: re-coalesce
+      // equal-attr neighbours (upstream Y.Text merges them by construction).
+      fields[BlockFields.inlineContent] =
+          InlineContent(mergeAdjacentTextItems(kept));
       doc.markDirty(blockId);
       touchedBlocks.add(BlockId(blockId));
 

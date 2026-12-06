@@ -162,7 +162,7 @@ BlockBox layoutTemplateRenderNode({
       // styles, alignment and tabs — via [layoutBlockInline]. Containers with
       // nested block children keep the flattened text path.
       final laidOut = child is ElementBox && _isInlineLeaf(child)
-          ? layoutBlockInline(
+          ? layoutLeafBlock(
               node: child,
               key: child.key,
               ownerBlockId: BlockId(_ownerKey(child.key)),
@@ -636,7 +636,7 @@ double _layoutFlow(ElementBox parent, double inlineSize, _FlowContext ctx,
           child);
     } else if (_isInlineLeaf(child)) {
       add(
-          layoutBlockInline(
+          layoutLeafBlock(
               node: child,
               key: child.key,
               ownerBlockId: BlockId(_ownerKey(child.key)),

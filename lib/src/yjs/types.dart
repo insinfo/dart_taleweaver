@@ -3,6 +3,7 @@ library;
 import 'doc.dart';
 import 'events.dart';
 import 'id.dart';
+import 'ids.dart';
 import 'renderer.dart';
 import 'structs.dart';
 
@@ -522,6 +523,178 @@ abstract class YType {
     _parent?.notifyTransaction(events, deepNotified,
         transaction: transaction, errors: errors);
   }
+
+  // ---------------------------------------------------------------------
+  // Yjs v14 renderer / RDT surface (`useRenderer`, the maintained `delta`
+  // cache, the `'delta'` and `'destroy'` channels).
+
+  YAbstractRenderer? _renderer;
+  Object? _deltaState;
+  YRendererChangeListener? _rendererChangeHandler;
+  final List<YDeltaListener> _deltaListeners = [];
+  final List<void Function(YType type)> _destroyListeners = [];
+
+  /// The active default renderer (Yjs `type._renderer`): used by `toDelta`,
+  /// `applyDelta` and event deltas whenever no explicit renderer is passed.
+  YAbstractRenderer? get renderer => _renderer;
+
+  /// Whether the deep-delta cache is materialized (Yjs `type._delta !==
+  /// null`).
+  bool get hasDeltaCache => _deltaState != null;
+
+  /// Yjs `type.on('delta', f)`: called with the change (a delta of ops for
+  /// sequence types, an attribute change map for [YMap]) and the origin of
+  /// the transaction (`null` for renderer switches).
+  void onDelta(YDeltaListener listener) => _deltaListeners.add(listener);
+  void offDelta(YDeltaListener listener) => _deltaListeners.remove(listener);
+
+  /// Yjs `type.on('destroy', f)`.
+  void onDestroy(void Function(YType type) listener) =>
+      _destroyListeners.add(listener);
+  void offDestroy(void Function(YType type) listener) =>
+      _destroyListeners.remove(listener);
+
+  /// Full render of the current state with [renderer] as a cache state.
+  Object _renderState(YAbstractRenderer? renderer);
+
+  /// Change render of [itemsToRender]; `null` when it changes nothing.
+  Object? _renderChange(YAbstractRenderer? renderer, YIdSet itemsToRender,
+      {bool retainInserts = false,
+      bool retainDeletes = false,
+      YIdSet? insertedItems,
+      Set<String>? keys});
+
+  void _applyChangeToState(Object state, Object change);
+
+  /// The change turning the cache state [a] into [b]; `null` if empty.
+  Object? _diffStates(Object a, Object b);
+
+  /// The maintained deep-delta cache (Yjs `type.delta`), materialized on
+  /// first access and kept current on every change.
+  Object get _delta => _deltaState ??= _renderState(_renderer);
+
+  /// Yjs `clearCache()`: drops the maintained delta cache.
+  void clearCache() => _deltaState = null;
+
+  /// Yjs `useRenderer(renderer)`: changes the default renderer. A
+  /// maintained cache is re-rendered and `'delta'` listeners receive the
+  /// difference (with a `null` origin).
+  YType useRenderer(YAbstractRenderer? renderer) {
+    final prev = _renderer;
+    if (identical(renderer, prev)) return this;
+    final handler = _rendererChangeHandler;
+    if (handler != null) {
+      prev?.offChange(handler);
+      _rendererChangeHandler = null;
+    }
+    if (renderer != null && _rendererChangeHandler == null) {
+      final h = _rendererChangeHandler =
+          (changes, origin, local) => _applyRendererChange(changes, origin);
+      renderer.onChange(h);
+    }
+    final hasDeltaListeners = _deltaListeners.isNotEmpty;
+    if (_deltaState != null || hasDeltaListeners) {
+      final oldState = _deltaState ?? _renderState(_renderer);
+      _renderer = renderer;
+      final newState = _renderState(renderer);
+      if (_deltaState != null) _deltaState = newState;
+      if (hasDeltaListeners) {
+        final d = _diffStates(oldState, newState);
+        if (d != null) _emitDelta(d, null);
+      }
+    } else {
+      _renderer = renderer;
+    }
+    return this;
+  }
+
+  /// Yjs `destroy()` (RDT teardown): emits `'destroy'`, detaches the active
+  /// renderer, drops the cache and unregisters the RDT listeners. The CRDT
+  /// content and the observers are left untouched.
+  void destroy() {
+    final handler = _rendererChangeHandler;
+    if (handler != null) {
+      _renderer?.offChange(handler);
+      _rendererChangeHandler = null;
+    }
+    _renderer = null;
+    _deltaState = null;
+    for (final listener in List<void Function(YType)>.of(_destroyListeners)) {
+      listener(this);
+    }
+    _destroyListeners.clear();
+    _deltaListeners.clear();
+  }
+
+  void _emitDelta(Object change, Object? origin) {
+    for (final listener in List<YDeltaListener>.of(_deltaListeners)) {
+      listener(change, origin);
+    }
+  }
+
+  /// Keys of this type changed by [transaction] (maps only).
+  Set<String> _keysChangedBy(YTransaction transaction) => {
+        for (final event in transaction.events)
+          if (identical(event.target, this)) ...event.keysChanged
+      };
+
+  /// Yjs `YEvent.getDelta({ renderer })`: the change of [transaction] on
+  /// this type rendered with [renderer].
+  Object? renderTransactionChange(
+      YTransaction transaction, YAbstractRenderer? renderer) {
+    final insertSet = transaction.insertSet;
+    final deleteSet = transaction.deleteSet;
+    // content both inserted AND deleted by this transaction is invisible,
+    // unless the renderer still renders it
+    final both = intersectSets(insertSet, deleteSet);
+    final itemsToRender = mergeIdSets((both.isEmpty || renderer == null)
+        ? [diffIdSet(insertSet, deleteSet), diffIdSet(deleteSet, insertSet)]
+        : [
+            diffIdSet(insertSet, deleteSet),
+            diffIdSet(deleteSet, insertSet),
+            intersectSets(both, renderer.attributed)
+          ]);
+    return _renderChange(renderer, itemsToRender,
+        retainDeletes: true,
+        insertedItems: insertSet,
+        keys: _keysChangedBy(transaction));
+  }
+
+  /// Yjs `typeApplyRendererChange`: attribution corrections of the active
+  /// renderer (e.g. an accepted suggestion) update the cache and are
+  /// emitted on the `'delta'` channel.
+  void _applyRendererChange(YIdSet changes, Object? origin) {
+    if ((_deltaState == null && _deltaListeners.isEmpty) || doc == null) {
+      return;
+    }
+    final change = _renderChange(_renderer, changes,
+        retainInserts: true, retainDeletes: true);
+    if (change == null) return;
+    final state = _deltaState;
+    if (state != null) _applyChangeToState(state, change);
+    _emitDelta(change, origin);
+  }
+}
+
+/// Listener of the RDT `'delta'` channel ([YType.onDelta]).
+typedef YDeltaListener = void Function(Object change, Object? origin);
+
+/// Yjs `cleanupTransactions` `'delta'` channel: keeps the maintained delta
+/// caches current and emits the change of [transaction] to `'delta'`
+/// listeners of every changed type and its ancestors.
+void yTypesApplyTransactionDeltas(
+    YTransaction transaction, void Function(void Function()) guarded) {
+  for (final type in transaction.changedParentTypes.keys) {
+    if (type.isDeleted && type._renderer == null) continue;
+    if (type._deltaState == null && type._deltaListeners.isEmpty) continue;
+    guarded(() {
+      final change = type.renderTransactionChange(transaction, type._renderer);
+      if (change == null) return;
+      final state = type._deltaState;
+      if (state != null) type._applyChangeToState(state, change);
+      type._emitDelta(change, transaction.origin);
+    });
+  }
 }
 
 class YMap extends YType {
@@ -566,7 +739,48 @@ class YMap extends YType {
   /// [renderer] the visible entries render as-is; with an attributing
   /// renderer, attributed (also deleted) entries carry their attribution.
   Map<String, Map<String, dynamic>> toDelta({YAbstractRenderer? renderer}) =>
+      renderMapDelta(renderEntries(), renderer ?? _renderer);
+
+  /// The maintained delta cache (Yjs `type.delta`): the live attribute
+  /// state, kept current on every change.
+  Map<String, Map<String, dynamic>> get delta =>
+      _delta as Map<String, Map<String, dynamic>>;
+
+  @override
+  Object _renderState(YAbstractRenderer? renderer) =>
       renderMapDelta(renderEntries(), renderer);
+
+  @override
+  Object? _renderChange(YAbstractRenderer? renderer, YIdSet itemsToRender,
+      {bool retainInserts = false,
+      bool retainDeletes = false,
+      YIdSet? insertedItems,
+      Set<String>? keys}) {
+    final change = renderMapDelta(renderEntries(), renderer,
+        itemsToRender: itemsToRender,
+        keys: keys ?? _keysTouchedBy(itemsToRender));
+    return change.isEmpty ? null : change;
+  }
+
+  /// Keys with an item in [ids] (Yjs `computeModifiedFromItems`).
+  Set<String> _keysTouchedBy(YIdSet ids) => {
+        for (final entry in _keyNodes.entries)
+          if (entry.value.any((node) =>
+              ids.intersects(node.id.client, node.id.clock, node.length)))
+            entry.key
+      };
+
+  @override
+  void _applyChangeToState(Object state, Object change) => applyMapDelta(
+      state as Map<String, Map<String, dynamic>>,
+      change as Map<String, Map<String, dynamic>>);
+
+  @override
+  Object? _diffStates(Object a, Object b) {
+    final d = diffMapDeltas(a as Map<String, Map<String, dynamic>>,
+        b as Map<String, Map<String, dynamic>>);
+    return d.isEmpty ? null : d;
+  }
 
   YId? _itemIdForKey(String key) {
     final nodes = _keyNodes[key];
@@ -1290,7 +1504,40 @@ class YArray extends YType {
   /// Yjs v14 `toDelta({ renderer })` (full-state render) as a list delta:
   /// `[{insert: [...], attribution?}]`.
   List<Map<String, dynamic>> toDelta({YAbstractRenderer? renderer}) =>
-      renderChildrenDelta(renderItems(), renderer).done();
+      renderChildrenDelta(renderItems(), renderer ?? _renderer).done();
+
+  /// The maintained delta cache (Yjs `type.delta`): the live rendered state,
+  /// kept current on every change.
+  YDeltaBuilder get delta => _delta as YDeltaBuilder;
+
+  @override
+  Object _renderState(YAbstractRenderer? renderer) =>
+      renderChildrenDelta(renderItems(), renderer);
+
+  @override
+  Object? _renderChange(YAbstractRenderer? renderer, YIdSet itemsToRender,
+      {bool retainInserts = false,
+      bool retainDeletes = false,
+      YIdSet? insertedItems,
+      Set<String>? keys}) {
+    final change = renderChildrenDelta(renderItems(), renderer,
+            itemsToRender: itemsToRender,
+            retainInserts: retainInserts,
+            retainDeletes: retainDeletes,
+            insertedItems: insertedItems)
+        .done();
+    return change.isEmpty ? null : change;
+  }
+
+  @override
+  void _applyChangeToState(Object state, Object change) =>
+      (state as YDeltaBuilder).apply(change);
+
+  @override
+  Object? _diffStates(Object a, Object b) {
+    final d = YDeltaBuilder.diff(a, b).done();
+    return d.isEmpty ? null : d;
+  }
 
   /// Internal history restore that does not allocate CRDT structs.
   void restoreFromJson(List<dynamic> values) {
@@ -1316,6 +1563,20 @@ class YArray extends YType {
     if (index < 0) return (length + index).clamp(0, length);
     return index.clamp(0, length);
   }
+}
+
+/// A rendered-space segment of a [YText] (see `YText._renderedSegments`).
+class _RenderedSegment {
+  final bool alive;
+  final int visibleStart;
+  final int length;
+  final YId? id;
+  _RenderedSegment.alive(this.visibleStart, this.length)
+      : alive = true,
+        id = null;
+  _RenderedSegment.deleted(this.id, this.length)
+      : alive = false,
+        visibleStart = 0;
 }
 
 const _embedKey = '\u0000embed';
@@ -1453,6 +1714,7 @@ class YText extends YType {
   /// `attribution` entry, e.g. `{insert: 'a', attribution: {insert: []}}`,
   /// and attributed formatting with `{format: {key: [...]}}`.
   List<Map<String, dynamic>> toDelta({YAbstractRenderer? renderer}) {
+    renderer ??= _renderer;
     if (renderer != null) {
       return renderChildrenDelta(renderItems(), renderer, textEmbeds: true)
           .done();
@@ -1489,6 +1751,227 @@ class YText extends YType {
     return result;
   }
 
+  /// The maintained delta cache (Yjs `type.delta`): the live rendered state,
+  /// kept current on every change.
+  YDeltaBuilder get delta => _delta as YDeltaBuilder;
+
+  @override
+  Object _renderState(YAbstractRenderer? renderer) =>
+      renderChildrenDelta(renderItems(), renderer, textEmbeds: true);
+
+  @override
+  Object? _renderChange(YAbstractRenderer? renderer, YIdSet itemsToRender,
+      {bool retainInserts = false,
+      bool retainDeletes = false,
+      YIdSet? insertedItems,
+      Set<String>? keys}) {
+    final change = renderChildrenDelta(renderItems(), renderer,
+            textEmbeds: true,
+            itemsToRender: itemsToRender,
+            retainInserts: retainInserts,
+            retainDeletes: retainDeletes,
+            insertedItems: insertedItems)
+        .done();
+    return change.isEmpty ? null : change;
+  }
+
+  /// Yjs change render `toDelta({ renderer, itemsToRender, retainInserts,
+  /// retainDeletes, insertedItems })`.
+  List<Map<String, dynamic>> toChangeDelta(
+          {YAbstractRenderer? renderer,
+          required YIdSet itemsToRender,
+          bool retainInserts = false,
+          bool retainDeletes = false,
+          YIdSet? insertedItems}) =>
+      renderChildrenDelta(renderItems(), renderer ?? _renderer,
+              textEmbeds: true,
+              itemsToRender: itemsToRender,
+              retainInserts: retainInserts,
+              retainDeletes: retainDeletes,
+              insertedItems: insertedItems)
+          .done();
+
+  @override
+  void _applyChangeToState(Object state, Object change) =>
+      (state as YDeltaBuilder).apply(change);
+
+  @override
+  Object? _diffStates(Object a, Object b) {
+    final d = YDeltaBuilder.diff(a, b).done();
+    return d.isEmpty ? null : d;
+  }
+
+  YRenderItem _renderItemOf(_YataNode<_YTextNodePayload> node) => YRenderItem(
+      node.id,
+      node.length,
+      node.deleted,
+      switch (node.payload) {
+        _TextRunPayload(:final text) => YRenderString(text),
+        _EmbedPayload(:final embed) => YRenderEmbed(embed),
+        _FormatPayload(:final key, :final value) => YRenderFormat(key, value),
+      });
+
+  /// Rendered length of [node] under [renderer] (Yjs
+  /// `rendererContentLength`).
+  int _renderedLength(
+          _YataNode<_YTextNodePayload> node, YAbstractRenderer? renderer) =>
+      rendererContentLength(renderer, _renderItemOf(node));
+
+  /// Length of the text as rendered by [renderer].
+  int renderedLength(YAbstractRenderer? renderer) {
+    if (renderer == null) return length;
+    var total = 0;
+    for (final node in _nodes) {
+      total += _renderedLength(node, renderer);
+    }
+    return total;
+  }
+
+  /// Rendered-space segments of the text: alive content (with its visible
+  /// offset) and deleted content still rendered by [renderer].
+  List<_RenderedSegment> _renderedSegments(YAbstractRenderer renderer) {
+    final segments = <_RenderedSegment>[];
+    var visible = 0;
+    for (final node in _nodes) {
+      final vLen = _visibleLength(node);
+      final item = _renderItemOf(node);
+      if (!node.deleted) {
+        final rl = rendererContentLength(renderer, item);
+        if (rl > 0) segments.add(_RenderedSegment.alive(visible, rl));
+        visible += vLen;
+      } else if (renderer.hasItem(item)) {
+        final cs = <YAttributedContent<dynamic>>[];
+        renderer.readContent(
+            cs, node.id.client, node.id.clock, true, item.content, 0);
+        for (final c in cs) {
+          if (c.content.isCountable && c.attrs != null) {
+            segments.add(_RenderedSegment.deleted(
+                YId(node.id.client, c.clock), c.content.length));
+          }
+        }
+      }
+    }
+    return segments;
+  }
+
+  /// Yjs `findPosition` with a renderer: the node index and the visible
+  /// offset where content inserted at rendered position [rpos] goes.
+  (int, int) _locateRenderedInsert(int rpos, YAbstractRenderer renderer) {
+    var count = rpos;
+    var visible = 0;
+    var i = 0;
+    while (i < _nodes.length && count > 0) {
+      final node = _nodes[i];
+      final rl = _renderedLength(node, renderer);
+      if (count < rl) {
+        _splitNodeAt(_nodes, i, count, _sliceTextPayload);
+        if (!node.deleted) visible += count;
+        i++;
+        count = 0;
+        break;
+      }
+      count -= rl;
+      visible += _visibleLength(node);
+      i++;
+    }
+    // Yjs `minimizeFormatChanges`: skip deleted content that does not render
+    // (and, like the Dart insert path, closing format markers)
+    while (i < _nodes.length) {
+      final node = _nodes[i];
+      if (node.deleted) {
+        if (_renderedLength(node, renderer) == 0) {
+          i++;
+          continue;
+        }
+        break;
+      }
+      final payload = node.payload;
+      if (visible > 0 && payload is _FormatPayload && payload.value == null) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    return (i, visible);
+  }
+
+  void _applyDeltaRendered(
+      List<Map<String, Object?>> delta, YAbstractRenderer renderer) {
+    var rpos = 0;
+    for (final op in delta) {
+      final rawAttrs = op['attributes'];
+      final attrs =
+          rawAttrs is Map ? Map<String, Object?>.from(rawAttrs) : null;
+      if (op.containsKey('insert')) {
+        final ins = op['insert'];
+        if (ins is String && ins.isEmpty) continue;
+        final (nodeIdx, visIdx) = _locateRenderedInsert(rpos, renderer);
+        if (ins is String) {
+          _insertContent(visIdx, ins, ins, attrs ?? const {},
+              nodeIndex: nodeIdx);
+          rpos += ins.length;
+        } else {
+          if (ins is YType) _assertValue(ins);
+          final content =
+              ins is YType ? YMap._typeContent(ins) : YEmbedContent(ins);
+          _insertContent(visIdx, _embedChar, content, attrs ?? const {},
+              embed: ins, nodeIndex: nodeIdx);
+          rpos += 1;
+        }
+      } else if (op['retain'] is int) {
+        final n = op['retain'] as int;
+        if (attrs != null && attrs.isNotEmpty) {
+          final ranges = <(int, int)>[];
+          var pos = 0;
+          for (final seg in _renderedSegments(renderer)) {
+            final start = pos > rpos ? pos : rpos;
+            final end =
+                pos + seg.length < rpos + n ? pos + seg.length : rpos + n;
+            if (seg.alive && start < end) {
+              ranges.add((seg.visibleStart + start - pos, end - start));
+            }
+            pos += seg.length;
+            if (pos >= rpos + n) break;
+          }
+          for (final (index, count) in ranges) {
+            format(index, count, attrs);
+          }
+        }
+        rpos += n;
+      } else if (op['delete'] is int) {
+        final n = op['delete'] as int;
+        final ranges = <(int, int)>[];
+        var pos = 0;
+        var stillRendered = 0;
+        for (final seg in _renderedSegments(renderer)) {
+          final start = pos > rpos ? pos : rpos;
+          final end = pos + seg.length < rpos + n ? pos + seg.length : rpos + n;
+          if (start < end) {
+            if (seg.alive) {
+              ranges.add((seg.visibleStart + start - pos, end - start));
+            } else {
+              // deleting already deleted content: store that information
+              // in a meta property, but do nothing
+              final meta = doc?.transactionMeta;
+              if (meta != null) {
+                (meta['attributedDeletes'] ??= YIdSet()) as YIdSet
+                  ..add(
+                      seg.id!.client, seg.id!.clock + start - pos, end - start);
+              }
+              stillRendered += end - start;
+            }
+          }
+          pos += seg.length;
+          if (pos >= rpos + n) break;
+        }
+        for (final (index, count) in ranges.reversed) {
+          delete(index, count);
+        }
+        rpos += stillRendered;
+      }
+    }
+  }
+
   /// Inserts an embed (length 1) at [index]. Supports plain JSON-serializable
   /// objects as well as nested [YType] embeds.
   void insertEmbed(int index, Object? embed, [Map<String, Object?>? attrs]) {
@@ -1503,9 +1986,22 @@ class YText extends YType {
   }
 
   /// Applies a Quill-style delta (insert string/embed, retain, delete).
-  void applyDelta(List<Map<String, Object?>> delta) {
+  ///
+  /// Like Yjs `applyDelta(d, origin, { renderer })`: [origin] becomes the
+  /// transaction origin, and positions are counted in the space rendered by
+  /// [renderer] (default: the active renderer, see [useRenderer]) - deleted
+  /// content that the renderer still renders counts, and deleting it again
+  /// records it in the transaction meta `attributedDeletes`.
+  void applyDelta(List<Map<String, Object?>> delta,
+      {Object? origin, YAbstractRenderer? renderer}) {
     if (doc != null && !doc!.inTransaction) {
-      doc!.transact(() => applyDelta(delta));
+      doc!.transact(() => applyDelta(delta, renderer: renderer),
+          origin: origin);
+      return;
+    }
+    final activeRenderer = renderer ?? _renderer;
+    if (activeRenderer != null) {
+      _applyDeltaRendered(delta, activeRenderer);
       return;
     }
     var index = 0;
@@ -1797,10 +2293,15 @@ class YText extends YType {
     ));
   }
 
-  YId? relativeAnchor(int offset, int assoc) {
+  /// The item anchoring a relative position at [offset]; with a [renderer]
+  /// [offset] counts in the rendered space (Yjs
+  /// `createRelativePositionFromTypeIndex(type, index, assoc, renderer)`).
+  YId? relativeAnchor(int offset, int assoc, {YAbstractRenderer? renderer}) {
     var visible = 0;
     for (final node in _nodes) {
-      final vLen = _visibleLength(node);
+      final vLen = renderer == null
+          ? _visibleLength(node)
+          : _renderedLength(node, renderer);
       if (vLen == 0) continue;
       final end = visible + vLen;
       if (assoc < 0 && offset > visible && offset <= end) {
@@ -1815,7 +2316,8 @@ class YText extends YType {
   }
 
   int resolveAnchor(YId? id, int assoc, int fallback,
-      {bool followRedone = true}) {
+      {bool followRedone = true, YAbstractRenderer? renderer}) {
+    final length = renderer == null ? this.length : renderedLength(renderer);
     if (id == null) return fallback.clamp(0, length);
     var targetId = id;
     final redone = followRedone ? doc?.store.redone : null;
@@ -1827,11 +2329,13 @@ class YText extends YType {
     }
     var visible = 0;
     for (final node in _nodes) {
-      final vLen = _visibleLength(node);
+      final vLen = renderer == null
+          ? _visibleLength(node)
+          : _renderedLength(node, renderer);
       if (node.id.client == targetId.client &&
           targetId.clock >= node.id.clock &&
           targetId.clock < node.id.clock + node.length) {
-        if (node.deleted || vLen == 0) {
+        if ((renderer == null && node.deleted) || vLen == 0) {
           return visible.clamp(0, length);
         }
         final delta = targetId.clock - node.id.clock;
@@ -1895,10 +2399,10 @@ class YText extends YType {
 
   void _insertContent(
       int index, String value, Object content, Map<String, Object?>? attrs,
-      {Object? embed}) {
+      {Object? embed, int? nodeIndex}) {
     if (index < 0 || index > length) throw RangeError.index(index, this);
 
-    final insertNodeIdx =
+    final insertNodeIdx = nodeIndex ??
         _nodeIndexAtVisibleOffset(index, afterClosingMarkers: index > 0);
     final activeAtInsert = _activeAttributesBeforeNodeIndex(insertNodeIdx);
     final parent = _parentItemId ?? parentKey ?? '';

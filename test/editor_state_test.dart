@@ -775,7 +775,25 @@ void main() {
 
     // Make the inserted table the body's sole child to exercise the
     // replacement-paragraph half of deleteTableWithReplacement.
-    final withoutSibling = removeBlock(editor.state, originalParagraph);
+    // (removeBlock keeps a flow's last ¶ — upstream I2 — so the fixture
+    // drops it with the raw primitive.)
+    final plan = planRemoveBlock(editor.state, originalParagraph);
+    final withoutSibling = applyOperation(
+      editor.state,
+      (doc) => removeBlockInTx(
+        doc,
+        RemoveBlockPlan(
+          blockId: plan.blockId,
+          parentId: plan.parentId,
+          prevSiblingId: plan.prevSiblingId,
+          nextSiblingId: plan.nextSiblingId,
+          removingFirstChild: plan.removingFirstChild,
+          removingLastChild: plan.removingLastChild,
+          subtreeIds: plan.subtreeIds,
+          embedContentIds: plan.embedContentIds,
+        ),
+      ),
+    );
     editor = EditorState(
       state: withoutSibling.state,
       selection: editor.selection,
@@ -946,6 +964,7 @@ void main() {
 
   test('editor reducer inserts header and footer template bodies', () {
     var editor = createInitialEditorState();
+    final bodySelection = editor.selection;
     editor = reduceEditor(editor, const InsertHeaderAction());
     final root = getBlock(editor.state, editor.state.rootId)!;
     final headerId = root.attrs['headerBlockId'];
@@ -954,6 +973,13 @@ void main() {
     final repeated = reduceEditor(editor, const InsertHeaderAction());
     expect(identical(repeated.state, editor.state), isTrue);
     expect(repeated.selection.anchor.blockId, editor.selection.anchor.blockId);
+    // TS `insertHeaderFooter`: a caret in a header body has no active
+    // section (no-op), so the footer is inserted from the main body.
+    expect(
+        identical(reduceEditor(editor, const InsertFooterAction()).state,
+            editor.state),
+        isTrue);
+    editor = reduceEditor(editor, SetSelectionAction(bodySelection));
     editor = reduceEditor(editor, const InsertFooterAction());
     expect(getBlock(editor.state, editor.state.rootId)!.attrs['footerBlockId'],
         isA<String>());

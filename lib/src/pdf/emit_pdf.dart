@@ -138,6 +138,12 @@ Uint8List emitPdf(EmitPdfInput input) {
   String imageResourceName(String imageKey) =>
       imageNameByKey.putIfAbsent(imageKey, () => '/Im${imageNameByKey.length}');
 
+  // `opacity` graphics states (`/ca` `/CA`), shared document-wide like fonts.
+  final usedExtGStateByKey = <String, PdfExtGState>{};
+  final extGStateNameByKey = <String, String>{};
+  String extGStateResourceName(String key) => extGStateNameByKey.putIfAbsent(
+      key, () => '/GS${extGStateNameByKey.length}');
+
   final structureTree = input.structureTree;
   final structureBlockIds =
       structureTree != null ? _collectStructureBlockIds(structureTree) : null;
@@ -155,6 +161,7 @@ Uint8List emitPdf(EmitPdfInput input) {
         structureBlockIds: structureBlockIds,
         linkOf: input.linkOf,
         internalTargetOf: input.internalTargetOf,
+        extGStateResourceName: extGStateResourceName,
       ),
     );
     for (final h in res.usedHandles) {
@@ -162,6 +169,9 @@ Uint8List emitPdf(EmitPdfInput input) {
     }
     for (final im in res.usedImages) {
       usedImageByKey.putIfAbsent(im.imageKey, () => im);
+    }
+    for (final gs in res.usedExtGStates) {
+      usedExtGStateByKey.putIfAbsent(gs.key, () => gs);
     }
     perPage.add(_PerPageData(
       content: res.contentBytes,
@@ -200,7 +210,14 @@ Uint8List emitPdf(EmitPdfInput input) {
         }).join(' ')} >>'
       : '';
 
-  final resourcesBody = '<< /Font << $fontDictEntries >>$imageDictEntries >>';
+  // Inline ExtGState dictionaries; absent (byte-identical output) when no
+  // page carries a translucent box.
+  final extGStateDictEntries = usedExtGStateByKey.isNotEmpty
+      ? ' /ExtGState << ${usedExtGStateByKey.values.map((gs) => '${extGStateResourceName(gs.key)} ${gs.toPdfDict()}').join(' ')} >>'
+      : '';
+
+  final resourcesBody =
+      '<< /Font << $fontDictEntries >>$imageDictEntries$extGStateDictEntries >>';
 
   final pagesId = writer.allocate();
   final pageObjIds =

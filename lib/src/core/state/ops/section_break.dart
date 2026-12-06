@@ -158,14 +158,18 @@ SectionBreakPlan buildSectionBreakPlan(
   }
 
   final sectionAttrs = section?.attrs ?? const <String, dynamic>{};
+  // Allocation order as upstream: a split's head, then S′; a break before an
+  // object takes S′ first (upstream mints the fresh ¶ in the transaction).
   SplitBlockPlan? split;
   BlockId? fresh;
+  final BlockId sectionId;
   if (boundary.id == cursor.blockId && boundary.inlineContent != null) {
     split = planSplitBlockAtPosition(state, cursor, allocator);
+    sectionId = allocator.allocate();
   } else {
+    sectionId = allocator.allocate();
     fresh = allocator.allocate();
   }
-  final sectionId = allocator.allocate();
   final finalSectionId = section == null ? allocator.allocate() : null;
   return SectionBreakPlan(
     rootId: state.rootId,
@@ -182,6 +186,9 @@ SectionBreakPlan buildSectionBreakPlan(
 /// Pure document-mutation primitive: applies a [SectionBreakPlan] inside an
 /// already-open transaction.
 void applySectionBreakInTx(TwDoc doc, SectionBreakPlan plan) {
+  if (!doc.inTransaction) {
+    throw StateError('applySectionBreak: must be called inside Y.Doc.transact');
+  }
   // 1. The section-end paragraph E: the split's head, or a fresh empty
   //    paragraph right before the boundary object.
   final split = plan.split;

@@ -43,6 +43,18 @@ void bindAttrRegistry(TwDoc doc, AttrRegistry registry) {
 /// The [AttrRegistry] bound to [doc], or null.
 AttrRegistry? attrRegistryOf(TwDoc doc) => _boundRegistries[doc];
 
+/// Per-key custom equality from the registry bound to [doc] for [keys]
+/// (upstream passes `attrRegistryOf(doc)` to `attrsEqual`); null when none
+/// is bound.
+Map<String, AttrEqualsFn>? boundAttrEquals(TwDoc doc, Iterable<String> keys) {
+  final registry = _boundRegistries[doc];
+  if (registry == null) return null;
+  return {
+    for (final k in keys)
+      if (registry.get(k) case final interp?) k: interp.equals,
+  };
+}
+
 /// The [AttrRegistry] bound to [doc]. Throws when none is bound.
 AttrRegistry requireAttrRegistry(TwDoc doc) {
   final registry = _boundRegistries[doc];

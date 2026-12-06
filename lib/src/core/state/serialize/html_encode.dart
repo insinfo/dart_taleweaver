@@ -18,10 +18,14 @@ import '../../numbering/numbering.dart';
 import '../ops/insert_cross_reference.dart';
 import '../ops/insert_footnote.dart';
 import '../state.dart';
-import 'dart:convert' show htmlEscape;
 
+/// HTML-escape text content (& < > ") — upstream `escapeHtml`.
 String _escapeHtml(String s) {
-  return htmlEscape.convert(s);
+  return s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
 }
 
 String? _strAttr(dynamic value) {
@@ -85,7 +89,16 @@ void Function(String) _makeDropWarner() {
   final warned = <String>{};
   return (String embedType) {
     if (!_warnDropEmbedTypes.contains(embedType)) return;
-    warned.add(embedType);
+    if (!warned.add(embedType)) return;
+    // Dev mode only (upstream `isDevMode()`): asserts are enabled.
+    assert(() {
+      print('[@taleweaver/core] taleweaver-html encode dropped a '
+          'content-bearing "$embedType" embed — the HTML format does not '
+          'support it, so this content is LOST on export. Use the '
+          '"taleweaver-binary" format for lossless, id-preserving '
+          'interchange.');
+      return true;
+    }());
   };
 }
 
@@ -102,16 +115,25 @@ class _EncodeCtx {
   final void Function(String) warnDrop;
   final String Function(EmbedItem item) encodeCrossReference;
 
+  /// True iff the bookmark-start marker of `id` at unit `offset` of `blockId`
+  /// is its id's live (paired) start.
+  final bool Function(String id, BlockId blockId, int offset) isLiveStart;
+
   const _EncodeCtx({
     required this.warnDrop,
     required this.encodeCrossReference,
+    required this.isLiveStart,
   });
 }
 
-String _encodeInline(InlineContent? content, _EncodeCtx ctx) {
+String _encodeInline(Block block, _EncodeCtx ctx) {
+  final content = block.inlineContent;
   if (content == null) return '';
   var out = '';
+  var offset = 0;
   for (final item in content.items) {
+    final at = offset;
+    offset += item is TextItem ? item.text.length : 1;
     if (item is TextItem) {
       out += _wrapMarks(_escapeHtml(item.text), item.attrs);
     } else if (item is EmbedItem) {
@@ -125,15 +147,14 @@ String _encodeInline(InlineContent? content, _EncodeCtx ctx) {
           _strAttr(item.properties['alt']),
         );
       } else if (item.embedType == bookmarkStartEmbedType) {
+        // Word's HTML output: a bookmark is a point anchor at its (live)
+        // start; its end marker emits nothing.
         final bmId = _strAttr(item.properties['bookmarkId']);
-        if (bmId != null && bmId.isNotEmpty) {
-          out += '<a id="${_escapeHtml(bmId)}">';
+        if (bmId != null && ctx.isLiveStart(bmId, block.id, at)) {
+          out += '<a id="${_escapeHtml(bmId)}"></a>';
         }
       } else if (item.embedType == bookmarkEndEmbedType) {
-        final bmId = _strAttr(item.properties['bookmarkId']);
-        if (bmId != null && bmId.isNotEmpty) {
-          out += '</a>';
-        }
+        // Nothing: the anchor is a point.
       } else if (item.embedType == crossReferenceEmbedType) {
         out += ctx.encodeCrossReference(item);
       } else {
@@ -145,7 +166,7 @@ String _encodeInline(InlineContent? content, _EncodeCtx ctx) {
 }
 
 String _encodeLeaf(Block block, _EncodeCtx ctx) {
-  final inner = _encodeInline(block.inlineContent, ctx);
+  final inner = _encodeInline(block, ctx);
   switch (block.type) {
     case 'heading':
       final level = _headingLevel(block.attrs);
@@ -335,7 +356,7 @@ String _encodeBlockList(
         final level = levelRaw != null && levelRaw >= 0 ? levelRaw.toInt() : 0;
         runItems.add(_RunItem(
           level: level,
-          inner: _encodeInline(itemBlock.inlineContent, ctx),
+          inner: _encodeInline(itemBlock, ctx),
           value: counters[itemBlock.id]?.value,
         ));
         j++;
@@ -388,6 +409,12 @@ String encodeHtml(State state) {
 
   final ctx = _EncodeCtx(
     warnDrop: _makeDropWarner(),
+    isLiveStart: (id, blockId, offset) {
+      final start = pairs()[id]?.start;
+      return start != null &&
+          start.blockId == blockId &&
+          start.offset == offset + 1;
+    },
     encodeCrossReference: (item) {
       final bmId = _strAttr(item.properties['bookmarkId']);
       final targetId = _strAttr(item.properties['targetId']);

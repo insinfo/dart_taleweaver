@@ -103,4 +103,15 @@ class TabStop {
         alignment: TabAlignment.fromString(json['alignment'] as String),
         leader: LeaderStyle.fromString(json['leader'] as String),
       );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TabStop &&
+          other.position == position &&
+          other.alignment == alignment &&
+          other.leader == leader;
+
+  @override
+  int get hashCode => Object.hash(position, alignment, leader);
 }

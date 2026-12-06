@@ -3,6 +3,7 @@ library;
 import 'doc.dart';
 import 'encoding.dart';
 import 'id.dart';
+import 'renderer.dart';
 import 'structs.dart';
 import 'types.dart';
 
@@ -29,15 +30,17 @@ class YRelativePosition {
       };
 }
 
+/// Yjs `createRelativePositionFromTypeIndex(type, offset, assoc,
+/// renderer)`: with a [renderer], [offset] counts in the rendered space.
 YRelativePosition createRelativePosition(YText type, int offset,
-    {int assoc = 0}) {
-  if (offset < 0 || offset > type.length)
+    {int assoc = 0, YAbstractRenderer? renderer}) {
+  if (offset < 0 || offset > type.renderedLength(renderer))
     throw RangeError('Relative position outside text');
   return YRelativePosition(
       type: type,
       offset: offset,
       assoc: assoc,
-      item: type.relativeAnchor(offset, assoc));
+      item: type.relativeAnchor(offset, assoc, renderer: renderer));
 }
 
 YRelativePosition? relativePositionFromJson(
@@ -113,17 +116,22 @@ class YAbsolutePosition {
 /// default) an anchor whose item was deleted and later restored by an undo
 /// manager follows the restored item; otherwise it resolves against the
 /// original (deleted) item.
+///
+/// With a [renderer] the result counts in the rendered space (Yjs
+/// `createAbsolutePositionFromRelativePosition(rpos, doc, follow,
+/// renderer)`).
 YAbsolutePosition? createAbsolutePosition(YRelativePosition relative, YDoc doc,
-    {bool followUndoneDeletions = true}) {
+    {bool followUndoneDeletions = true, YAbstractRenderer? renderer}) {
   if (!identical(relative.type.doc, doc)) return null;
   if (relative.offset < 0 ||
-      (relative.item == null && relative.offset > relative.type.length))
+      (relative.item == null &&
+          relative.offset > relative.type.renderedLength(renderer)))
     return null;
   return YAbsolutePosition(
       type: relative.type,
       offset: relative.type.resolveAnchor(
           relative.item, relative.assoc, relative.offset,
-          followRedone: followUndoneDeletions),
+          followRedone: followUndoneDeletions, renderer: renderer),
       assoc: relative.assoc);
 }
 

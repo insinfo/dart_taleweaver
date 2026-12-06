@@ -159,6 +159,10 @@ class TwUndoManager {
   Map<String, Map<String, dynamic>>? _batchSuggestionsBefore;
   Map<String, dynamic>? _batchDocumentMetaBefore;
 
+  /// A nested batch was aborted (its error may have been swallowed by the
+  /// outer run): ending the outermost batch rolls everything back and throws.
+  bool _batchPoisoned = false;
+
   TwUndoManager(
     this._doc, {
     this.maxStackDepth = 500,
@@ -187,14 +191,25 @@ class TwUndoManager {
       _batchCommentsBefore = _doc.snapshotComments();
       _batchSuggestionsBefore = _doc.snapshotSuggestions();
       _batchDocumentMetaBefore = _doc.snapshotMeta();
+      _batchPoisoned = false;
     }
     _batchDepth++;
   }
 
   /// Close a batch transaction. On the outermost close, forces the next edit
   /// to start a new undo group.
+  ///
+  /// Throws (after rolling the whole transaction back) when a nested batch
+  /// was aborted inside it (TS `History.endBatch`).
   void endBatch() {
     if (_batchDepth <= 0) return;
+    if (_batchDepth == 1 && _batchPoisoned) {
+      abortBatch();
+      throw StateError(
+        'TRANSACTION: a nested transaction failed; the whole transaction was '
+        'rolled back',
+      );
+    }
     _batchDepth--;
     if (_batchDepth == 0) {
       _clearBatch();
@@ -207,7 +222,13 @@ class TwUndoManager {
   void abortBatch() {
     if (_batchDepth <= 0) return;
     _batchDepth--;
+    if (_batchDepth > 0) {
+      // An inner batch closes and POISONS the outermost one.
+      _batchPoisoned = true;
+      return;
+    }
     if (_batchDepth == 0) {
+      _batchPoisoned = false;
       if (_batchCommitted && _undoStack.isNotEmpty) {
         _undoStack.removeLast();
       }
@@ -330,7 +351,10 @@ class TwUndoManager {
         ..listDefsAfter = item.listDefsAfter
         ..commentsAfter = item.commentsAfter
         ..suggestionsAfter = item.suggestionsAfter
-        ..documentMetaAfter = item.documentMetaAfter;
+        ..documentMetaAfter = item.documentMetaAfter
+        // The pause window runs from the LAST edit of the group (TS
+        // `lastEditTime`), not its first.
+        ..timestampMs = item.timestampMs ?? previous.timestampMs;
       final before = (previous.meta[_selKey] as SelectionEntry?)?.before;
       final after = (item.meta[_selKey] as SelectionEntry?)?.after;
       previous.meta[_selKey] = SelectionEntry(before: before, after: after);
@@ -388,7 +412,9 @@ class TwUndoManager {
       _doc.restoreListDefs(item.listDefsBefore);
       _doc.restoreComments(item.commentsBefore);
       _doc.restoreSuggestions(item.suggestionsBefore);
-      _doc.restoreMeta(item.documentMetaBefore);
+      // Only the meta keys this item changed are reverted: direct writes
+      // made outside the capture survive (TS does not undo-track meta).
+      _restoreMetaDelta(item.documentMetaAfter, item.documentMetaBefore);
     });
 
     // Push to redo stack.
@@ -417,7 +443,7 @@ class TwUndoManager {
       _doc.restoreListDefs(item.listDefsAfter);
       _doc.restoreComments(item.commentsAfter);
       _doc.restoreSuggestions(item.suggestionsAfter);
-      _doc.restoreMeta(item.documentMetaAfter);
+      _restoreMetaDelta(item.documentMetaBefore, item.documentMetaAfter);
     });
 
     // Push back to undo stack.
@@ -511,6 +537,21 @@ class TwUndoManager {
     if (a == null || b == null) return false;
     if (a is String || a is num || a is bool) return false;
     return _same(a, b);
+  }
+
+  /// Move the meta keys that differ between [from] and [to] to their [to]
+  /// value, leaving every other (uncaptured) key alone.
+  void _restoreMetaDelta(Map<String, dynamic> from, Map<String, dynamic> to) {
+    for (final k in {...from.keys, ...to.keys}) {
+      final unchanged = from.containsKey(k) == to.containsKey(k) &&
+          _same(<String, dynamic>{'v': from[k]}, <String, dynamic>{'v': to[k]});
+      if (unchanged) continue;
+      if (to.containsKey(k)) {
+        _doc.meta[k] = to[k];
+      } else {
+        _doc.meta.remove(k);
+      }
+    }
   }
 
   bool _same(Object a, Object b) =>

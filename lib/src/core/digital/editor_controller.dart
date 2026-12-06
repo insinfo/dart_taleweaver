@@ -1,7 +1,10 @@
 library;
 
+import '../components/component_registry.dart';
+import '../editor/editor.dart' show Editor;
 import '../editor/editor_action.dart';
 import '../editor/editor_state.dart';
+import '../editor/extensions.dart' as ext;
 import '../editor/reconcile_foreign_change.dart' as foreign;
 import '../state/block_id.dart';
 import '../state/block_position.dart';
@@ -24,7 +27,12 @@ class DigitalEditorController {
     EditorState? initial,
     this.mac = false,
     this.config = const EditorConfig(),
-  }) : _editor = initial ?? createInitialEditorState(config: config);
+  }) : _editor = initial ?? createInitialEditorState(config: config) {
+    // A malformed host keymap fails when the controller is created (as the
+    // TS `createEditor` does), not on the first key press.
+    final keymap = config.extensions?.keymap;
+    if (keymap != null) ext.compileKeymap(keymap);
+  }
 
   EditorState get editor => _editor;
   bool get isComposing => _isComposing;
@@ -67,7 +75,7 @@ class DigitalEditorController {
       _listeners.remove(listener);
 
   EditorState dispatch(EditorAction action) {
-    final next = reduceEditor(_editor, action, config);
+    final next = _reduce(_editor, action);
     if (!identical(next, _editor)) {
       _editor = next;
       for (final listener in List<EditorStateListener>.of(_listeners)) {
@@ -87,7 +95,7 @@ class DigitalEditorController {
   EditorState dispatchAll(Iterable<EditorAction> actions) {
     var next = _editor;
     for (final action in actions) {
-      next = reduceEditor(next, action, config);
+      next = _reduce(next, action);
     }
     if (!identical(next, _editor)) {
       _editor = next;
@@ -121,6 +129,84 @@ class DigitalEditorController {
     }
     return _editor;
   }
+
+  /// Runs [action] through the full editor pipeline over [current] — the
+  /// mutable [Editor]'s in-place reducer, as the TS digital controller's
+  /// `editor.dispatch` does: besides the document reducer it applies host
+  /// input rules, tracks triggers, keeps atomic marks whole, carries typing
+  /// attributes and records the document change chain (`lastChange`, which
+  /// position mapping and `basedOn` versions walk).
+  ///
+  /// Returns [current] itself when nothing observable changed.
+  EditorState _reduce(EditorState current, EditorAction action) {
+    final shell = Editor.fromState(current, config);
+    reduceEditorInPlace(shell, action);
+    final next = shell.toEditorState();
+    return _unchanged(current, next) ? current : next;
+  }
+
+  static bool _unchanged(EditorState a, EditorState b) =>
+      identical(a.state, b.state) &&
+      a.selection == b.selection &&
+      identical(a.storedAttrs, b.storedAttrs) &&
+      a.activeTrigger == b.activeTrigger &&
+      identical(a.lastProposal, b.lastProposal) &&
+      a.containerWidth == b.containerWidth &&
+      a.caretPageHint == b.caretPageHint &&
+      a.caretAffinity == b.caretAffinity &&
+      a.anchorAffinity == b.anchorAffinity &&
+      a.targetX == b.targetX;
+
+  /// A mutable [Editor] view over the current state for host commands. Every
+  /// action dispatched through [dispatch] goes through this controller, and
+  /// the view follows the new state, so a command dispatching several steps
+  /// reads its own effects.
+  ({Editor editor, void Function(EditorAction action) dispatch})
+      _commandView() {
+    final view = Editor.fromState(_editor, config);
+    void viewDispatch(EditorAction action) {
+      dispatch(action);
+      view.internalFields
+          .restoreFrom(Editor.fromState(_editor, config).internalFields);
+    }
+
+    return (editor: view, dispatch: viewDispatch);
+  }
+
+  /// Runs a host [Command] against the current state; its dispatches go
+  /// through this controller. Returns whether it ran.
+  bool executeCommand(ext.Command command) {
+    final view = _commandView();
+    return command(view.editor, view.dispatch);
+  }
+
+  /// Runs the named command of `config.extensions.commands`. Returns whether
+  /// the command exists and ran.
+  bool runCommand(String name) {
+    final command =
+        ext.resolveCommand(ext.NamedKeyBinding(name), config.extensions);
+    return command != null && executeCommand(command);
+  }
+
+  /// Consults the host keymap (`config.extensions.keymap`) for [event]:
+  /// [KeyBindingResult.handled] when a bound command ran,
+  /// [KeyBindingResult.blocked] for an explicitly unbound (`null`) key, and
+  /// [KeyBindingResult.fallback] when the backend defaults apply.
+  ext.KeyBindingResult runKeyBinding(
+      ext.KeyEventLike event, ext.ModConvention mod) {
+    final extensions = config.extensions;
+    if (extensions?.keymap == null) return ext.KeyBindingResult.fallback;
+    final view = _commandView();
+    return ext.runKeyBinding(
+        extensions, event, mod, view.editor, view.dispatch);
+  }
+
+  /// Whether `EscapeAction` would change anything now (an object selection
+  /// to collapse or an active trigger to end).
+  bool escapeWouldChange() => ext.escapeWouldChange(
+        Editor.fromState(_editor, config),
+        config.componentRegistry ?? createDefaultComponentRegistry(),
+      );
 
   EditorState? beforeInput(DigitalInputEvent event) {
     final action = mapBeforeInput(event);

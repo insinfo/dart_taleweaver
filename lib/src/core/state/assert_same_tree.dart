@@ -85,3 +85,33 @@ void assertNeighborsInSameTree(
     }
   }
 }
+
+/// Upstream-shaped guard (`assertSameTree(document, expectedKind,
+/// neighborIds, opName)`): every non-null id in [neighborIds] must resolve to
+/// [expectedKind]; the FIRST mismatch (a different tree, or unresolved)
+/// throws a descriptive [StateError] naming [opName].
+void assertNeighborsInTree(
+  State state,
+  ResolvedBlockKind expectedKind,
+  List<BlockId?> neighborIds,
+  String opName,
+) {
+  for (final id in neighborIds) {
+    if (id == null) continue;
+    final resolved = resolveBlock(state, id);
+    if (resolved == null) {
+      throw StateError(
+        '$opName: neighbor block "$id" resolves to no tree — expected it in '
+        'the "${expectedKind.name}" tree; the op is about to write across '
+        'trees (state corruption).',
+      );
+    }
+    if (resolved.kind != expectedKind) {
+      throw StateError(
+        '$opName: neighbor block "$id" lives in the "${resolved.kind.name}" '
+        'tree but the reference block is in the "${expectedKind.name}" tree; '
+        'the op is about to write across trees (state corruption).',
+      );
+    }
+  }
+}

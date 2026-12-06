@@ -23,6 +23,8 @@ import '../../inline_content.dart';
 import '../../state.dart';
 import '../../suggestions.dart';
 import '../../tw_doc.dart';
+import '../../span_iteration.dart' show clipSpanToText;
+import '../../grapheme_snap.dart';
 
 import 'insert.dart';
 import '../insert_blocks_after.dart'; // for SiblingBlockInit
@@ -109,13 +111,43 @@ List<InlineItem> _tagInsertionRuns(List<InlineItem> items, SuggestionId insId) {
   }).toList();
 }
 
+/// The trackable inline items of a fragment line: content embeds (image,
+/// tab, inline hard-break, …) are DROPPED — a suggested paste tracks text runs
+/// only (upstream `filterLineContentItems`). Both [_fragmentLineItems] and
+/// [_fragmentLineLength] consume it so the tagged items and the caret offset
+/// stay in sync.
+List<InlineItem> _filterLineContentItems(SiblingBlockInit line) => [
+      for (final item in line.inlineContent?.items ?? const <InlineItem>[])
+        if (item is! EmbedItem) item,
+    ];
+
 List<InlineItem> _fragmentLineItems(SiblingBlockInit line, SuggestionId insId) {
-  final items = line.inlineContent?.items ?? [];
-  return _tagInsertionRuns(List<InlineItem>.from(items), insId);
+  return _tagInsertionRuns(_filterLineContentItems(line), insId);
 }
 
 int _fragmentLineLength(SiblingBlockInit line) {
-  return inlineContentLength(line.inlineContent ?? const InlineContent([]));
+  return inlineContentLength(InlineContent(_filterLineContentItems(line)));
+}
+
+/// [span] normalized forward with its endpoints snapped OUT to grapheme
+/// boundaries (start backward, end forward; a collapsed span snaps backward)
+/// — computed ONCE so the strike, the cut and the insert use the same offsets
+/// (upstream `snapSpanOut`).
+Span snapSpanOut(State state, Span span) {
+  final start = spanStart(state, span);
+  final end = spanEnd(state, span);
+  List<InlineItem> itemsOf(BlockId id) =>
+      resolveBlock(state, id)?.block.inlineContent?.items ?? const [];
+  final s = Position(
+      blockId: start.blockId,
+      offset: snapOffset(itemsOf(start.blockId), start.offset));
+  final collapsed = start.blockId == end.blockId && start.offset == end.offset;
+  final e = collapsed
+      ? s
+      : Position(
+          blockId: end.blockId,
+          offset: snapOffset(itemsOf(end.blockId), end.offset, 1));
+  return createSpan(s, e);
 }
 
 int _itemsLength(List<InlineItem> items) =>
@@ -128,7 +160,11 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
     ReplaceSuggestionInput input,
     IdAllocator allocator,
     [Map<String, AttrEqualsFn>? customEquals]) {
-  final at = spanStart(state, span);
+  // TS: the fragment goes at the start of the span's TEXT (`clipSpanToText`:
+  // after an object start) — a covered object stays in place.
+  final rawSpan = span;
+  span = snapSpanOut(state, span);
+  final at = snapSpanOut(state, clipSpanToText(state, rawSpan)).anchor;
   final resolved = resolveBlock(state, at.blockId);
   if (resolved == null || resolved.block.inlineContent == null) {
     throw StateError(

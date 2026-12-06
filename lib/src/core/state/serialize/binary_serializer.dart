@@ -30,9 +30,12 @@ class _BinaryDocumentSerializer implements DocumentSerializer<Uint8List> {
       final jsonStr = utf8.decoder.convert(source);
       final data = jsonDecode(jsonStr) as Map<String, dynamic>;
 
+      // Read the wire's own rootId: `TwDoc.fromJson` seeds a placeholder one,
+      // which would let a root-less payload through (TS: `getMetaRootId`).
+      final meta = data['meta'];
+      final rootIdVal = meta is Map ? meta['rootId'] : null;
       final doc = TwDoc.fromJson(data);
 
-      final rootIdVal = doc.meta['rootId'];
       if (rootIdVal == null || rootIdVal is! String) {
         throw MalformedDocumentError(binaryFormat);
       }

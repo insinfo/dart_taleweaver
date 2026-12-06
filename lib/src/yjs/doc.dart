@@ -41,11 +41,24 @@ class YTransaction {
   /// Items deleted by this transaction (Yjs `transaction.deleteSet`).
   final YIdSet deleteSet;
 
+  /// Yjs `transaction.local`: `false` for transactions created by
+  /// `applyUpdate` (remote changes).
+  final bool local;
+
+  /// Yjs `transaction.meta`: free-form metadata attached while the
+  /// transaction ran (see [YDoc.transactionMeta]).
+  final Map<Object?, Object?> meta;
+
   YTransaction(this.doc, this.origin, this.events,
-      {YStateVector? beforeState, YStateVector? afterState, YIdSet? deleteSet})
+      {YStateVector? beforeState,
+      YStateVector? afterState,
+      YIdSet? deleteSet,
+      this.local = true,
+      Map<Object?, Object?>? meta})
       : beforeState = beforeState ?? YStateVector(),
         afterState = afterState ?? YStateVector(),
-        deleteSet = deleteSet ?? YIdSet();
+        deleteSet = deleteSet ?? YIdSet(),
+        meta = meta ?? {};
 
   Map<YType, List<YEvent>>? _changedParentTypes;
 
@@ -95,6 +108,7 @@ class YDoc {
   final Map<String, YType> _share = {};
   final List<YDocObserver> _afterTransaction = [];
   final List<YBeforeTransactionObserver> _beforeTransaction = [];
+  final List<YDocObserver> _beforeObserverCalls = [];
   final List<YUpdateObserver> _updateObservers = [];
   final List<YEncodedUpdateObserver> _updateV1Observers = [];
   final List<YEncodedUpdateObserver> _updateV2Observers = [];
@@ -108,6 +122,8 @@ class YDoc {
   final Set<YDoc> _pendingSubdocsLoaded = {};
   int _transactionDepth = 0;
   Object? _origin;
+  bool _local = true;
+  Map<Object?, Object?>? _meta;
   YStateVector? _beforeState;
   YStateVector? _beforeClocks;
   bool _cleanupRunning = false;
@@ -259,8 +275,12 @@ class YDoc {
     for (final observer in List<YLifecycleObserver>.of(_destroyObservers)) {
       observer();
     }
+    for (final type in List<YType>.of(_share.values)) {
+      type.destroy();
+    }
     _afterTransaction.clear();
     _beforeTransaction.clear();
+    _beforeObserverCalls.clear();
     _updateObservers.clear();
     _updateV1Observers.clear();
     _updateV2Observers.clear();
@@ -426,6 +446,17 @@ class YDoc {
     }
   }
 
+  /// Yjs `doc.on('beforeObserverCalls')`: called during the transaction
+  /// cleanup before any type observer runs.
+  void onBeforeObserverCalls(YDocObserver observer) =>
+      _beforeObserverCalls.add(observer);
+  void offBeforeObserverCalls(YDocObserver observer) =>
+      _beforeObserverCalls.remove(observer);
+
+  /// Yjs `transaction.meta` of the running transaction (`null` outside a
+  /// transaction).
+  Map<Object?, Object?>? get transactionMeta => _meta;
+
   void onAfterTransaction(YDocObserver observer) =>
       _afterTransaction.add(observer);
   void offAfterTransaction(YDocObserver observer) =>
@@ -465,10 +496,14 @@ class YDoc {
     transact(() => store.gcIdSet(ids, gcFilter ?? (_) => true));
   }
 
-  T transact<T>(T Function() callback, {Object? origin}) {
+  /// Runs [callback] in a transaction. [local] is `false` for remote
+  /// changes (Yjs `transact(doc, f, origin, local)`).
+  T transact<T>(T Function() callback, {Object? origin, bool local = true}) {
     _transactionDepth++;
     if (_transactionDepth == 1) {
       _origin = origin;
+      _local = local;
+      _meta = {};
       _beforeState = store.stateVector;
       _beforeClocks = _storeClocks();
       store.transactionDeletes = YIdSet();
@@ -484,6 +519,8 @@ class YDoc {
       if (_transactionDepth == 0) {
         final cleanup = _TransactionCleanup(
           origin: _origin,
+          local: _local,
+          meta: _meta ?? {},
           events: List<YEvent>.of(_pendingEvents),
           beforeState: _beforeClocks ?? YStateVector(),
           afterState: _storeClocks(),
@@ -499,6 +536,8 @@ class YDoc {
         _pendingSubdocsRemoved.clear();
         _pendingSubdocsLoaded.clear();
         _origin = null;
+        _local = true;
+        _meta = null;
         _beforeState = null;
         if (_cleanupRunning) {
           // Like Yjs `cleanupTransactions`: a transaction started by an
@@ -541,7 +580,12 @@ class YDoc {
     final transaction = YTransaction(this, cleanup.origin, events,
         beforeState: cleanup.beforeState,
         afterState: cleanup.afterState,
-        deleteSet: cleanup.deleteSet);
+        deleteSet: cleanup.deleteSet,
+        local: cleanup.local,
+        meta: cleanup.meta);
+    for (final observer in List<YDocObserver>.of(_beforeObserverCalls)) {
+      guarded(() => observer(transaction));
+    }
     if (events.isNotEmpty) {
       final deepNotified = <YType>{};
       final targets = <YType>{for (final event in events) event.target};
@@ -549,6 +593,9 @@ class YDoc {
         type.notifyTransaction(events, deepNotified,
             transaction: transaction, errors: errors);
       }
+      // the RDT `delta` channel / maintained delta caches (Yjs
+      // `cleanupTransactions`, after the deep observers)
+      yTypesApplyTransactionDeltas(transaction, guarded);
     }
     if (cleanup.subdocsAdded.isNotEmpty ||
         cleanup.subdocsRemoved.isNotEmpty ||
@@ -1134,6 +1181,8 @@ const _embedPlaceholder = '\uFFFC';
 
 class _TransactionCleanup {
   final Object? origin;
+  final bool local;
+  final Map<Object?, Object?> meta;
   final List<YEvent> events;
   final YStateVector beforeState;
   final YStateVector afterState;
@@ -1144,6 +1193,8 @@ class _TransactionCleanup {
 
   _TransactionCleanup({
     required this.origin,
+    required this.local,
+    required this.meta,
     required this.events,
     required this.beforeState,
     required this.afterState,

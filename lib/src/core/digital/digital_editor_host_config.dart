@@ -22,6 +22,19 @@ typedef DigitalEditorHostSelectionCallback = void Function(Selection selection);
 typedef DigitalEditorHostSurfaceCallback = void Function(
     web.HTMLElement surface);
 
+/// Whether a host applies peer changes written to its shared document (TS
+/// `remoteChanges`).
+enum DigitalRemoteChanges {
+  /// Every transaction with a foreign origin (a peer's write, made under a
+  /// transaction origin) is applied as one `ApplyForeignChangeAction`.
+  observe,
+
+  /// Peer writes are not observed; the embedding application reconciles them
+  /// itself (`DigitalEditorController.reconcileForeignChange`), e.g. when
+  /// several hosts share one controller.
+  ignore,
+}
+
 /// Browser-only options for [DigitalEditorHost].
 ///
 /// This intentionally contains no toolbar, ruler, pagination, or styling
@@ -129,6 +142,12 @@ class DigitalEditorHostConfig {
   /// highlights too (ids prefixed `tw-`).
   final DecorationPointerDomCallback? onDecorationPointer;
 
+  /// Peer-change observation. Defaults to [DigitalRemoteChanges.ignore]
+  /// (unlike TS, whose controller owns its editor): Dart hosts commonly share
+  /// one controller (document + header / footer surfaces), and exactly one
+  /// observer per controller may apply a peer change.
+  final DigitalRemoteChanges remoteChanges;
+
   const DigitalEditorHostConfig({
     this.componentRegistry,
     this.attrRegistry,
@@ -165,6 +184,7 @@ class DigitalEditorHostConfig {
     this.onCompositionEnd,
     this.decorations,
     this.onDecorationPointer,
+    this.remoteChanges = DigitalRemoteChanges.ignore,
   }) : readOnly = readonly ?? readOnly;
 
   /// Portuguese/TypeScript-style spelling retained as a convenience alias.

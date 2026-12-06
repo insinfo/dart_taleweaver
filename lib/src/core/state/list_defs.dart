@@ -75,6 +75,23 @@ Map<String, ListDef> getListDefsForState(State state) {
   return out;
 }
 
+/// The def stored for [listId] in [doc], or null when unknown
+/// (upstream `getListDef`).
+ListDef? getListDef(TwDoc doc, String listId) {
+  final raw = doc.listDefs[listId];
+  if (raw == null) return null;
+  final levelsRaw = raw['levels'] as List? ?? const [];
+  return ListDef(levels: [
+    for (final l in levelsRaw)
+      if (l is Map)
+        ListLevelConfig(
+          style: l['style'] as String? ?? 'decimal',
+          start: l['start'] as int? ?? 1,
+          restart: l['restart'] as String? ?? 'none',
+        ),
+  ]);
+}
+
 /// Upstream alias for [getListDefsForState].
 Map<String, ListDef> getListDefsForDocument(Document document) =>
     getListDefsForState(document);

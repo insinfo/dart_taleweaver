@@ -759,7 +759,7 @@ class YStructUpdateCodec {
           }
         }
       }
-    }, origin: origin ?? 'remote');
+    }, origin: origin ?? 'remote', local: false);
   }
 
   static List<YStruct> _applyDecoded(YStructStore store, YStructUpdate update) {
@@ -1065,3 +1065,11 @@ YStructUpdate _obfuscate(YStructUpdate update,
 }
 
 String _formatCacheKey(dynamic value) => jsonEncode(value);
+
+/// Yjs `cloneDoc(ydoc, opts)`: a new document holding the full state of
+/// [ydoc] (`applyUpdate(clone, encodeStateAsUpdate(ydoc))`).
+YDoc cloneDoc(YDoc ydoc, {int? clientId, String? guid}) {
+  final clone = YDoc(clientId: clientId, guid: guid);
+  applyUpdate(clone, encodeStateAsUpdate(ydoc));
+  return clone;
+}

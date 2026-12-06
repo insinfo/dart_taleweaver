@@ -290,8 +290,14 @@ InlineContent? _readInlineContent(dynamic raw) {
             attrs: _readAttrs(itemRaw['attrs']),
           ));
         } else if (kind == 'embed') {
+          final embedType = itemRaw['embedType'];
+          if (embedType is! String) {
+            // TS `y-inline.ts` A11 storage guard.
+            throw StateError('inline content: malformed embed (expected '
+                '{ embedType, properties })');
+          }
           items.add(EmbedItem(
-            embedType: itemRaw['embedType'] as String? ?? '',
+            embedType: embedType,
             attrs: _readAttrs(itemRaw['attrs']),
             properties: itemRaw['properties'] is Map
                 ? Map<String, dynamic>.from(itemRaw['properties'] as Map)

@@ -5,6 +5,7 @@ library;
 
 import '../attrs.dart';
 import '../block.dart';
+import '../block_compare.dart';
 import '../block_id.dart';
 import '../block_position.dart';
 import '../block_schema.dart';
@@ -12,10 +13,13 @@ import '../block_traversal.dart';
 import '../clone_pasted_subtree.dart';
 import '../inline_content.dart';
 import '../list_defs.dart';
+import '../mark_attrs.dart';
 import '../state.dart';
 import '../suggestions.dart';
 import '../tw_doc.dart';
 import 'delete_range.dart';
+import 'insert_footnote.dart' show footnoteAnchorEmbedType;
+import 'split_block.dart';
 
 /// Result of [insertFragment]: standard [OperationResult] plus the caret landing
 /// [endPosition].
@@ -29,15 +33,58 @@ class InsertFragmentResult extends OperationResult {
   });
 }
 
-/// Insert [fragment] into [document] at [selection].
+/// A top-level fragment item: a leaf (its re-keyed items) or a container
+/// (its whole cloned subtree).
+sealed class _Item {
+  const _Item();
+}
+
+class _Leaf extends _Item {
+  final String type;
+  final Map<String, dynamic> attrs;
+  final List<InlineItem> items;
+  final ReadonlyAttrs? markAttrs;
+
+  const _Leaf({
+    required this.type,
+    required this.attrs,
+    required this.items,
+    this.markAttrs,
+  });
+
+  _Leaf copyWith({Map<String, dynamic>? attrs, List<InlineItem>? items}) =>
+      _Leaf(
+        type: type,
+        attrs: attrs ?? this.attrs,
+        items: items ?? this.items,
+        markAttrs: markAttrs,
+      );
+}
+
+class _Container extends _Item {
+  final ClonedSubtree cloned;
+
+  const _Container(this.cloned);
+}
+
+/// Insert [fragment] into [document] at [selection] in DIRECT mode (port of
+/// `insertFragment`).
 ///
-/// - If [selection] is non-collapsed, deletes the selected range first.
-/// - Re-keys all suggestion IDs and suggestion groups in [fragment].
-/// - Remaps `listId`s and copies `listDefs` from [fragment].
-/// - Clones all blocks and `embedContents` with fresh [BlockId]s (applying
-///   Word's duplicate-bookmark paste rule).
-/// - Handles single-leaf inline paste, multi-block paste, and container/table
-///   paste across all three trees (main, embed, template).
+/// - Cross-context selection → identity no-op.
+/// - Non-collapsed selection → [deleteRange] first; the caret is the seam it
+///   leaves ([deleteRangeSeam]).
+/// - Empty fragment → identity no-op.
+/// - One top-level leaf → inline merge at the caret.
+/// - Otherwise the caret block is split (Word: the HEAD takes the new id, the
+///   caret block keeps its id as the suffix); the first leaf merges into the
+///   head, the last leaf prepends to the suffix, and the middle items
+///   (containers + leaves) are spliced between them. At offset 0 with no
+///   leading leaf (or at the end with no trailing leaf) the split is skipped.
+/// - A table pasted inside a table cell is flattened to its cell leaves; list
+///   levels are re-based onto the caret's level; footnote anchors are
+///   stripped when pasting into an embed body; an empty caret block at
+///   offset 0 adopts the first leaf's type + attrs.
+/// - Fragment `listDefs` and suggestion records are copied under fresh ids.
 InsertFragmentResult insertFragment(
   Document document,
   Span selection,
@@ -46,262 +93,443 @@ InsertFragmentResult insertFragment(
 }) {
   final alloc = allocator ?? productionAllocator;
 
-  // 1. Delete non-collapsed selection first.
+  // Step 1: cross-context guard → identity no-op.
+  if (selectionContextOf(document, selection.anchor.blockId) !=
+      selectionContextOf(document, selection.focus.blockId)) {
+    return InsertFragmentResult(
+        state: document, dirtyIds: {}, endPosition: selection.focus);
+  }
+
+  // Step 2: non-collapsed → deleteRange; caret = the seam.
   var currentDoc = document;
   final dirtyIds = <BlockId>{};
-  var caret = selection.anchor;
+  var caret = selection.focus;
 
   if (!isCollapsed(selection)) {
-    final seam = deleteRangeSeam(currentDoc, selection);
+    final seam = deleteRangeSeam(document, selection);
+    if (seam == null) {
+      return InsertFragmentResult(
+          state: document, dirtyIds: {}, endPosition: selection.focus);
+    }
     final delRes = deleteRange(currentDoc, selection);
     currentDoc = delRes.document;
     dirtyIds.addAll(delRes.dirtyIds);
-    caret = seam ?? selection.anchor;
+    caret = seam;
   }
 
+  // Step 3: clone every top-level block of the fragment.
   final topIds = topLevelBlockIds(fragment);
-  if (topIds.isEmpty) {
-    return InsertFragmentResult(
-      state: currentDoc,
-      dirtyIds: dirtyIds,
-      endPosition: caret,
-    );
-  }
-
-  final targetResolved = resolveBlock(currentDoc, caret.blockId);
-  if (targetResolved == null) {
-    throw StateError(
-        'insertFragment: target block "${caret.blockId}" not found');
-  }
-  final targetBlock = targetResolved.block;
-  final targetKind = targetResolved.kind;
-  if (targetBlock.inlineContent == null) {
-    throw StateError(
-        'insertFragment: target block "${caret.blockId}" is not a leaf');
-  }
-
-  // 2. Build fresh suggestion-id remap and list-id remap.
   final sugRemap = _buildSuggestionIdRemap(fragment, alloc);
+  final clonedEmbedContents = <BlockId, Block>{};
+  var items = <_Item>[];
+  for (final topId in topIds) {
+    final raw = clonePastedSubtree(
+      fragment,
+      topId,
+      alloc,
+      destinationDocument: currentDoc,
+      pasteRule: true,
+    );
+    final cloned = _rewriteClonedSuggestionIds(raw, sugRemap.idMap);
+    final root = cloned.blocks[cloned.rootId];
+    if (root == null) {
+      throw StateError('insertFragment: cloned root "${cloned.rootId}" '
+          'missing from clone result');
+    }
+    clonedEmbedContents.addAll(cloned.embedContents);
+    if (root.inlineContent != null && root.firstChildId == null) {
+      items.add(_Leaf(
+        type: root.type,
+        attrs: Map<String, dynamic>.of(root.attrs),
+        items: root.inlineContent!.items,
+        markAttrs: root.markAttrs,
+      ));
+    } else {
+      items.add(_Container(cloned));
+    }
+  }
+
   final fragListDefs = getListDefsForState(fragment);
   final listIdMap = <String, String>{
     for (final oldListId in fragListDefs.keys)
       oldListId: alloc.allocate().value,
   };
 
-  // 3. Clone every top-level subtree from fragment with fresh BlockIds.
-  final clonedSubtrees = <ClonedSubtree>[];
-  for (final topId in topIds) {
-    clonedSubtrees.add(clonePastedSubtree(
-      fragment,
-      topId,
-      alloc,
-      destinationDocument: currentDoc,
-      pasteRule: true,
-    ));
-  }
-
-  Block rewriteBlock(Block b) {
-    var out = b;
-    if (out.inlineContent != null && sugRemap.idMap.isNotEmpty) {
-      final rewritten =
-          _rewriteItemSuggestionIds(out.inlineContent!.items, sugRemap.idMap);
-      out = out.copyWith(inlineContent: () => InlineContent(rewritten));
-    }
-    final oldListId = out.attrs['listId'];
-    if (oldListId is String && listIdMap.containsKey(oldListId)) {
-      final nextAttrs = Map<String, dynamic>.of(out.attrs);
-      nextAttrs['listId'] = listIdMap[oldListId]!;
-      out = out.copyWith(attrs: Map<String, dynamic>.unmodifiable(nextAttrs));
-    }
-    return out;
-  }
-
-  final rewrittenSubtrees = clonedSubtrees
-      .map((s) => ClonedSubtree(
-            rootId: s.rootId,
-            blocks: {
-              for (final e in s.blocks.entries) e.key: rewriteBlock(e.value),
-            },
-            embedContents: {
-              for (final e in s.embedContents.entries)
-                e.key: rewriteBlock(e.value),
-            },
-          ))
-      .toList();
-
-  // 4. Arm 1: Single inline-bearing leaf fragment → splice inline into target.
-  final firstRoot =
-      rewrittenSubtrees.first.blocks[rewrittenSubtrees.first.rootId]!;
-  if (rewrittenSubtrees.length == 1 && firstRoot.inlineContent != null) {
-    final insertItems = firstRoot.inlineContent!.items;
-    final insertLen = inlineContentLength(firstRoot.inlineContent!);
-    final targetContent = targetBlock.inlineContent!;
-    final targetLen = inlineContentLength(targetContent);
-    final safeOffset = caret.offset.clamp(0, targetLen);
-    final (left, right) = splitInlineContentAtOffset(targetContent, safeOffset);
-    final merged = mergeAdjacentTextItems([...left, ...insertItems, ...right]);
-
-    final res = applyOperation(currentDoc, (doc) {
-      _transferSideTables(doc, fragListDefs, listIdMap, sugRemap, alloc);
-      _writeEmbedContents(doc, rewrittenSubtrees.first.embedContents);
-      final map = _mapFor(doc, targetBlock.id, targetKind);
-      if (map != null) {
-        map[BlockFields.inlineContent] = InlineContent(merged);
-        if (targetLen == 0 && firstRoot.type != 'paragraph') {
-          map[BlockFields.type] = firstRoot.type;
-          if (firstRoot.attrs.isNotEmpty) {
-            map[BlockFields.attrs] = Map<String, dynamic>.of(firstRoot.attrs);
-          }
-        }
-        doc.markDirty(targetBlock.id.value);
-      }
-    });
-    dirtyIds.addAll(res.dirtyIds);
+  if (items.isEmpty) {
     return InsertFragmentResult(
-      state: res.document,
-      dirtyIds: dirtyIds,
-      endPosition:
-          Position(blockId: targetBlock.id, offset: safeOffset + insertLen),
-    );
+        state: document, dirtyIds: {}, endPosition: caret);
   }
 
-  // 5. Arm 2: Multi-block or container/object fragment.
-  final targetContent = targetBlock.inlineContent!;
-  final targetLen = inlineContentLength(targetContent);
-  final safeOffset = caret.offset.clamp(0, targetLen);
-  final (prefixItems, suffixItems) =
-      splitInlineContentAtOffset(targetContent, safeOffset);
-
-  final parentId = targetBlock.parentId;
-  if (parentId == null) {
-    throw StateError('insertFragment: target block has no parent');
+  final caretBlockId = caret.blockId;
+  final caretOffset = caret.offset;
+  final caretResolved = resolveBlock(currentDoc, caretBlockId);
+  if (caretResolved == null) {
+    throw StateError('insertFragment: caret block "$caretBlockId" not found');
   }
+  final caretBlock = caretResolved.block;
+  final kind = caretResolved.kind;
+  if (caretBlock.inlineContent == null) {
+    throw StateError('insertFragment: caret block "$caretBlockId" has no '
+        'inlineContent (container?)');
+  }
+
+  // Remap listIds in leaf attrs.
+  items = [
+    for (final item in items)
+      if (item is _Leaf &&
+          item.attrs['listId'] is String &&
+          listIdMap.containsKey(item.attrs['listId']))
+        item.copyWith(attrs: {
+          ...item.attrs,
+          'listId': listIdMap[item.attrs['listId']]!,
+        })
+      else
+        item,
+  ];
+
+  // Table-into-cell flatten: no nested tables.
+  if (ancestorChain(currentDoc, caretBlock)
+      .any((b) => b.type == 'table-cell')) {
+    items = [
+      for (final item in items)
+        if (item is _Container &&
+            item.cloned.blocks[item.cloned.rootId]?.type == 'table')
+          ..._flattenClonedTableToLeaves(item.cloned)
+        else
+          item,
+    ];
+  }
+
+  // List-level rebasing onto the caret's level.
+  {
+    int levelOf(Map<String, dynamic> attrs) {
+      final l = attrs['listLevel'];
+      return l is num ? l.toInt() : 0;
+    }
+
+    final targetLevel =
+        caretBlock.type == 'list-item' ? levelOf(caretBlock.attrs) : 0;
+    int? minLevel;
+    for (final item in items) {
+      if (item is _Leaf && item.type == 'list-item') {
+        final l = levelOf(item.attrs);
+        if (minLevel == null || l < minLevel) minLevel = l;
+      }
+    }
+    if (minLevel != null && targetLevel - minLevel != 0) {
+      final shift = targetLevel - minLevel;
+      items = [
+        for (final item in items)
+          if (item is _Leaf && item.type == 'list-item')
+            item.copyWith(attrs: {
+              ...item.attrs,
+              'listLevel': levelOf(item.attrs) + shift,
+            })
+          else
+            item,
+      ];
+    }
+  }
+
+  // Footnote-in-footnote stripping.
+  if (kind == ResolvedBlockKind.embed) {
+    items = [
+      for (final item in items)
+        if (item is _Leaf)
+          item.copyWith(
+              items: item.items
+                  .where((it) => !(it is EmbedItem &&
+                      it.embedType == footnoteAnchorEmbedType))
+                  .toList())
+        else
+          item,
+    ];
+  }
+
+  void writeSideTables(TwDoc doc) {
+    _writeEmbedContents(doc, clonedEmbedContents);
+    _transferSideTables(doc, fragListDefs, listIdMap, sugRemap, alloc);
+  }
+
+  final caretContent = caretBlock.inlineContent!;
+  final first = items.first;
+  final shouldAdoptType =
+      caretContent.items.isEmpty && caretOffset == 0 && first is _Leaf;
 
   late Position endPosition;
+  late OperationResult res;
 
-  final res = applyOperation(currentDoc, (doc) {
-    _transferSideTables(doc, fragListDefs, listIdMap, sugRemap, alloc);
-    for (final s in rewrittenSubtrees) {
-      _writeEmbedContents(doc, s.embedContents);
-    }
-
-    // Build ordered list of sibling root IDs to sit between target's prev and next.
-    final insertedRoots = <BlockId>[];
-    final firstIsLeaf = firstRoot.inlineContent != null;
-
-    var startIdx = 0;
-    if (firstIsLeaf) {
-      // Merge first fragment leaf into the target (prefix) block.
-      final mergedFirst = mergeAdjacentTextItems([
-        ...prefixItems,
-        ...firstRoot.inlineContent!.items,
-      ]);
-      final targetMap = _mapFor(doc, targetBlock.id, targetKind)!;
-      targetMap[BlockFields.inlineContent] = InlineContent(mergedFirst);
-      if (prefixItems.isEmpty) {
-        targetMap[BlockFields.type] = firstRoot.type;
-        targetMap[BlockFields.attrs] = Map<String, dynamic>.of(firstRoot.attrs);
+  if (items.length == 1 && first is _Leaf) {
+    // ── Single leaf: inline merge at the caret offset.
+    final insertedLength = inlineContentLength(InlineContent(first.items));
+    res = applyOperation(currentDoc, (doc) {
+      writeSideTables(doc);
+      if (shouldAdoptType) {
+        _writeTypeAndAttrs(doc, caretBlockId, kind, first.type, first.attrs);
       }
-      doc.markDirty(targetBlock.id.value);
-      insertedRoots.add(targetBlock.id);
-      startIdx = 1;
-    } else {
-      // First fragment block is a container/object: keep prefix block before it.
-      final targetMap = _mapFor(doc, targetBlock.id, targetKind)!;
-      targetMap[BlockFields.inlineContent] = InlineContent(prefixItems);
-      doc.markDirty(targetBlock.id.value);
-      insertedRoots.add(targetBlock.id);
+      _insertItemsLive(doc, caretBlockId, kind, caretOffset, first.items);
+    });
+    endPosition =
+        Position(blockId: caretBlockId, offset: caretOffset + insertedLength);
+  } else {
+    // ── Multi-item: split-merge.
+    final parentId = caretBlock.parentId;
+    if (parentId == null) {
+      throw StateError('insertFragment: caret block has no parent (root)');
     }
+    final last = items.last;
+    final firstLeaf = first is _Leaf ? first : null;
+    final lastLeaf = last is _Leaf ? last : null;
+    final totalLen = inlineContentLength(caretContent);
+    final skipAtStart = caretOffset == 0 && firstLeaf == null;
+    final skipAtEnd = caretOffset == totalLen && lastLeaf == null;
 
-    // Write remaining subtrees.
-    final lastIdx = rewrittenSubtrees.length - 1;
-    for (var i = startIdx; i < rewrittenSubtrees.length; i++) {
-      final sub = rewrittenSubtrees[i];
-      final isLast = i == lastIdx;
-      for (final b in sub.blocks.values) {
-        var blockToWrite = b;
-        if (isLast && b.id == sub.rootId && b.inlineContent != null) {
-          final lastLen = inlineContentLength(b.inlineContent!);
-          final mergedLast = mergeAdjacentTextItems([
-            ...b.inlineContent!.items,
-            ...suffixItems,
-          ]);
-          blockToWrite = b.copyWith(
-            inlineContent: () => InlineContent(mergedLast),
-          );
-          endPosition = Position(blockId: b.id, offset: lastLen);
+    final middleItems = items.sublist(firstLeaf != null ? 1 : 0,
+        lastLeaf != null ? items.length - 1 : items.length);
+    final middle = <_Node>[
+      for (final item in middleItems)
+        switch (item) {
+          _Container(:final cloned) =>
+            _Node(rootId: cloned.rootId, blocks: cloned.blocks),
+          _Leaf() => _leafNode(alloc.allocate(), item),
         }
-        _writeBlockInTree(doc, blockToWrite, targetKind);
-      }
-      insertedRoots.add(sub.rootId);
-    }
+    ];
+    int lenOf(_Leaf? l) =>
+        l == null ? 0 : inlineContentLength(InlineContent(l.items));
+    final (prefixItems, _) =
+        splitInlineContentAtOffset(caretContent, caretOffset);
+    final prefixLength = inlineContentLength(InlineContent(prefixItems));
 
-    // If the last fragment block was NOT a leaf (e.g. a table), append a tail
-    // paragraph holding `suffixItems` (or place caret in it / last leaf).
-    final lastSub = rewrittenSubtrees.last;
-    final lastRoot = lastSub.blocks[lastSub.rootId]!;
-    if (lastRoot.inlineContent == null) {
-      final tailId = alloc.allocate();
-      final tailBlock = Block(
-        id: tailId,
-        type: 'paragraph',
-        attrs: const {},
-        parentId: parentId,
-        inlineContent: InlineContent(suffixItems),
-      );
-      _writeBlockInTree(doc, tailBlock, targetKind);
-      insertedRoots.add(tailId);
-      endPosition = Position(blockId: tailId, offset: 0);
-    } else if (startIdx > lastIdx) {
-      // Edge case shouldn't happen (handled by Arm 1), defensive fallback.
-      endPosition = Position(blockId: targetBlock.id, offset: safeOffset);
-    }
-
-    // Link insertedRoots sibling chain between targetBlock.prevSiblingId and
-    // targetBlock.nextSiblingId under parentId.
-    final origPrev = targetBlock.prevSiblingId;
-    final origNext = targetBlock.nextSiblingId;
-
-    for (var i = 0; i < insertedRoots.length; i++) {
-      final id = insertedRoots[i];
-      final prev = i == 0 ? origPrev : insertedRoots[i - 1];
-      final next =
-          i == insertedRoots.length - 1 ? origNext : insertedRoots[i + 1];
-      final map = _mapFor(doc, id, targetKind)!;
-      map[BlockFields.parentId] = parentId.value;
-      if (prev != null) {
-        map[BlockFields.prevSiblingId] = prev.value;
-      } else {
-        map.remove(BlockFields.prevSiblingId);
-      }
-      if (next != null) {
-        map[BlockFields.nextSiblingId] = next.value;
-      } else {
-        map.remove(BlockFields.nextSiblingId);
-      }
-      doc.markDirty(id.value);
-    }
-
-    if (origNext != null) {
-      final nextMap = _mapFor(doc, origNext, targetKind);
-      if (nextMap != null) {
-        nextMap[BlockFields.prevSiblingId] = insertedRoots.last.value;
-        doc.markDirty(origNext.value);
-      }
+    if (!skipAtStart && !skipAtEnd) {
+      // Split (Word): the HEAD takes the new id; the caret block is the suffix.
+      final splitPlan = planSplitBlockAtPosition(currentDoc, caret, alloc);
+      final prefixId = splitPlan.newBlockId;
+      res = applyOperation(currentDoc, (doc) {
+        writeSideTables(doc);
+        splitBlockAtPositionInTx(doc, splitPlan);
+        if (shouldAdoptType && firstLeaf != null) {
+          _writeTypeAndAttrs(
+              doc, prefixId, kind, firstLeaf.type, firstLeaf.attrs);
+        }
+        if (firstLeaf != null) {
+          _insertItemsLive(doc, prefixId, kind, prefixLength, firstLeaf.items);
+          // The head's ¶ is the pasted first paragraph's closed ¶.
+          _writeTypedMarkAttrs(
+              doc, prefixId, kind, firstLeaf.markAttrs ?? const {});
+        }
+        _insertChildrenInTx(doc, parentId, prefixId, middle, kind);
+        if (lastLeaf != null) {
+          _insertItemsLive(doc, caretBlockId, kind, 0, lastLeaf.items);
+        }
+      });
+      endPosition = Position(blockId: caretBlockId, offset: lenOf(lastLeaf));
     } else {
-      final parentMap = _mapFor(doc, parentId, targetKind);
-      if (parentMap != null) {
-        parentMap[BlockFields.lastChildId] = insertedRoots.last.value;
-        doc.markDirty(parentId.value);
-      }
+      // Skip-split: the caret block stays; middle items go before it
+      // (offset 0) or after it (end).
+      final anchorId = skipAtStart ? caretBlock.prevSiblingId : caretBlockId;
+      final mergeLeaf = skipAtStart ? lastLeaf : (skipAtEnd ? firstLeaf : null);
+      res = applyOperation(currentDoc, (doc) {
+        writeSideTables(doc);
+        if (shouldAdoptType && skipAtEnd && firstLeaf != null) {
+          _writeTypeAndAttrs(
+              doc, caretBlockId, kind, firstLeaf.type, firstLeaf.attrs);
+        }
+        _insertChildrenInTx(doc, parentId, anchorId, middle, kind);
+        if (mergeLeaf != null) {
+          _insertItemsLive(doc, caretBlockId, kind,
+              skipAtStart ? 0 : prefixLength, mergeLeaf.items);
+        }
+      });
+      endPosition = Position(
+        blockId: caretBlockId,
+        offset: skipAtStart ? lenOf(lastLeaf) : prefixLength + lenOf(firstLeaf),
+      );
     }
-  });
+  }
 
   dirtyIds.addAll(res.dirtyIds);
   return InsertFragmentResult(
     state: res.document,
     dirtyIds: dirtyIds,
     endPosition: endPosition,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Splice helpers
+// ---------------------------------------------------------------------------
+
+/// A subtree to splice in: its root id and every block of it (fresh ids).
+class _Node {
+  final BlockId rootId;
+  final Map<BlockId, Block> blocks;
+
+  const _Node({required this.rootId, required this.blocks});
+}
+
+_Node _leafNode(BlockId id, _Leaf leaf) => _Node(rootId: id, blocks: {
+      id: Block(
+        id: id,
+        type: leaf.type,
+        attrs: Map<String, dynamic>.unmodifiable(leaf.attrs),
+        inlineContent: InlineContent(leaf.items),
+        markAttrs: leaf.markAttrs,
+      ),
+    });
+
+/// Port of `insertChildren` (flow-ops): splice [nodes] under [parentId]
+/// after [afterId] (null → as the first children), in order.
+void _insertChildrenInTx(
+  TwDoc doc,
+  BlockId parentId,
+  BlockId? afterId,
+  List<_Node> nodes,
+  ResolvedBlockKind kind,
+) {
+  if (nodes.isEmpty) return;
+  final parentMap = _mapFor(doc, parentId, kind)!;
+  final String? nextRaw = afterId == null
+      ? parentMap[BlockFields.firstChildId] as String?
+      : _mapFor(doc, afterId, kind)![BlockFields.nextSiblingId] as String?;
+  final nextId = nextRaw == null ? null : BlockId(nextRaw);
+
+  for (var i = 0; i < nodes.length; i++) {
+    final node = nodes[i];
+    final prev = i == 0 ? afterId : nodes[i - 1].rootId;
+    final next = i == nodes.length - 1 ? nextId : nodes[i + 1].rootId;
+    for (final b in node.blocks.values) {
+      var toWrite = b;
+      if (b.id == node.rootId) {
+        toWrite = b.copyWith(
+          parentId: () => parentId,
+          prevSiblingId: () => prev,
+          nextSiblingId: () => next,
+        );
+      }
+      _writeBlockInTree(doc, toWrite, kind);
+      doc.markDirty(b.id.value);
+    }
+  }
+
+  final firstId = nodes.first.rootId.value;
+  final lastId = nodes.last.rootId.value;
+  if (afterId == null) {
+    parentMap[BlockFields.firstChildId] = firstId;
+    doc.markDirty(parentId.value);
+  } else {
+    _mapFor(doc, afterId, kind)![BlockFields.nextSiblingId] = firstId;
+    doc.markDirty(afterId.value);
+  }
+  if (nextId == null) {
+    parentMap[BlockFields.lastChildId] = lastId;
+    doc.markDirty(parentId.value);
+  } else {
+    _mapFor(doc, nextId, kind)![BlockFields.prevSiblingId] = lastId;
+    doc.markDirty(nextId.value);
+  }
+}
+
+/// Splice [items] into the LIVE inline content of [id] at [offset].
+void _insertItemsLive(
+  TwDoc doc,
+  BlockId id,
+  ResolvedBlockKind kind,
+  int offset,
+  List<InlineItem> items,
+) {
+  final map = _mapFor(doc, id, kind);
+  if (map == null) return;
+  final live = map[BlockFields.inlineContent] as InlineContent? ??
+      const InlineContent([]);
+  final (left, right) = splitInlineContentAtOffset(live, offset);
+  map[BlockFields.inlineContent] =
+      InlineContent(mergeAdjacentTextItems([...left, ...items, ...right]));
+  doc.markDirty(id.value);
+}
+
+void _writeTypeAndAttrs(
+  TwDoc doc,
+  BlockId id,
+  ResolvedBlockKind kind,
+  String type,
+  Map<String, dynamic> attrs,
+) {
+  final map = _mapFor(doc, id, kind);
+  if (map == null) {
+    throw StateError('type: block "$id" not found');
+  }
+  map[BlockFields.type] = type;
+  map[BlockFields.attrs] = Map<String, dynamic>.of(attrs);
+  doc.markDirty(id.value);
+}
+
+/// Port of `writeTypedMarkAttrs`: the ¶'s `markAttrs` become exactly the
+/// inclusive subset of [runAttrs]; nothing is written without a bound attr
+/// registry or when unchanged.
+void _writeTypedMarkAttrs(
+  TwDoc doc,
+  BlockId id,
+  ResolvedBlockKind kind,
+  ReadonlyAttrs runAttrs,
+) {
+  final isInclusive = inclusiveKeysOf(doc);
+  if (isInclusive == null) return;
+  final map = _mapFor(doc, id, kind);
+  if (map == null) return;
+  final next = markAttrsOfRun(runAttrs, isInclusive);
+  final raw = map[BlockFields.markAttrs];
+  final current =
+      raw is Map ? Map<String, dynamic>.from(raw) : const <String, dynamic>{};
+  if (attrsEqual(current, next)) return;
+  if (next.isEmpty) {
+    map.remove(BlockFields.markAttrs);
+  } else {
+    map[BlockFields.markAttrs] = Map<String, dynamic>.of(next);
+  }
+  doc.markDirty(id.value);
+}
+
+/// The leaf blocks of every cell of a cloned table, in document order.
+List<_Leaf> _flattenClonedTableToLeaves(ClonedSubtree cloned) {
+  final out = <_Leaf>[];
+  void visit(BlockId parentId) {
+    var childId = cloned.blocks[parentId]?.firstChildId;
+    while (childId != null) {
+      final b = cloned.blocks[childId];
+      if (b == null) break;
+      if (b.inlineContent != null && b.firstChildId == null) {
+        out.add(_Leaf(
+          type: b.type,
+          attrs: Map<String, dynamic>.of(b.attrs),
+          items: b.inlineContent!.items,
+        ));
+      } else if (b.firstChildId != null) {
+        visit(childId);
+      }
+      childId = b.nextSiblingId;
+    }
+  }
+
+  visit(cloned.rootId);
+  return out;
+}
+
+ClonedSubtree _rewriteClonedSuggestionIds(
+  ClonedSubtree cloned,
+  Map<SuggestionId, SuggestionId> idMap,
+) {
+  if (idMap.isEmpty) return cloned;
+  Block rewrite(Block b) => b.inlineContent == null
+      ? b
+      : b.copyWith(
+          inlineContent: () => InlineContent(
+              _rewriteItemSuggestionIds(b.inlineContent!.items, idMap)));
+  return ClonedSubtree(
+    rootId: cloned.rootId,
+    blocks: {for (final e in cloned.blocks.entries) e.key: rewrite(e.value)},
+    embedContents: {
+      for (final e in cloned.embedContents.entries) e.key: rewrite(e.value)
+    },
   );
 }
 
@@ -414,7 +642,7 @@ void _transferSideTables(
         kind: rec.kind,
         author: rec.author,
         createdAt: rec.createdAt,
-        order: rec.order ?? nextSuggestionOrder(),
+        order: rec.order,
         proposedAttrs: rec.proposedAttrs,
         groupId: newGroupId,
         metadata: rec.metadata,

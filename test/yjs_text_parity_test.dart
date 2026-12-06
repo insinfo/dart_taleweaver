@@ -5,6 +5,7 @@
 // which is what the Dart [YText.toDelta] / [YEvent.delta] produce.
 import 'dart:math' as math;
 
+import 'package:taleweaver/src/yjs/diff_renderer.dart';
 import 'package:taleweaver/src/yjs/doc.dart';
 import 'package:taleweaver/src/yjs/id.dart';
 import 'package:taleweaver/src/yjs/ids.dart';
@@ -305,8 +306,21 @@ void main() {
         [ins('abcd')]);
     expect(createDocFromSnapshot(doc0, snapshot2).getText('text').toDelta(),
         [ins('axcd')]);
-    // The v14 diff renderer (`createSnapshotRenderer(s1, s2)` with insert /
-    // delete attributions) has no Dart counterpart.
+    // the v14 snapshot renderers (the Dart port never gc's: `gc = false`)
+    final state1 = text0.toDelta(renderer: createSnapshotRenderer(snapshot1));
+    expect(state1, (YDeltaBuilder()..insert('abcd')).done());
+    final state2 = text0.toDelta(renderer: createSnapshotRenderer(snapshot2));
+    expect(state2, (YDeltaBuilder()..insert('axcd')).done());
+    final state2Diff =
+        text0.toDelta(renderer: createSnapshotRenderer(snapshot1, snapshot2));
+    expect(
+        state2Diff,
+        (YDeltaBuilder()
+              ..insert('a')
+              ..insert('x', null, {'insert': []})
+              ..insert('b', null, {'delete': []})
+              ..insert('cd'))
+            .done());
   });
 
   test('testSnapshotDeleteAfter', () {
@@ -317,6 +331,8 @@ void main() {
     r.text0.applyDelta([retain(4), ins('e')]);
     expect(createDocFromSnapshot(doc0, snapshot1).getText('text').toDelta(),
         [ins('abcd')]);
+    final state1 = r.text0.toDelta(renderer: createSnapshotRenderer(snapshot1));
+    expect(state1, (YDeltaBuilder()..insert('abcd')).done());
   });
 
   test('testDeltaCompare', () {

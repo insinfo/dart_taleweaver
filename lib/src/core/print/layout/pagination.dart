@@ -450,6 +450,20 @@ class FlowBreak {
   final int childIndex;
   final int fragmentStart;
   const FlowBreak(this.childIndex, [this.fragmentStart = 0]);
+
+  /// Value equality — the flat analogue of TS `breakTokensEqual`, so a
+  /// page-reuse gate can compare resume points.
+  @override
+  bool operator ==(Object other) =>
+      other is FlowBreak &&
+      other.childIndex == childIndex &&
+      other.fragmentStart == fragmentStart;
+
+  @override
+  int get hashCode => Object.hash(childIndex, fragmentStart);
+
+  @override
+  String toString() => 'FlowBreak($childIndex, $fragmentStart)';
 }
 
 /// One page's fit (TS `fitOnePage`).

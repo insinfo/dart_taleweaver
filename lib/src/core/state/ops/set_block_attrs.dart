@@ -6,6 +6,7 @@ library;
 import '../attrs.dart';
 import '../block_id.dart';
 import '../block_schema.dart';
+import '../mark_attrs.dart';
 import '../state.dart';
 import '../tw_doc.dart';
 
@@ -22,7 +23,9 @@ OperationResult setBlockAttrs(
   }
 
   return applyOperation(state, (doc) {
-    if (attrsEqual(resolved.block.attrs, attrs, customEquals: customEquals)) {
+    final equals = customEquals ??
+        boundAttrEquals(doc, {...resolved.block.attrs.keys, ...attrs.keys});
+    if (attrsEqual(resolved.block.attrs, attrs, customEquals: equals)) {
       return;
     }
     final map = _getMap(doc, blockId, resolved.kind);

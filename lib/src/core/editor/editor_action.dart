@@ -329,7 +329,12 @@ class PageBreakAction extends EditorAction {
 
 class SetBlockTypeAction extends EditorAction {
   final String blockType;
-  const SetBlockTypeAction(this.blockType);
+
+  /// The retyped block's attrs (TS `properties`, default `{}`): they REPLACE
+  /// the block's attrs; re-applying the block's own type toggles it back to a
+  /// plain paragraph with no attrs.
+  final ReadonlyAttrs properties;
+  const SetBlockTypeAction(this.blockType, {this.properties = const {}});
 }
 
 /// Applies a Word-style heading level to the selected text block.
@@ -462,14 +467,21 @@ class SplitCellAction extends EditorAction {
   const SplitCellAction();
 }
 
+/// Merges a rectangle of cells. Without an explicit [tableId] the rectangle
+/// is the one the selection covers (TS `{ type: "MERGE_CELLS" }`,
+/// `resolveCellRange`), and the caret lands in the survivor.
 class MergeCellsAction extends EditorAction {
-  final String tableId;
+  final String? tableId;
   final int minRow;
   final int maxRow;
   final int minCol;
   final int maxCol;
   const MergeCellsAction(
-      this.tableId, this.minRow, this.maxRow, this.minCol, this.maxCol);
+      [this.tableId,
+      this.minRow = 0,
+      this.maxRow = 0,
+      this.minCol = 0,
+      this.maxCol = 0]);
 }
 
 class InsertHorizontalLineAction extends EditorAction {

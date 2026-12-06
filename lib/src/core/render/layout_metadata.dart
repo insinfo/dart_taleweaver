@@ -5,6 +5,7 @@ library;
 
 import '../state/block_id.dart';
 import '../state/drawing.dart';
+import '../styles/style.dart';
 
 class ImageMetadata {
   final String src;
@@ -43,10 +44,16 @@ class ListMetadata {
   final String listId;
   final bool ordered;
 
+  /// The marker's character style: the paragraph mark's formatting
+  /// (`markAttrs` — Word formats the number with the ¶'s rPr). Absent when
+  /// the block has none.
+  final Style? markerStyle;
+
   const ListMetadata({
     required this.level,
     required this.listId,
     required this.ordered,
+    this.markerStyle,
   });
 }
 
@@ -135,4 +142,52 @@ class LayoutBoxMetadata {
     this.bookmarkId,
     this.replacedInline,
   });
+
+  /// This metadata with [list] replaced (the render pass stamps the list
+  /// marker's character style after the component ran).
+  LayoutBoxMetadata withList(ListMetadata? list) =>
+      _with(list: list, endMark: endMark);
+
+  /// This metadata with [endMark] replaced (the render pass stamps a text
+  /// block's tracked ¶ after the component ran).
+  LayoutBoxMetadata withEndMark(BoundaryMarkMetadata? endMark) =>
+      _with(list: list, endMark: endMark);
+
+  LayoutBoxMetadata _with({
+    required ListMetadata? list,
+    required BoundaryMarkMetadata? endMark,
+  }) =>
+      LayoutBoxMetadata(
+        endMark: endMark,
+        image: image,
+        drawing: drawing,
+        horizontalLine: horizontalLine,
+        tableOfContents: tableOfContents,
+        navTarget: navTarget,
+        tocEntry: tocEntry,
+        columnWidths: columnWidths,
+        headerRowCount: headerRowCount,
+        rowSpan: rowSpan,
+        colSpan: colSpan,
+        blockType: blockType,
+        headingLevel: headingLevel,
+        list: list,
+        pageInlineSize: pageInlineSize,
+        pageBlockSize: pageBlockSize,
+        pageMargins: pageMargins,
+        pageGap: pageGap,
+        headerBlockId: headerBlockId,
+        footerBlockId: footerBlockId,
+        columnCount: columnCount,
+        columnGap: columnGap,
+        columnRule: columnRule,
+        embedType: embedType,
+        contentBlockId: contentBlockId,
+        fieldKind: fieldKind,
+        numberStyle: numberStyle,
+        refMode: refMode,
+        targetId: targetId,
+        bookmarkId: bookmarkId,
+        replacedInline: replacedInline,
+      );
 }

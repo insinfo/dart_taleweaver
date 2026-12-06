@@ -105,8 +105,13 @@ OutlineSignature computeOutlineSignature(
       .toList(growable: false);
 
   final tocAnchorIds = <BlockId>{};
-  for (final block in iterateLeafBlocksInDocumentOrder(state)) {
-    if (block.type == 'table-of-contents') tocAnchorIds.add(block.id);
+  // Upstream walks `iterateLeafBlocksInDocumentOrder` (childless blocks, so
+  // the ATOMIC table-of-contents anchor is included); the Dart leaf walk
+  // yields inline-bearing blocks only, so filter the full walk instead.
+  for (final block in iterateBlocksInDocumentOrder(state)) {
+    if (block.firstChildId == null && block.type == 'table-of-contents') {
+      tocAnchorIds.add(block.id);
+    }
   }
 
   return OutlineSignature(

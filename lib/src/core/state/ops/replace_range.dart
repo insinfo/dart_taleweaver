@@ -5,6 +5,7 @@ library;
 
 import '../attrs.dart';
 import '../block_position.dart';
+import '../grapheme_snap.dart';
 import '../span_iteration.dart';
 import '../state.dart';
 import '../tw_doc.dart';
@@ -54,6 +55,9 @@ OperationResult replaceRange(
 }
 
 void replaceRangeInTx(TwDoc doc, ReplaceRangePlan plan) {
+  if (!doc.inTransaction) {
+    throw StateError('replaceRange: must be called inside Y.Doc.transact');
+  }
   if (plan.deletePlan != null) {
     deleteRangeInTx(doc, plan.deletePlan!);
   }
@@ -114,11 +118,18 @@ ReplaceRangePlan? planReplaceRange(
 
   // The insert goes at the delete's seam: the span start, or (a cross-block
   // text-to-text span, whose FOCUS survives) the end of the anchor's kept
-  // prefix inside the focus.
+  // prefix inside the focus. The span start is the grapheme-SNAPPED seam the
+  // delete used (upstream `deletePlan.anchorOffset`).
   final cursorOffset =
       deletePlan is CrossBlockDeletePlan && deletePlan.joinedAnchorId != null
           ? deletePlan.joinedAnchorLength
-          : normalized.anchor.offset;
+          : snapOffset(
+              resolveBlock(state, normalized.anchor.blockId)
+                      ?.block
+                      .inlineContent
+                      ?.items ??
+                  const [],
+              normalized.anchor.offset);
   final anchorBlockId = deletePlan is SameBlockDeletePlan
       ? deletePlan.blockId
       : (deletePlan as CrossBlockDeletePlan).anchorId;

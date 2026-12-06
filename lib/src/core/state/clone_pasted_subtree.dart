@@ -8,6 +8,7 @@ import 'block.dart';
 import 'block_id.dart';
 import 'bookmarks.dart';
 import 'comments.dart';
+import 'id_collision_check.dart';
 import 'inline_content.dart';
 import 'state.dart';
 
@@ -59,12 +60,13 @@ ClonedSubtree clonePastedSubtree(
   _collectTreeSubtreeIds(
       sourceDocument, sourceRootId, treeIds, embedContentIds);
 
+  // Each newly-allocated id is verified against the DESTINATION namespace:
+  // the cloned ids must not overlap the tree they will be inserted into.
   final idMap = <BlockId, BlockId>{};
-  for (final oldId in treeIds) {
-    idMap[oldId] = allocator.allocate();
-  }
-  for (final oldId in embedContentIds) {
-    idMap[oldId] = allocator.allocate();
+  for (final oldId in [...treeIds, ...embedContentIds]) {
+    final newId = allocator.allocate();
+    assertNoIdCollision(dest.doc, newId, 'clonePastedSubtree');
+    idMap[oldId] = newId;
   }
 
   final clonedBlocks = <BlockId, Block>{};
@@ -135,7 +137,8 @@ void _collectTreeSubtreeIds(
   if (!treeIds.add(id)) return;
   final block = resolveBlock(doc, id)?.block;
   if (block == null) {
-    throw StateError('clonePastedSubtree: missing block "$id"');
+    throw StateError(
+        'clonePastedSubtree: referenced block "$id" not found in sourceState');
   }
   if (block.inlineContent != null) {
     _collectEmbedRefs(doc, block.inlineContent!, embedContentIds);
@@ -155,7 +158,8 @@ void _collectEmbedContentSubtreeIds(
   if (!embedContentIds.add(id)) return;
   final block = getEmbedContent(doc, id);
   if (block == null) {
-    throw StateError('clonePastedSubtree: missing embedContent "$id"');
+    throw StateError('clonePastedSubtree: referenced embed-content block "$id" '
+        'not found in sourceState');
   }
   if (block.inlineContent != null) {
     _collectEmbedRefs(doc, block.inlineContent!, embedContentIds);
