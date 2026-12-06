@@ -7,6 +7,8 @@ import '../styles/length.dart';
 import '../styles/style.dart';
 import '../styles/tab_stops.dart';
 import 'attr_registry.dart';
+import 'character_attrs.dart';
+import 'named_style_attrs.dart';
 
 Length? _asStructuredLength(dynamic value) {
   if (value is Map) {
@@ -316,4 +318,10 @@ void registerBuiltinAttrs(AttrRegistry registry) {
   registry.register(_makeLengthOrNormalInterpreter('wordSpacing'));
 
   registry.register(TabStopsInterpreter());
+
+  // Superscript / subscript, small caps, hidden text.
+  registerCharacterEffectAttrs(registry);
+
+  // Named character style references (`charStyle`).
+  registerNamedStyleAttrs(registry);
 }

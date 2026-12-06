@@ -1,72 +1,33 @@
-import 'dart:io';
+@Tags(['e2e'])
+library;
 
-import 'package:puppeteer/puppeteer.dart';
-import 'package:shelf/shelf_io.dart' as shelf_io;
-import 'package:shelf_static/shelf_static.dart';
-import 'package:test/test.dart';
+import 'support/editor_harness.dart';
 
+/// Smoke test: the compiled demo page mounts the whole Word shell and the
+/// basic editing loop (type, format, undo/redo) works in Chromium.
 void main() {
-  final enabled = Platform.environment['RUN_E2E'] == '1';
+  editorGroup('Smoke', () {
+    editorTest('editor supports typing, formatting and history in Chromium',
+        (e) async {
+      expect(await e.page.title(), 'Taleweaver — Editor Word');
+      await expectLocator(e.surface).toContainText('Este documento demonstra');
 
-  test('advanced editor supports typing, formatting and history in Chrome',
-      () async {
-    final server = await shelf_io.serve(
-      createStaticHandler('web', defaultDocument: 'index.html'),
-      'localhost',
-      0,
-    );
-    Browser? browser;
-    try {
-      browser = await puppeteer.launch(headless: true);
-      final page = await browser.newPage();
-      await page.goto(
-        'http://${server.address.host}:${server.port}/',
-        wait: Until.networkIdle,
-      );
-      await page.waitForSelector('[data-testid="tw-editor-surface"]');
+      await e.focusEnd();
+      await e.typeText(' typed');
+      await e.expectDocumentText(contains('typed'));
 
-      final title = await page.title;
-      expect(title, 'Taleweaver — Editor Word');
+      await e.selectText('typed');
+      await e.clickCommand('bold');
+      await expectPoll(() => e.styleOfText('typed', 'font-weight'), '700');
+      await e.clickCommand('undo');
+      await expectPoll(() => e.styleOfText('typed', 'font-weight'), '400');
+      await e.clickCommand('redo');
+      await expectPoll(() => e.styleOfText('typed', 'font-weight'), '700');
+      await e.clickCommand('line-spacing');
 
-      final editor = await page.$('[data-testid="tw-editor-surface"]');
-      expect(editor, isNotNull);
-
-      final insertedText = await page.$eval<String>(
-        '[data-testid="tw-editor-surface"]',
-        '(element) => element.textContent || ""',
-      );
-      expect(insertedText, contains('Este documento demonstra'));
-
-      await page.click('[data-testid="tw-editor-surface"]');
-      await page.keyboard.press(Key.end);
-      await page.keyboard.sendCharacter(' typed');
-      final typedText = await page.$eval<String>(
-        '[data-testid="tw-editor-surface"]',
-        '(element) => element.textContent || ""',
-      );
-      expect(typedText, contains('typed'));
-
-      await page.click('[data-testid="tw-command-bold"]');
-      await page.click('[data-testid="tw-command-undo"]');
-      await page.click('[data-testid="tw-command-redo"]');
-      await page.click('[data-testid="tw-command-line-spacing"]');
-
-      final text = await page.$eval<String>(
-        '[data-testid="tw-editor-surface"]',
-        '(element) => element.textContent || ""',
-      );
-      expect(text, isNotEmpty);
-
-      final toolbarButtons = await page.$$eval<int>(
-        '[data-testid^="tw-command-"]',
-        '(elements) => elements.length',
-      );
-      expect(toolbarButtons, greaterThanOrEqualTo(20));
-    } finally {
-      await browser?.close();
-      await server.close(force: true);
-    }
-  },
-      timeout: const Timeout(Duration(minutes: 2)),
-      skip: enabled ? false : 'Set RUN_E2E=1 to run Chrome UI tests');
+      expect(await e.documentText(), contains('typed'));
+      expect(await e.page.getByTestId(RegExp('^tw-command-')).count(),
+          greaterThanOrEqualTo(20));
+    });
+  });
 }

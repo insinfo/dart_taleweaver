@@ -1,6 +1,7 @@
 library;
 
 import 'dart:math' as math;
+import '../../cascade/character_attrs.dart';
 
 import '../../layout/hyphenator.dart';
 import '../../layout/text_shaper.dart';
@@ -18,6 +19,7 @@ import '../../styles/writing_mode.dart';
 import 'float_context.dart';
 import 'ifc_align.dart';
 import 'layout_box.dart';
+import '../../styles/line_height_rule.dart';
 
 List<LineBox> layoutInlineText(
     {required String text,
@@ -630,7 +632,19 @@ List<LineBox> layoutInlineSpans({
   final fullText = bidiBuf.toString();
   final lbText = lbBuf.toString();
   if (fullText.isEmpty) {
-    final h = blockMetrics.ascent + blockMetrics.descent + blockMetrics.lineGap;
+    // TS: the render strut sentinel (a lone empty text span) carries the
+    // ¶'s character props, so an empty paragraph's line takes its font.
+    final sentinel = spans.length == 1 &&
+            !spans.first.isAtomic &&
+            !spans.first.isTab &&
+            !spans.first.isHardBreak
+        ? spans.first
+        : null;
+    final strutMetrics = sentinel == null
+        ? blockMetrics
+        : shaper.measureFontMetrics(sentinel.style);
+    final h = applyLineHeightRule(blockStyle.lineHeight,
+        strutMetrics.ascent + strutMetrics.descent + strutMetrics.lineGap);
     // TS strut line: it spans the line's available inline size (the band
     // beside any float).
     final band = bandAt(0);
@@ -650,7 +664,7 @@ List<LineBox> layoutInlineSpans({
         direction: blockStyle.direction,
         computedStyle: blockStyle,
         children: const [],
-        baseline: blockMetrics.ascent,
+        baseline: strutMetrics.ascent,
         ownerBlockId: ownerBlockId,
         offsetStart: 0,
         isBlockBoundaryLine: true,
@@ -771,6 +785,26 @@ List<LineBox> layoutInlineSpans({
       continue;
     }
     if (span.text.isEmpty) continue;
+    if (isHiddenTextStyle(span.style)) {
+      // DART (Word hidden text, `display: none` run): the run keeps its
+      // offsets (one zero-width, glyph-less atom) but takes no space and
+      // never grows the line.
+      final start = atoms.length;
+      atoms.add(_InlineAtom(
+        logicalStart: base,
+        logicalEnd: base + span.text.length,
+        text: '',
+        advance: 0,
+        style: span.style,
+        metrics: blockMetrics,
+        bidiLevel: levelAt(base),
+        sourceDisplayLengths: List<int>.filled(span.text.length, 0),
+      ));
+      tokens.add(_Tok(
+          start, atoms.length, si, _TokKind.word, span.style.whiteSpace,
+          breakableBefore: breakableAt(base)));
+      continue;
+    }
     _tokenizeTextSpan(
       span: span,
       spanIndex: si,
@@ -920,7 +954,8 @@ List<LineBox> layoutInlineSpans({
         bandStart: band.start,
         bandSize: band.size));
     // Advance to the next line's top and re-query its band.
-    lineY += _lineHeightOf(atoms, lineStart, lineEnd, blockMetrics);
+    lineY += _lineHeightOf(
+        atoms, lineStart, lineEnd, blockMetrics, blockStyle.lineHeight);
     if (exclusions != null) band = bandAt(lineY);
     lineStart = lineEnd;
     hasUnits = false;
@@ -1113,7 +1148,8 @@ List<LineBox> layoutInlineSpans({
     for (final a in lineAtoms) {
       if (a.metrics.ascent > maxAscent) maxAscent = a.metrics.ascent;
     }
-    final lineHeight = _lineHeightOf(atoms, raw.start, raw.end, blockMetrics);
+    final lineHeight = _lineHeightOf(
+        atoms, raw.start, raw.end, blockMetrics, blockStyle.lineHeight);
 
     // Natural advances (tabs resolved at wrap time).
     final adv = <double>[
@@ -1393,9 +1429,11 @@ List<LineBox> layoutInlineSpans({
 }
 
 /// Block size of the line over atoms `[start, end)`: the tallest font
-/// metrics (block font included) or atomic inline extent.
-double _lineHeightOf(
-    List<_InlineAtom> atoms, int start, int end, FontMetrics blockMetrics) {
+/// metrics (block font included) or atomic inline extent — then Word's
+/// exact / at-least rule of the paragraph's [lineHeight], if it has one
+/// ([applyLineHeightRule]).
+double _lineHeightOf(List<_InlineAtom> atoms, int start, int end,
+    FontMetrics blockMetrics, dynamic lineHeight) {
   var maxAscent = blockMetrics.ascent;
   var maxDescent = blockMetrics.descent;
   var maxGap = blockMetrics.lineGap;
@@ -1408,7 +1446,8 @@ double _lineHeightOf(
     final ib = a.atomicBlockSize;
     if (ib != null && ib > atomicExtent) atomicExtent = ib;
   }
-  return math.max(maxAscent + maxDescent + maxGap, atomicExtent);
+  return applyLineHeightRule(
+      lineHeight, math.max(maxAscent + maxDescent + maxGap, atomicExtent));
 }
 
 /// The block extent of [lines] from [origin]: the bottom of the lowest line
@@ -1625,6 +1664,7 @@ void _tokenizeSegment({
     // Word token.
     final wordStart = atoms.length;
     final matchEnd = srcStart + part.length; // span-relative display end
+    final smallCaps = isSmallCapsStyle(style);
     final mode = style.textTransform;
     final transformed = mode != TextTransform.none;
     TransformedRun? tr;
@@ -1669,12 +1709,24 @@ void _tokenizeSegment({
         advance = clusterAt[cs]?.inlineAdvance ?? 0;
       }
       final isShy = source == '­';
+      // DART (Word small caps): a lowercase cluster displays as a reduced
+      // capital, drawn and measured in the run's small-capitals style.
+      var atomStyle = style;
+      if (smallCaps && !isShy && hasSmallCapsCandidates(display)) {
+        atomStyle = smallCapsVariantOf(style);
+        display = sameLengthUpperCase(display);
+        advance = 0;
+        for (final c
+            in shaper.shape(display, atomStyle, style.direction).clusters) {
+          advance += c.inlineAdvance;
+        }
+      }
       atoms.add(_InlineAtom(
         logicalStart: base + cs,
         logicalEnd: base + ce,
         text: display,
         advance: isShy ? 0 : advance,
-        style: style,
+        style: atomStyle,
         metrics: metrics,
         bidiLevel: levelAt(base + cs),
         isSoftHyphen: isShy,

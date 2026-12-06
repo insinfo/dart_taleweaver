@@ -51,7 +51,11 @@ class TableComponent implements ContainerComponentDefinition {
 
     return createElementBox(
       view.id.value,
-      const Style(display: Display.table),
+      // AutoFit to contents (Word `w:tblW w:type="auto"`): shrink-to-fit in
+      // browser flow; the print table FC keeps the text width.
+      view.attrs['autofit'] == 'content'
+          ? const Style(display: Display.table, inlineSize: 'fit-content')
+          : const Style(display: Display.table),
       childRenderNodes,
       hasMetadata
           ? LayoutBoxMetadata(columnWidths: cw, headerRowCount: hrc)

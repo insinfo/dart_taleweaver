@@ -22,7 +22,8 @@ RenderNode renderCascadedTemplateBody(
     {SuggestionView suggestionView = SuggestionView.suggesting,
     Map<BlockId, int>? pageNumbers,
     int? pageNumber,
-    int? pageCount}) {
+    int? pageCount,
+    String? pageNumberFormat}) {
   return cascadePass(renderTemplateBody(
     state,
     bodyRootId,
@@ -31,6 +32,7 @@ RenderNode renderCascadedTemplateBody(
     pageNumbers: pageNumbers,
     pageNumber: pageNumber,
     pageCount: pageCount,
+    pageNumberFormat: pageNumberFormat,
   ).root);
 }
 

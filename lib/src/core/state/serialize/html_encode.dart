@@ -55,6 +55,15 @@ class _MarkSpec {
 }
 
 final _markSpecs = <_MarkSpec>[
+  // DART: superscript / subscript (the `verticalAlign` character attr).
+  _MarkSpec(
+    attrKey: 'verticalAlign',
+    wrap: (inner, value) => switch (value) {
+      'super' => '<sup>$inner</sup>',
+      'sub' => '<sub>$inner</sub>',
+      _ => inner,
+    },
+  ),
   _MarkSpec(attrKey: 'strikethrough', wrap: (inner, _) => '<s>$inner</s>'),
   _MarkSpec(attrKey: 'underline', wrap: (inner, _) => '<u>$inner</u>'),
   _MarkSpec(attrKey: 'italic', wrap: (inner, _) => '<em>$inner</em>'),

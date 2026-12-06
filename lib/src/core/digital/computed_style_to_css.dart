@@ -2,6 +2,7 @@ library;
 
 import '../styles/computed_style.dart';
 import '../styles/length.dart';
+import '../styles/line_height_rule.dart';
 import '../styles/physical_sides.dart';
 import '../styles/property_meta.dart';
 import '../styles/style.dart';
@@ -42,6 +43,7 @@ String _lengthOrAuto(dynamic value) {
 /// `none`, `normal`, intrinsic sizing keywords) for parity with the source.
 String _cssValue(dynamic value) {
   if (value is String) return value;
+  if (value is LineHeightRule) return value.toCss();
   if (value is num) return _num(value);
   if (value is LengthOrAuto || value is ComputedLengthOrAuto) {
     return _lengthOrAuto(value);
@@ -154,6 +156,11 @@ String computedStyleToInlineStyle(ComputedStyle style, [ComputedStyle? base]) {
       style.fontFeatureSettings != initial.fontFeatureSettings) {
     add('font-feature-settings',
         style.fontFeatureSettings.map((feature) => '"$feature"').join(', '));
+    // DART (Word small caps, `smcp`): fonts without the OpenType feature
+    // still get browser-synthesized small capitals.
+    if (style.fontFeatureSettings.contains('smcp')) {
+      add('font-variant-caps', 'small-caps');
+    }
   }
   if (style.underline != initial.underline ||
       style.lineThrough != initial.lineThrough) {

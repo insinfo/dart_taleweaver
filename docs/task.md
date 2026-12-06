@@ -1,5 +1,34 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-06 (k) — editor no nível do Word:
+- **Caractere**: sobrescrito/subscrito, versalete, maiúsculas, oculto
+  (modelo → DOM → impressão/PDF → DOCX), Aa, diálogo Fonte, atalhos Word;
+  `markAttrs` do ¶ com caret recolhido.
+- **Parágrafo/estilos**: espaçamento exato/mínimo, manter com o próximo,
+  linhas juntas, órfãs/viúvas, bordas e sombreamento; estilos nomeados no
+  documento (galeria, criar/modificar/atualizar, DOCX `pStyle`/`rStyle`);
+  pincel de formatação; listas de vários níveis; mostrar/ocultar ¶.
+- **Página/seção**: cabeçalho de 1ª página e pares/ímpares, vincular ao
+  anterior, formatos de número de página, notas de fim, quebra de coluna,
+  tipos de quebra de seção, colunas desiguais, numeração de linhas, marca
+  d'água, cor da página.
+- **Revisão/exibição**: balões de comentários, controlar alterações com modos
+  de marcação e painel, ortografia por idioma, contar palavras, zoom 20–500%,
+  painel de navegação, modo de leitura/foco.
+- **Inserir/tabela/arquivo**: símbolos, data/hora, indicadores, referência
+  cruzada, hiperlink completo; estilos/bordas/sombreamento/alinhamento de
+  tabela, AutoAjuste, classificar, converter; Novo, Exportar PDF, Imprimir,
+  propriedades, autosave; menu de contexto; atalhos de navegação.
+- **Correção**: substituir exatamente o texto de um indicador inseria fora
+  do seam (`anchorOffset` widened, TS `bookmarkDeletionSpan`).
+- **E2E**: suíte `package:playwright` (41 testes, `RUN_E2E=1`), job `e2e` no CI.
+- **Bugs abertos (skips E2E)**: Cmd no Mac (controller sem `mac:`); "Página X"
+  não segue o caret do teclado; Abrir DOCX não redesenha; foco perdido ao
+  trocar de aba da faixa; Esc no Localizar só com foco nos campos; área de
+  notas de rodapé não editável na visão digital; tamanho de fonte em px.
+- **Validação**: format, analyze (0), `dart test` (5970 passed, 142 skipped),
+  Chrome (426 passed, 6 skipped), E2E (41 passed, 6 skipped), JS OK.
+
 Checkpoint 2026-12-06 (j):
 - **Undo seletivo**: `TwUndoManager` por item com log de transações do
   `TwDoc` e merge em 3 vias; desfazer/refazer preservam edições externas

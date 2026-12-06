@@ -81,18 +81,60 @@ class WordPaginationSectionProfile {
   final BlockId? headerBodyId;
   final BlockId? footerBodyId;
 
+  /// "Primeira página diferente" / "Páginas pares e ímpares diferentes"
+  /// variants (`null` = blank slot on such a page).
+  final BlockId? firstHeaderBodyId;
+  final BlockId? firstFooterBodyId;
+  final BlockId? evenHeaderBodyId;
+  final BlockId? evenFooterBodyId;
+  final bool titlePage;
+  final bool evenAndOddHeaders;
+
+  /// Page-number counter style and restart value (`null` = continue).
+  final String pageNumberFormat;
+  final int? pageNumberStart;
+
   const WordPaginationSectionProfile({
     required this.sectionId,
     required this.metrics,
     this.headerBodyId,
     this.footerBodyId,
+    this.firstHeaderBodyId,
+    this.firstFooterBodyId,
+    this.evenHeaderBodyId,
+    this.evenFooterBodyId,
+    this.titlePage = false,
+    this.evenAndOddHeaders = false,
+    this.pageNumberFormat = 'decimal',
+    this.pageNumberStart,
   });
+
+  /// The template shown in [region] on the section's page [localIndex]
+  /// (0-based) whose displayed number is [pageNumber].
+  BlockId? templateFor(String region, int localIndex, int pageNumber) {
+    final header = region == 'header';
+    if (titlePage && localIndex == 0) {
+      return header ? firstHeaderBodyId : firstFooterBodyId;
+    }
+    if (evenAndOddHeaders && pageNumber.isEven) {
+      return header ? evenHeaderBodyId : evenFooterBodyId;
+    }
+    return header ? headerBodyId : footerBodyId;
+  }
 
   bool samePresentationAs(WordPaginationSectionProfile other) =>
       sectionId == other.sectionId &&
       metrics.sameGeometryAs(other.metrics) &&
       headerBodyId == other.headerBodyId &&
-      footerBodyId == other.footerBodyId;
+      footerBodyId == other.footerBodyId &&
+      firstHeaderBodyId == other.firstHeaderBodyId &&
+      firstFooterBodyId == other.firstFooterBodyId &&
+      evenHeaderBodyId == other.evenHeaderBodyId &&
+      evenFooterBodyId == other.evenFooterBodyId &&
+      titlePage == other.titlePage &&
+      evenAndOddHeaders == other.evenAndOddHeaders &&
+      pageNumberFormat == other.pageNumberFormat &&
+      pageNumberStart == other.pageNumberStart;
 }
 
 /// The paper rectangle currently containing a keyed document element.
@@ -175,6 +217,14 @@ class WordPaginationController {
   final BlockId? Function() footerBodyId;
   final void Function(int pageCount)? onPageCountChanged;
 
+  /// Optional root-document page decorations: the template of [region] on
+  /// physical page [pageNumber] (first/even variants) and its displayed page
+  /// number. Without them every page uses [headerBodyId]/[footerBodyId].
+  final BlockId? Function(EditorState state, String region, int pageNumber)?
+      templateForPage;
+  final ({int number, String format}) Function(
+      EditorState state, int pageNumber)? pageLabelFor;
+
   web.HTMLElement? _decoration;
   final List<_SectionPager> _sectionPagers = <_SectionPager>[];
   final List<_ManualPageBreakDecoration> _manualPageBreakDecorations =
@@ -212,6 +262,8 @@ class WordPaginationController {
     required this.headerBodyId,
     required this.footerBodyId,
     this.onPageCountChanged,
+    this.templateForPage,
+    this.pageLabelFor,
   }) : _metrics = metrics;
 
   WordPaginationMetrics get metrics => _metrics;
@@ -648,10 +700,13 @@ class WordPaginationController {
     _enableSectionSurface(orderedProfiles);
 
     var pageStart = 1;
+    var labelNext = 1;
     for (var index = 0; index < sections.length; index++) {
       final section = sections[index];
       final profile = orderedProfiles[index];
       final count = pageCounts[index];
+      final labelStart = profile.pageNumberStart ?? labelNext;
+      labelNext = labelStart + count;
       _applySectionPresentation(section, profile, count);
       final decoration = _buildSectionDecoration(
         state,
@@ -659,6 +714,7 @@ class WordPaginationController {
         pageStart: pageStart,
         pageCount: count,
         documentPageCount: total,
+        labelStart: labelStart,
       );
       section.insertBefore(decoration, section.firstChild);
       _sectionPagers.add(_SectionPager(
@@ -836,6 +892,7 @@ class WordPaginationController {
     required int pageStart,
     required int pageCount,
     required int documentPageCount,
+    int? labelStart,
   }) {
     final decoration = document.createElement('div') as web.HTMLElement
       ..className = 'tw-editor__pagination tw-editor__section-pagination'
@@ -856,6 +913,7 @@ class WordPaginationController {
         localIndex: index,
         sectionPageCount: pageCount,
         documentPageCount: documentPageCount,
+        labelStart: labelStart ?? pageStart,
       ));
     }
     return decoration;
@@ -868,8 +926,10 @@ class WordPaginationController {
     required int localIndex,
     required int sectionPageCount,
     required int documentPageCount,
+    int? labelStart,
   }) {
     final metrics = profile.metrics;
+    final labelBase = labelStart ?? pageStart;
     final wrapper = document.createElement('div') as web.HTMLElement
       ..className = 'tw-editor__page-break'
       ..setAttribute('data-page-index', '${pageStart + localIndex - 1}')
@@ -906,6 +966,8 @@ class WordPaginationController {
         profile,
         pageNumber: pageStart + localIndex - 1,
         documentPageCount: documentPageCount,
+        localIndex: localIndex - 1,
+        label: labelBase + localIndex - 1,
       ));
       breaker.appendChild(_buildProfileGap(metrics));
     }
@@ -918,6 +980,8 @@ class WordPaginationController {
         profile,
         pageNumber: pageStart + localIndex,
         documentPageCount: documentPageCount,
+        localIndex: localIndex,
+        label: labelBase + localIndex,
       ));
     }
     wrapper
@@ -931,7 +995,10 @@ class WordPaginationController {
     WordPaginationSectionProfile profile, {
     required int pageNumber,
     required int documentPageCount,
+    int? localIndex,
+    int? label,
   }) {
+    final displayed = label ?? pageNumber;
     final metrics = profile.metrics;
     final header = document.createElement('div') as web.HTMLElement
       ..className = 'tw-editor__page-header'
@@ -945,13 +1012,16 @@ class WordPaginationController {
       ..paddingLeft = _px(metrics.marginLeft)
       ..boxSizing = 'border-box'
       ..backgroundColor = '#fff';
-    final id = profile.headerBodyId;
+    final id = localIndex == null
+        ? profile.headerBodyId
+        : profile.templateFor('header', localIndex, displayed);
     if (id != null) {
       header.appendChild(_templateSnapshot(
         state,
         id,
-        pageNumber,
+        displayed,
         pageCount: documentPageCount,
+        pageNumberFormat: profile.pageNumberFormat,
       ));
     }
     return header;
@@ -962,7 +1032,10 @@ class WordPaginationController {
     WordPaginationSectionProfile profile, {
     required int pageNumber,
     required int documentPageCount,
+    int? localIndex,
+    int? label,
   }) {
+    final displayed = label ?? pageNumber;
     final metrics = profile.metrics;
     final footer = document.createElement('div') as web.HTMLElement
       ..className = 'tw-editor__page-footer'
@@ -980,13 +1053,16 @@ class WordPaginationController {
       ..flexDirection = 'column'
       ..justifyContent = 'flex-end'
       ..backgroundColor = '#fff';
-    final id = profile.footerBodyId;
+    final id = localIndex == null
+        ? profile.footerBodyId
+        : profile.templateFor('footer', localIndex, displayed);
     if (id != null) {
       footer.appendChild(_templateSnapshot(
         state,
         id,
-        pageNumber,
+        displayed,
         pageCount: documentPageCount,
+        pageNumberFormat: profile.pageNumberFormat,
       ));
     }
     return footer;
@@ -1315,9 +1391,12 @@ class WordPaginationController {
     // Page one is represented by the editable canonical template surface in
     // the shell. Later pages are inert projections of that same model body.
     if (pageNumber > 1) {
-      final id = headerBodyId();
-      if (id != null)
-        header.appendChild(_templateSnapshot(state, id, pageNumber));
+      final id = templateForPage != null
+          ? templateForPage!(state, 'header', pageNumber)
+          : headerBodyId();
+      if (id != null) {
+        header.appendChild(_legacySnapshot(state, id, pageNumber));
+      }
     }
     return header;
   }
@@ -1339,9 +1418,12 @@ class WordPaginationController {
       ..justifyContent = 'flex-end'
       ..backgroundColor = '#fff';
     if (pageNumber > 1) {
-      final id = footerBodyId();
-      if (id != null)
-        footer.appendChild(_templateSnapshot(state, id, pageNumber));
+      final id = templateForPage != null
+          ? templateForPage!(state, 'footer', pageNumber)
+          : footerBodyId();
+      if (id != null) {
+        footer.appendChild(_legacySnapshot(state, id, pageNumber));
+      }
     }
     return footer;
   }
@@ -1351,11 +1433,19 @@ class WordPaginationController {
         ..className = 'tw-editor__pagination-gap'
         ..style.height = _px(metrics.pageGap);
 
+  web.Element _legacySnapshot(
+      EditorState state, BlockId bodyId, int pageNumber) {
+    final label = pageLabelFor?.call(state, pageNumber);
+    return _templateSnapshot(state, bodyId, label?.number ?? pageNumber,
+        pageNumberFormat: label?.format);
+  }
+
   web.Element _templateSnapshot(
     EditorState state,
     BlockId bodyId,
     int pageNumber, {
     int? pageCount,
+    String? pageNumberFormat,
   }) {
     final snapshot = renderTemplateBodyToDom(
       state.state,
@@ -1366,6 +1456,7 @@ class WordPaginationController {
       suggestionView: suggestionView,
       pageNumber: pageNumber,
       pageCount: pageCount ?? _pageCount,
+      pageNumberFormat: pageNumberFormat,
     );
     _makeSnapshotInert(snapshot);
     return snapshot;

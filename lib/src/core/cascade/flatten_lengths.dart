@@ -3,6 +3,7 @@
 /// Port of `cascade/flatten-lengths.ts`.
 library;
 
+import '../styles/line_height_rule.dart';
 import '../styles/computed_style.dart';
 import '../styles/length.dart';
 import '../styles/property_meta.dart';
@@ -140,6 +141,8 @@ dynamic _flattenSizingOrNone(dynamic v, double fontSize) {
 
 dynamic _flattenLineHeight(dynamic v, double fontSize) {
   if (v is num) return v.toDouble();
+  // Word exact / at-least spacing is already absolute (print IFC rule).
+  if (v is LineHeightRule) return v;
   if (v is EmLength) return v.value;
   if (v is ComputedPercentLength) return v;
   if (v is PercentLength) return ComputedLength.percent(v.value);

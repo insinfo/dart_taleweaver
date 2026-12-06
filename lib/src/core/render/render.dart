@@ -20,6 +20,7 @@ import '../state/inline_content.dart';
 import '../state/list_defs.dart';
 import '../state/ops/insert_cross_reference.dart' hide brokenCrossReferenceText;
 import '../state/ops/insert_footnote.dart' show footnoteAnchorEmbedType;
+import '../footnotes/endnotes.dart' show collectEndnoteAnchors, endnoteNumbers;
 import '../state/outline.dart';
 import '../state/page_field.dart';
 import '../state/state.dart';
@@ -37,6 +38,9 @@ import 'inline_render_key.dart';
 import 'layout_metadata.dart';
 import 'render_node.dart';
 import 'resolve_cross_reference.dart';
+import 'paragraph_style_render.dart';
+import '../numbering/level_text.dart';
+import '../state/named_styles.dart' show namedStylesOfDoc;
 import 'toc_entry_subtree.dart';
 
 class RenderOutput {
@@ -76,7 +80,21 @@ class _RenderContext implements RenderContext {
   final Map<BlockId, int>? pageNumbers;
   final int? pageNumber;
   final int? pageCount;
+
+  /// The owning section's page-number counter style: a `page-number` field
+  /// without an explicit style (or the default `decimal`) renders with it.
+  final String? pageNumberFormat;
   List<OutlineEntry>? _outlineCache;
+
+  /// Endnote anchors (footnote-anchor embeds tagged `noteKind: endnote`):
+  /// numbered on their own and merged into [_footnoteNumbers].
+  late final List<FootnoteAnchorRef> _endnoteAnchors =
+      collectEndnoteAnchors(state);
+
+  /// Foot- and endnote anchors (the renumber checks walk both).
+  List<FootnoteAnchorRef> get _noteAnchors => _endnoteAnchors.isEmpty
+      ? _footnoteAnchors
+      : [..._footnoteAnchors, ..._endnoteAnchors];
 
   /// [reusedFootnotes] — the previous cycle's anchor list + numbering map,
   /// reused verbatim when no edit could have changed them
@@ -88,6 +106,7 @@ class _RenderContext implements RenderContext {
     Map<BlockId, int>? pageNumbers, {
     int? pageNumber,
     int? pageCount,
+    String? pageNumberFormat,
     Map<BlockId, FootnoteNumber>? footnoteNumbersOverride,
     RenderOutput? reusedFootnotes,
   }) {
@@ -99,12 +118,16 @@ class _RenderContext implements RenderContext {
             ? List<FootnoteAnchorRef>.unmodifiable(
                 collectFootnoteAnchors(state))
             : emptyFootnoteAnchors);
-    final numbers = footnoteNumbersOverride ??
+    final baseNumbers = footnoteNumbersOverride ??
         reusedFootnotes?.footnoteNumbers ??
         (anchors.isEmpty
             ? const <BlockId, FootnoteNumber>{}
             : Map<BlockId, FootnoteNumber>.unmodifiable(
                 _computeFootnoteNumbers(state, anchors, pageNumbers)));
+    // Reused numbers already carry the endnotes of the previous cycle.
+    final numbers = reusedFootnotes != null
+        ? baseNumbers
+        : _withEndnoteNumbers(state, baseNumbers);
     return _RenderContext._(
       state,
       suggestionView,
@@ -113,6 +136,7 @@ class _RenderContext implements RenderContext {
       numbers,
       pageNumber: pageNumber,
       pageCount: pageCount,
+      pageNumberFormat: pageNumberFormat,
     );
   }
 
@@ -124,6 +148,7 @@ class _RenderContext implements RenderContext {
     this._footnoteNumbers, {
     this.pageNumber,
     this.pageCount,
+    this.pageNumberFormat,
   })  : _counters = _buildCounters(state),
         _bookmarks = collectBookmarks(state);
 
@@ -155,6 +180,15 @@ class _RenderContext implements RenderContext {
   @override
   CounterValue? counterValue(String scopeKey, BlockId blockId) =>
       _counters[blockId];
+}
+
+/// [base] plus the endnote numbers of [state] (keyed by body root too).
+Map<BlockId, FootnoteNumber> _withEndnoteNumbers(
+    State state, Map<BlockId, FootnoteNumber> base) {
+  if (!docHasFootnotes(state)) return base;
+  final endnotes = endnoteNumbers(state);
+  if (endnotes.isEmpty) return base;
+  return Map<BlockId, FootnoteNumber>.unmodifiable({...base, ...endnotes});
 }
 
 Map<BlockId, FootnoteNumber> _computeFootnoteNumbers(
@@ -204,9 +238,16 @@ Map<BlockId, CounterValue> _buildCounters(State state) {
     final style = def != null && event.level < def.levels.length
         ? def.levels[event.level].style
         : 'decimal';
+    // DART: a multilevel template (`1.1.`, `a)`) composes every level.
+    final template = def != null && event.level < def.levels.length
+        ? def.levels[event.level].text
+        : null;
     result[event.blockId] = CounterValue(
       value: value,
-      formatted: formatCounter(value, style),
+      formatted: template != null
+          ? formatListLevelText(template, levels, def!)
+          : formatCounter(value, style),
+      templated: template != null,
     );
   }
   return result;
@@ -378,7 +419,7 @@ RenderOutput renderStateIncremental(
   // renumber pass). A dirty root (document-level policy) re-renders them all.
   if (prevBodies != null) {
     final rootDirty = dirtyIds.contains(state.rootId);
-    for (final anchor in context._footnoteAnchors) {
+    for (final anchor in context._noteAnchors) {
       final id = anchor.contentBlockId;
       if (rootDirty ||
           prevBodies.footnoteNumbers[id]?.formatted !=
@@ -623,7 +664,7 @@ Set<BlockId> _expandInvalidatedBlocks(
   // back from the cached marker itself, so no previous numbering map is
   // needed; footnote-free documents skip the check entirely.
   if (checkFootnoteRenumber && context != null && prevByKey != null) {
-    for (final anchor in context._footnoteAnchors) {
+    for (final anchor in context._noteAnchors) {
       if (invalidated.contains(anchor.blockId)) continue;
       final host = prevByKey[anchor.blockId.value];
       final before =
@@ -705,9 +746,12 @@ RenderOutput renderTemplateBody(
     Map<BlockId, int>? pageNumbers,
     int? pageNumber,
     int? pageCount,
+    String? pageNumberFormat,
     AttrRegistry? attrs}) {
   final context = _RenderContext(state, suggestionView, pageNumbers,
-      pageNumber: pageNumber, pageCount: pageCount);
+      pageNumber: pageNumber,
+      pageCount: pageCount,
+      pageNumberFormat: pageNumberFormat);
   return RenderOutput(
     _renderTreeBlock(state, bodyRootId, registry, context, getTemplateContent,
         attrs ?? attrRegistry),
@@ -760,6 +804,9 @@ RenderNode _renderTreeBlockImpl(
 
   final block = readBlock(state, id);
   if (block == null) throw StateError('render: block "$id" not found');
+  // Named styles (paragraph / character) cascade under direct formatting.
+  final namedStyles = namedStylesOfDoc(state.doc);
+  final viewAttrs = paragraphViewAttrs(namedStyles, block);
   final definition = registry.get(block.type);
   if (definition == null) {
     throw StateError('render: unknown block type "${block.type}"');
@@ -779,8 +826,12 @@ RenderNode _renderTreeBlockImpl(
     for (var index = 0; index < block.inlineContent!.items.length; index++) {
       final item = block.inlineContent!.items[index];
       if (!itemVisibleInView(item, context.suggestionView)) continue;
-      final itemStyle = _resolveSuggestionStyle(item.attrs,
-          attrs.applyAll(item.attrs), state, attrs, context.suggestionView);
+      final itemStyle = _resolveSuggestionStyle(
+          item.attrs,
+          attrs.applyAll(runViewAttrs(namedStyles, item.attrs)),
+          state,
+          attrs,
+          context.suggestionView);
       if (item is TextItem) {
         final rawLink = item.attrs['link'];
         final marks = _collectMarkDom(item.attrs, attrs);
@@ -844,6 +895,18 @@ RenderNode _renderTreeBlockImpl(
       }
     }
   }
+  // DART: the TS empty-paragraph strut sentinel, emitted only when the ¶
+  // carries character props (`markAttrs`): Word / GDocs lay an empty
+  // paragraph's line out with the paragraph mark's formatting.
+  final strutMarkAttrs = block.markAttrs;
+  if (children.isEmpty &&
+      block.inlineContent != null &&
+      block.inlineContent!.items.isEmpty &&
+      strutMarkAttrs != null &&
+      strutMarkAttrs.isNotEmpty) {
+    children.add(createTextBox(
+        inlineRenderKey(block.id, 0), attrs.applyAll(strutMarkAttrs), ''));
+  }
   final viewStyle = initialComputedStyle;
   RenderNode rendered;
   if (definition is ContainerComponentDefinition) {
@@ -860,7 +923,7 @@ RenderNode _renderTreeBlockImpl(
         LeafBlockView(
             id: block.id,
             type: block.type,
-            attrs: block.attrs,
+            attrs: viewAttrs,
             computedStyle: viewStyle,
             inlineContent: block.inlineContent ?? InlineContent.empty),
         context,
@@ -868,6 +931,8 @@ RenderNode _renderTreeBlockImpl(
   } else {
     throw StateError('render: unsupported component definition');
   }
+  rendered =
+      withParagraphFormatting(rendered, namedStyles, block, viewAttrs, attrs);
 
   // The list marker's character style comes from the ¶'s `markAttrs` (Word
   // formats the number with the paragraph mark's rPr — TS `withMarkerStyle`).
@@ -981,8 +1046,17 @@ extension on _RenderContext {
     final fieldKind =
         isPageFieldKind(rawKind) ? rawKind as String : 'page-number';
     final rawStyle = item.properties['numberStyle'];
-    final numberStyle =
+    var numberStyle =
         isPageFieldNumberStyle(rawStyle) ? rawStyle as String : 'decimal';
+    // Word: a PAGE field without a format switch follows the section's
+    // page-number format (`pageNumberFormat`).
+    final sectionFormat = pageNumberFormat;
+    if (fieldKind == 'page-number' &&
+        numberStyle == 'decimal' &&
+        sectionFormat != null &&
+        isPageFieldNumberStyle(sectionFormat)) {
+      numberStyle = sectionFormat;
+    }
     final text = pageNumber == null || pageCount == null
         ? '0' * pageFieldReservedGlyphs
         : resolvePageFieldText(

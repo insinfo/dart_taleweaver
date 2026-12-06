@@ -41,6 +41,7 @@ import 'digital_editor_host_config.dart';
 import 'dom_browser_reconciler.dart';
 import 'dom_text_diff.dart';
 import 'editor_controller.dart';
+import 'formatting_marks_style.dart';
 import 'html_parser.dart';
 import 'map_before_input.dart';
 import 'map_digital_key.dart';
@@ -367,6 +368,35 @@ class DigitalEditorHost {
   /// live through proposals, accept / reject and undo. `null` clears it.
   void setSuggestionStyles(SuggestionGroupStyle? styleOf) =>
       _layerOp((doc) => _layers.setSuggestionStyles(doc, styleOf));
+
+  /// The suggestion view currently drawn (initially `config.suggestionView`).
+  SuggestionView get suggestionView => _reconciler.suggestionView;
+
+  /// Redraws the document in another suggestion [view] (Word's *Toda a
+  /// marcação* / *Sem marcação* / *Original*). Display-only: no action is
+  /// dispatched. The hidden runs of a final/original view are absent from
+  /// the DOM, so hosts should keep such a view read-only.
+  void setSuggestionView(SuggestionView view) {
+    if (_destroyed || _reconciler.suggestionView == view) return;
+    _reconciler.suggestionView = view;
+    _reconciler.restore();
+    _indexBlockElements();
+    _remountSelectedParagraphs();
+    _pointer?.sync();
+    restoreSelection();
+  }
+
+  /// Whether Word's formatting marks (¶ after every paragraph, → on tabs)
+  /// are shown — display-only CSS generated content
+  /// (`formatting_marks_style.dart`); the document is untouched.
+  bool get showFormattingMarks =>
+      surface.classList.contains(formattingMarksClass);
+
+  /// Shows or hides the formatting marks ("Mostrar/ocultar ¶").
+  void setShowFormattingMarks(bool value) {
+    if (_destroyed) return;
+    setFormattingMarksVisible(surface, value);
+  }
 
   /// The on-screen rects of a pending suggestion (the counterpart of print's
   /// `getSuggestionRangeRects`): its text's client rects + every boundary ¶

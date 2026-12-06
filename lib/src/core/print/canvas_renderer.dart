@@ -16,6 +16,7 @@ import 'canvas_export.dart';
 import 'cursor/boundary_mark_index.dart';
 import 'cursor/hit_test.dart';
 import 'font_config.dart';
+import 'formatting_marks.dart';
 import 'layout/layout_box.dart';
 import 'layout/line_extent.dart';
 import 'layout/page_box.dart';
@@ -150,7 +151,8 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
     Iterable<DecorationPaintRect> decorations = const [],
     String selectionColor = 'rgba(80, 140, 255, 0.28)',
     String caretColor = '#1d4ed8',
-    String? footnoteSeparatorColor}) {
+    String? footnoteSeparatorColor,
+    bool showFormattingMarks = false}) {
   context.save();
   try {
     _paintHighlightBand(context, suggestionHighlights, suggestionHighlightFill,
@@ -193,6 +195,7 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
     } finally {
       _markPage = priorMarkPage;
     }
+    if (showFormattingMarks) _paintFormattingMarks(context, page);
     _paintDecorationUnderlines(context, decorations);
     if (caretPosition != null) {
       final caret = caretRectForPosition(page, caretPosition);
@@ -227,7 +230,8 @@ void paintCanvas(web.HTMLCanvasElement canvas, Iterable<PageBox> pages,
     Iterable<DecorationPaintRect> decorations = const [],
     String selectionColor = 'rgba(80, 140, 255, 0.28)',
     String caretColor = '#1d4ed8',
-    String? footnoteSeparatorColor}) {
+    String? footnoteSeparatorColor,
+    bool showFormattingMarks = false}) {
   final context = canvas.getContext('2d');
   if (context is! web.CanvasRenderingContext2D) {
     throw StateError('CanvasRenderingContext2D is unavailable');
@@ -246,7 +250,33 @@ void paintCanvas(web.HTMLCanvasElement canvas, Iterable<PageBox> pages,
         decorations: decorations,
         selectionColor: selectionColor,
         caretColor: caretColor,
-        footnoteSeparatorColor: footnoteSeparatorColor);
+        footnoteSeparatorColor: footnoteSeparatorColor,
+        showFormattingMarks: showFormattingMarks);
+  }
+}
+
+/// "Mostrar/ocultar ¶": the paragraph mark after every paragraph's last
+/// line ([formattingMarksOf]), in the run's font and colour, drawn like the
+/// synthetic hyphen (baseline at the line's block end).
+void _paintFormattingMarks(web.CanvasRenderingContext2D context, PageBox page) {
+  for (final mark in formattingMarksOf(page)) {
+    context.save();
+    try {
+      final style = mark.style;
+      if (style != null) {
+        context.fillStyle = style.color.toJS;
+        context.font = buildCssFontStringFromComputed(style);
+      }
+      _inInlineFrame(context, mark.line, mark.x, mark.y,
+          (ix, iy, inline, block) {
+        final width =
+            mark.rtl ? context.measureText(mark.glyph).width.toDouble() : 0;
+        context.fillText(
+            mark.glyph, ix + mark.inlineOffset - width, iy + block);
+      });
+    } finally {
+      context.restore();
+    }
   }
 }
 

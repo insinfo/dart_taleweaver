@@ -152,6 +152,55 @@ OperationResult addReply(
   });
 }
 
+/// Replaces the body text of comment [id] (Word: *Editar comentário*).
+///
+/// A missing comment or an unchanged body is an identity no-op.
+OperationResult editComment(State state, CommentId id, String body) {
+  final record = state.doc.comments[id.value];
+  if (record == null || record['body'] == body) {
+    return OperationResult(state: state, dirtyIds: {});
+  }
+  return applyOperation(state, (d) {
+    final rec = d.comments[id.value];
+    if (rec == null) return;
+    rec['body'] = body;
+    d.markDirty(state.rootId.value);
+  });
+}
+
+/// Replaces the body text of reply [replyId] of comment [id].
+OperationResult editReply(
+    State state, CommentId id, String replyId, String body) {
+  final replies = state.doc.comments[id.value]?['replies'];
+  if (replies is! List ||
+      !replies
+          .any((r) => r is Map && r['id'] == replyId && r['body'] != body)) {
+    return OperationResult(state: state, dirtyIds: {});
+  }
+  return applyOperation(state, (d) {
+    final list = d.comments[id.value]?['replies'];
+    if (list is! List) return;
+    for (final reply in list) {
+      if (reply is Map && reply['id'] == replyId) reply['body'] = body;
+    }
+    d.markDirty(state.rootId.value);
+  });
+}
+
+/// Removes reply [replyId] from comment [id]; the thread itself is kept.
+OperationResult deleteReply(State state, CommentId id, String replyId) {
+  final replies = state.doc.comments[id.value]?['replies'];
+  if (replies is! List || !replies.any((r) => r is Map && r['id'] == replyId)) {
+    return OperationResult(state: state, dirtyIds: {});
+  }
+  return applyOperation(state, (d) {
+    final list = d.comments[id.value]?['replies'];
+    if (list is! List) return;
+    list.removeWhere((r) => r is Map && r['id'] == replyId);
+    d.markDirty(state.rootId.value);
+  });
+}
+
 class _StripWrite {
   final BlockId blockId;
   final ResolvedBlockKind kind;

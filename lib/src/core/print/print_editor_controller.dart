@@ -4,6 +4,7 @@
 /// end-to-end PDF 1.7 export.
 library;
 
+import 'layout/page_features.dart' show usesSectionLayout;
 import 'dart:typed_data';
 
 import '../../pdf/index.dart' as pdf;
@@ -88,6 +89,7 @@ class PrintEditorController {
       state: nextEditor.document,
       driver: _layoutDriver,
     );
+    _useSectionPages(nextEditor.document);
     _unsubscribe = nextEditor.subscribe(_onEditorChange);
   }
 
@@ -123,9 +125,17 @@ class PrintEditorController {
 
       _pages = _layoutDriver.layout(nextDoc, dirtyIds: dirty);
       _virtualTree.updateState(nextDoc, dirtyIds: dirty);
+      _useSectionPages(nextDoc);
     }
 
     _notifyListeners();
+  }
+
+  /// Documents using Word section features (explicit sections, first/even
+  /// headers, page numbering, line numbers, watermark, page color,
+  /// endnotes) are painted and exported from the section-aware page plan.
+  void _useSectionPages(State document) {
+    if (usesSectionLayout(document)) _pages = _virtualTree.allPages();
   }
 
   void _notifyListeners() {

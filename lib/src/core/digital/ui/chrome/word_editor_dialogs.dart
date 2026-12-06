@@ -251,7 +251,14 @@ extension _TaleweaverEditorDialogs on TaleweaverEditor {
     width.focus();
   }
 
-  void _openLinkDialog() {
+  /// Ctrl+K / Inserir > Link opens the full Word hyperlink dialog
+  /// (texto para exibir, local neste documento, e-mail).
+  void _openLinkDialog() => _openHyperlinkDialog();
+
+  /// URL-only link dialog kept for reference; superseded by
+  /// [_openHyperlinkDialog].
+  // ignore: unused_element
+  void _openUrlLinkDialog() {
     if (_destroyed || _mode == TaleweaverEditorMode.viewer) return;
     _closeDialog();
 

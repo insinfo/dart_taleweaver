@@ -3,6 +3,8 @@ library;
 
 import '../../render/layout_metadata.dart';
 import '../../state/block_id.dart';
+import '../../styles/computed_style.dart';
+import '../../styles/style.dart' show VerticalAlign;
 import '../../styles/writing_mode.dart';
 import 'layout_box.dart';
 import 'table_column_sizing.dart' show autoTableColumnWidths;
@@ -40,6 +42,7 @@ TableBox composeTableLayout({
   int headerRowCount = 0,
   dynamic computedStyle,
   dynamic usedStyle,
+  List<double>? rowMinHeights,
 }) {
   final grid = assignPrintTableGrid([
     for (final row in rows)
@@ -92,6 +95,12 @@ TableBox composeTableLayout({
       }
     }
   }
+  // Word `w:trHeight w:hRule="atLeast"`: a row is at least its minimum.
+  if (rowMinHeights != null) {
+    for (var r = 0; r < heights.length && r < rowMinHeights.length; r++) {
+      if (rowMinHeights[r] > heights[r]) heights[r] = rowMinHeights[r];
+    }
+  }
   final xOffsets = _offsets(widths);
   final yOffsets = _offsets(heights);
   final cellsByRow = List.generate(rows.length, (_) => <LayoutBox>[]);
@@ -117,9 +126,13 @@ TableBox composeTableLayout({
         direction: direction,
         computedStyle: input.box.computedStyle,
         usedStyle: input.box.usedStyle,
-        children: input.box is BlockBox
-            ? (input.box as BlockBox).children
-            : [input.box],
+        children: _alignCellContent(
+            input.box is BlockBox
+                ? (input.box as BlockBox).children
+                : [input.box],
+            input.box,
+            cellHeight,
+            writingMode),
         rowSpan: placement.rowSpan,
         colSpan: placement.colSpan));
   }
@@ -209,6 +222,24 @@ List<double> _normalizeWidths(List<double>? input, int count, double total) {
     for (var i = 0; i < widths.length; i++) widths[i] = equal;
   }
   return widths;
+}
+
+/// CSS `vertical-align: middle | bottom` on a table cell (Word `w:vAlign`):
+/// the cell's content moves down by the free block space of its rows.
+List<LayoutBox> _alignCellContent(List<LayoutBox> children, LayoutBox content,
+    double cellHeight, WritingMode writingMode) {
+  if (writingMode != WritingMode.horizontalTb) return children;
+  final style = content.computedStyle;
+  final align = style is ComputedStyle ? style.verticalAlign : null;
+  final factor = switch (align) {
+    VerticalAlign.middle => .5,
+    VerticalAlign.bottom => 1.0,
+    _ => 0.0,
+  };
+  final free = cellHeight - content.blockSize;
+  if (factor == 0 || free <= 1e-9) return children;
+  final dy = free * factor;
+  return [for (final child in children) translateLayoutBox(child, 0, dy)];
 }
 
 List<double> _offsets(List<double> values) {

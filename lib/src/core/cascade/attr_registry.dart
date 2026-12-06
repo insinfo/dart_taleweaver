@@ -9,6 +9,7 @@ import '../state/attrs.dart';
 import '../styles/style.dart';
 import '../styles/writing_mode.dart';
 import 'builtin_attrs.dart';
+import 'character_attrs.dart';
 
 abstract class AttrInterpreter {
   String get attrKey;
@@ -311,6 +312,8 @@ class AttrRegistry {
       transformOrigin = contrib.transformOrigin ?? transformOrigin;
       opacity = contrib.opacity ?? opacity;
     }
+    // Superscript / subscript draw at a reduced size of the run's own font.
+    fontSize = scriptAdjustedFontSize(attrs, fontSize, this);
 
     return Style(
       display: display,

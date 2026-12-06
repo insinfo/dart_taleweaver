@@ -303,6 +303,8 @@ const Set<String> _supportedInlineAttrs = {
   'backgroundColor',
   'fontSize',
   'fontFamily',
+  // DART: superscript / subscript ↔ Quill `script`.
+  'verticalAlign',
 };
 const Set<String> _bulletStyles = {'disc', 'circle', 'square'};
 const Set<String> _orderedStyles = {
@@ -376,6 +378,15 @@ Map<String, dynamic> _encodeInlineAttrs(ReadonlyAttrs attrs) {
   text('link', 'link');
   text('color', 'color');
   text('fontFamily', 'font');
+  if (attrs.containsKey('verticalAlign')) {
+    final script = attrs['verticalAlign'];
+    if (script != 'super' && script != 'sub') {
+      throw UnsupportedQuillDeltaError(
+        'Inline attribute "verticalAlign" must be "super" or "sub".',
+      );
+    }
+    out['script'] = script;
+  }
 
   final hasHighlight = attrs.containsKey('highlight');
   final hasBackground = attrs.containsKey('backgroundColor');
@@ -607,6 +618,10 @@ _ParsedAttributes _decodeAttributes(dynamic raw, int opIndex) {
       case 'font':
         if (value is! String || value.isEmpty) _unsupportedAttr(opIndex, key);
         inline['fontFamily'] = value;
+        break;
+      case 'script':
+        if (value != 'super' && value != 'sub') _unsupportedAttr(opIndex, key);
+        inline['verticalAlign'] = value;
         break;
       case 'size':
         inline['fontSize'] = _decodeFontSize(value, opIndex);

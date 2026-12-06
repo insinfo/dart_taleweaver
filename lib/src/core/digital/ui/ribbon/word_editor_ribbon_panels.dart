@@ -34,8 +34,10 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
       'review': _reviewPanel(),
       'view': _viewPanel(),
       'table': _tablePanel(),
+      'table-design': _tableDesignPanel(),
       'image': _imagePanel(),
       'drawing': _drawingPanel(),
+      'header-footer': _headerFooterDesignPanel(),
     };
     final ribbon = WordEditorRibbon(
       document: _document,
@@ -48,9 +50,13 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
         WordEditorRibbonTab('layout', 'Layout'),
         WordEditorRibbonTab('review', 'Revisão'),
         WordEditorRibbonTab('view', 'Exibir'),
+        WordEditorRibbonTab('table-design', 'Design da Tabela',
+            contextual: true, contextClass: 'table'),
         WordEditorRibbonTab('table', 'Layout da Tabela', contextual: true),
         WordEditorRibbonTab('image', 'Formato da Imagem', contextual: true),
         WordEditorRibbonTab('drawing', 'Formato da Forma', contextual: true),
+        WordEditorRibbonTab('header-footer', 'Design de Cabeçalho e Rodapé',
+            contextual: true),
       ],
       panels: panels,
     );
@@ -83,9 +89,12 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
         }, large: true),
         _commandCallback('export-delta', 'Exportar Delta', _requestExportDelta,
             large: true),
-      ]))
-      ..appendChild(_messageGroup('Integração',
-          'Abrir DOCX e Salvar como DOCX funcionam sem configuração; use os callbacks de arquivo para conectar outros conversores e o armazenamento do aplicativo.'));
+      ]));
+    for (final group in _backstageGroups()) {
+      panel.appendChild(group);
+    }
+    panel.appendChild(_messageGroup('Integração',
+        'Abrir DOCX e Salvar como DOCX funcionam sem configuração; use os callbacks de arquivo para conectar outros conversores e o armazenamento do aplicativo.'));
     return panel;
   }
 
@@ -124,6 +133,11 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
           'highlight', 'Realce', (color) => SetHighlightAction(color)))
       ..appendChild(_command(
           'clear-format', 'Limpar formatação', const ClearFormattingAction()));
+    // Subscript / superscript, Aa (change case) and the Fonte dialog.
+    firstFontRow.appendChild(_fontDialogLauncher());
+    for (final command in _characterFormatCommands()) {
+      secondFontRow.appendChild(command);
+    }
     fontRows
       ..appendChild(firstFontRow)
       ..appendChild(secondFontRow);
@@ -153,19 +167,21 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
           'align-justify', 'Justificar', const SetTextAlignAction('justify')));
     final paragraphRows = _element('div', 'tw-editor__ribbon-rows')
       ..appendChild(paragraphFirstRow)
-      ..appendChild(paragraphSecondRow);
+      ..appendChild(paragraphSecondRow)
+      ..appendChild(_paragraphToolsRow());
 
     panel
       ..appendChild(_group(
           'Área de Transferência',
           [
             _commandCallback('paste', 'Colar', focus, large: true),
-            clipboardRows,
+            clipboardRows..appendChild(_formatPainterButton()),
           ],
           modifier: 'clipboard'))
       ..appendChild(_group('Fonte', [fontRows], modifier: 'font'))
       ..appendChild(_group('Parágrafo', [paragraphRows], modifier: 'paragraph'))
-      ..appendChild(_group('Estilos', [_styleGallery()], modifier: 'styles'))
+      ..appendChild(
+          _group('Estilos', [_namedStylesGallery()], modifier: 'styles'))
       ..appendChild(_group('Edição', [
         _commandCallback('find', 'Localizar e substituir', _openFindDialog,
             large: true),
@@ -185,12 +201,7 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
             const InsertHorizontalLineAction(),
             large: true),
       ]))
-      ..appendChild(_group('Tabela', [
-        _command('table-2x2', 'Tabela 2×2', const InsertTableAction(2, 2),
-            large: true),
-        _command('table-3x3', 'Tabela 3×3', const InsertTableAction(3, 3),
-            large: true),
-      ]))
+      ..appendChild(_insertTableGroup())
       ..appendChild(_group('Ilustrações', [
         _commandCallback(
             'image', 'Inserir imagem do computador', _insertImageFromFile,
@@ -208,15 +219,13 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
             const InsertShapeAction(DrawingShapeKind.line),
             large: true),
       ]))
-      ..appendChild(_group('Links', [
-        _commandCallback('link', 'Inserir ou editar link', _openLinkDialog,
-            large: true),
-      ]))
+      ..appendChild(_insertLinksGroup())
       ..appendChild(_group('Referências', [
         _command('toc', 'Sumário', const InsertTableOfContentsAction(),
             large: true),
         _command('footnote', 'Nota de rodapé', const InsertFootnoteAction(),
             large: true),
+        ..._noteCommands(),
       ]))
       ..appendChild(_group('Cabeçalho e Rodapé', [
         _commandCallback('header', 'Cabeçalho',
@@ -227,7 +236,9 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
             large: true),
         _command('page-number', 'Número', const InsertPageNumberAction(),
             large: true),
-      ]));
+        _pageNumberMenuCommand(),
+      ]))
+      ..appendChild(_insertSymbolsGroup());
     return panel;
   }
 
@@ -247,55 +258,17 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
             'columns-two', 'Duas colunas', const SetSectionColumnsAction(2),
             large: true),
       ]))
+      ..appendChild(_pageLayoutBreaksGroup())
+      ..appendChild(_pageBackgroundGroup())
       ..appendChild(_messageGroup('Régua',
           'Arraste margens e recuos; clique na régua para criar tabulações.'));
     return panel;
   }
 
-  web.HTMLElement _reviewPanel() {
-    final panel = _panel('review');
-    panel
-      ..appendChild(_group('Alterações', [
-        _command(
-            'accept-all', 'Aceitar tudo', const AcceptAllSuggestionsAction(),
-            large: true),
-        _command(
-            'reject-all', 'Rejeitar tudo', const RejectAllSuggestionsAction(),
-            large: true),
-      ]))
-      ..appendChild(_messageGroup(
-          'Revisão',
-          options.editorConfig.suggestingAuthor == null
-              ? 'Ative suggestingAuthor no EditorConfig para registrar alterações.'
-              : 'Alterações rastreadas por ${options.editorConfig.suggestingAuthor}.'));
-    return panel;
-  }
+  // Revisão / Exibir live in ui/chrome/word_editor_review_dialogs.dart.
+  web.HTMLElement _reviewPanel() => _buildReviewRibbonPanel();
 
-  web.HTMLElement _viewPanel() {
-    final panel = _panel('view');
-    panel
-      ..appendChild(_group('Exibição', [
-        _commandCallback('view-paginated', 'Layout de impressão',
-            () => setDocumentView(TaleweaverDocumentView.paginated),
-            large: true),
-        _commandCallback('view-continuous', 'Layout web',
-            () => setDocumentView(TaleweaverDocumentView.continuous),
-            large: true),
-        _commandCallback('rulers', 'Régua', () {
-          final isHidden = root.classList.contains('tw-editor--no-rulers');
-          setRulersVisible(isHidden);
-        }, large: true),
-      ]))
-      ..appendChild(_group('Modo', [
-        _commandCallback('viewer', 'Somente leitura',
-            () => setMode(TaleweaverEditorMode.viewer),
-            large: true),
-        _commandCallback(
-            'editor', 'Editar', () => setMode(TaleweaverEditorMode.editor),
-            large: true),
-      ]));
-    return panel;
-  }
+  web.HTMLElement _viewPanel() => _buildViewRibbonPanel();
 
   web.HTMLElement _tablePanel() {
     final panel = _panel('table');
@@ -333,9 +306,12 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
         _commandCallback('table-header-row', 'Repetir linha de cabeçalho',
             _toggleTableHeaderRow,
             large: true),
-      ]))
-      ..appendChild(_messageGroup('Tabela',
-          'Os comandos acompanham a célula atual e preservam células mescladas.'));
+      ]));
+    for (final group in _tableLayoutExtraGroups()) {
+      panel.appendChild(group);
+    }
+    panel.appendChild(_messageGroup('Tabela',
+        'Os comandos acompanham a célula atual e preservam células mescladas.'));
     return panel;
   }
 
@@ -502,7 +478,15 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
         'toc' ||
         'view-continuous' =>
           TaleweaverEditorIcon.listBullets,
-        'numbering' => TaleweaverEditorIcon.listNumbered,
+        'numbering' || 'multilevel-list' => TaleweaverEditorIcon.listNumbered,
+        // Paragraph tools / styles (ui/chrome/word_editor_paragraph_tools.dart).
+        'line-spacing-menu' => TaleweaverEditorIcon.alignJustify,
+        'format-painter' => TaleweaverEditorIcon.paste,
+        'styles-menu' => TaleweaverEditorIcon.listBullets,
+        'paragraph-borders' => TaleweaverEditorIcon.rectangle,
+        'formatting-marks' ||
+        'paragraph-dialog' =>
+          TaleweaverEditorIcon.textBox,
         'table-2x2' ||
         'table-3x3' ||
         'table-row-above' ||
@@ -550,6 +534,23 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
           TaleweaverEditorIcon.line,
         'save' || 'save-docx' => TaleweaverEditorIcon.save,
         'find' => TaleweaverEditorIcon.find,
+        // Insert / table / file tools (ui/chrome/word_editor_*_tools.dart).
+        'table' ||
+        'table-merge-cells' ||
+        'table-distribute-rows' ||
+        'table-distribute-columns' ||
+        'table-autofit' ||
+        'table-to-text' ||
+        'table-style-clear' =>
+          TaleweaverEditorIcon.table,
+        'table-sort' => TaleweaverEditorIcon.listNumbered,
+        'bookmark' || 'cross-reference' => TaleweaverEditorIcon.copy,
+        'symbol' ||
+        'date-time' ||
+        'document-properties' =>
+          TaleweaverEditorIcon.textBox,
+        'print' || 'export-pdf' => TaleweaverEditorIcon.print,
+        'new-document' => TaleweaverEditorIcon.paste,
         _ => TaleweaverEditorIcon.rectangle,
       };
 
@@ -631,7 +632,8 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
                 'copy',
                 'zoom-in',
                 'zoom-out'
-              }.contains(id)) {
+              }.contains(id) &&
+              !_reviewViewerSafeCommands.contains(id)) {
             return;
           }
           _restoreRibbonSelection();
@@ -644,7 +646,8 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
   web.HTMLElement _fontFamilySelect() {
     final wrapper = _element('div', 'tw-editor__font-select');
     _fontFamily = _document.createElement('select') as web.HTMLSelectElement
-      ..setAttribute('aria-label', 'Fonte');
+      ..setAttribute('aria-label', 'Fonte')
+      ..setAttribute('data-testid', 'tw-command-font-family');
     for (final family in const [
       'Calibri',
       'Arial',
@@ -672,7 +675,8 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
     final wrapper =
         _element('div', 'tw-editor__font-select tw-editor__font-select--size');
     _fontSize = _document.createElement('select') as web.HTMLSelectElement
-      ..setAttribute('aria-label', 'Tamanho da fonte');
+      ..setAttribute('aria-label', 'Tamanho da fonte')
+      ..setAttribute('data-testid', 'tw-command-font-size');
     for (final size in const [
       '9',
       '10',
@@ -781,12 +785,11 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
           ((web.Event _) {
             if (_mode == TaleweaverEditorMode.editor) {
               _restoreRibbonSelection();
+              // The document's named styles (Normal / Título n): a style
+              // replaces the paragraph's previous style and formatting.
               final level = style.level;
-              if (level == null) {
-                dispatch(const SetBlockTypeAction('paragraph'));
-              } else {
-                dispatch(SetHeadingLevelAction(level));
-              }
+              _applyNamedStyle(
+                  level == null ? normalStyleId : headingStyleId(level));
             }
           }).toJS);
       gallery.appendChild(button);

@@ -7,6 +7,7 @@ library;
 import '../perf/perf_trace.dart';
 import '../render/render_node.dart';
 import '../styles/computed_style.dart';
+import 'character_attrs.dart';
 import 'compose.dart';
 import 'flatten_lengths.dart';
 
@@ -20,7 +21,8 @@ RenderNode cascadePass(RenderNode root) {
 }
 
 RenderNode _cascadeNode(RenderNode node, ComputedStyle? parentComputed) {
-  final baseComputed = composeComputed(node.style, parentComputed);
+  final baseComputed = composeComputed(
+      scriptRunSpecifiedStyle(node, parentComputed), parentComputed);
   final computed = flattenLengths(baseComputed);
 
   if (node is TextBox) {
@@ -66,7 +68,8 @@ RenderNode _cascadeNodeIncremental(
     return oldCascaded;
   }
 
-  final baseComputed = composeComputed(newNode.style, parentComputed);
+  final baseComputed = composeComputed(
+      scriptRunSpecifiedStyle(newNode, parentComputed), parentComputed);
   var computed = flattenLengths(baseComputed);
 
   final oldComputed = oldCascaded?.computedStyle;

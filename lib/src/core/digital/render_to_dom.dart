@@ -1571,9 +1571,13 @@ web.Node _textBoxToDom(TextBox box, web.Document document) {
   web.Node current = document.createTextNode(box.text);
 
   final css = computed == null ? '' : computedStyleToInlineStyle(computed);
-  if (css.isNotEmpty) {
+  // A run / paragraph language (`lang` attr) drives the browser's native
+  // spellcheck dictionary and assistive technology for that text.
+  final language = computed?.language ?? '';
+  if (css.isNotEmpty || language.isNotEmpty) {
     final span = document.createElement('span');
-    span.setAttribute('style', css);
+    if (css.isNotEmpty) span.setAttribute('style', css);
+    if (language.isNotEmpty) span.setAttribute('lang', language);
     span.appendChild(current);
     current = span;
   }
@@ -1656,6 +1660,7 @@ web.Element renderTemplateBodyToDom(
   Map<BlockId, int>? pageNumbers,
   int pageNumber = 1,
   int pageCount = 1,
+  String? pageNumberFormat,
   DecorationSet? decorations,
 }) {
   final root = cascadePass(renderTemplateBody(
@@ -1667,6 +1672,7 @@ web.Element renderTemplateBodyToDom(
     pageNumbers: pageNumbers,
     pageNumber: pageNumber,
     pageCount: pageCount,
+    pageNumberFormat: pageNumberFormat,
   ).root);
   final node = renderNodeToDom(
     root,

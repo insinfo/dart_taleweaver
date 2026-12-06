@@ -4,6 +4,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:taleweaver/src/core/state/block_id.dart';
+import 'package:taleweaver/src/core/state/named_styles.dart';
 import 'package:taleweaver/src/core/state/serialize/docx/docx_zip.dart';
 import 'package:taleweaver/src/core/state/serialize/docx_serializer.dart';
 import 'package:test/test.dart';
@@ -320,6 +321,17 @@ void main() {
         text(children(attrs['headerBlockId'] as Map<String, Object?>).single),
         'Default header');
     expect(attrs.containsKey('footerBlockId'), isFalse);
+    expect(
+        text(children(attrs['firstHeaderBlockId'] as Map<String, Object?>)
+            .single),
+        'First header');
+    expect(
+        text(children(attrs['evenFooterBlockId'] as Map<String, Object?>)
+            .single),
+        'Even footer');
+    expect(attrs['titlePage'], isTrue);
+    expect(attrs['headerDistance'], 35.4);
+    expect(attrs['footerDistance'], 35.4);
     expect(attrs['pageInlineSize'], 595.3);
     expect(attrs['pageMargins'], {
       'blockEnd': 72.0,
@@ -328,15 +340,18 @@ void main() {
       'inlineStart': 72.0,
     });
     final line = items(children(root).single);
-    expect(line.length, 2);
+    expect(line.length, 3);
     final note = (line[1]['props'] as Map)['content'] as Map<String, Object?>;
     expect(note['type'], 'footnote-body');
     expect(text(children(note).single), 'The note');
-    expect(r.report.unsupportedFeatures,
-        {'endnotes', 'first-page-header', 'even-page-header'});
-    expect(r.report.unsupportedParts, {'word/endnotes.xml'});
-    expect(r.report.importedFootnotes, 1);
-    expect(r.report.importedHeadersFooters, 1);
+    final endnote = line[2]['props'] as Map;
+    expect(endnote['noteKind'], 'endnote');
+    expect(text(children(endnote['content'] as Map<String, Object?>).single),
+        'End');
+    expect(r.report.unsupportedFeatures, isEmpty);
+    expect(r.report.unsupportedParts, isEmpty);
+    expect(r.report.importedFootnotes, 2);
+    expect(r.report.importedHeadersFooters, 3);
   });
   test('breaks, tables and sections', () {
     final r = load(fixture(
@@ -351,14 +366,21 @@ void main() {
     ));
     final sections = children(tree(r));
     expect(sections.map((s) => s['type']), ['section', 'section']);
-    expect(sections[0]['attrs'],
-        {'pageBlockSize': 792.0, 'pageInlineSize': 612.0});
+    expect(sections[0]['attrs'], {
+      'pageBlockSize': 792.0,
+      'pageInlineSize': 612.0,
+      'sectionBreakType': 'continuous',
+    });
     final first = children(sections[0]);
-    expect(first.map(text), ['one', 'twothreefourxsupx=1', 'end of s1']);
+    expect(first.map(text), ['one', 'twothree', 'fourxsupx=1', 'end of s1']);
     expect(first[1]['attrs'], {'breakBefore': 'page'});
+    expect(first[2]['attrs'], {'breakBefore': 'column'});
     expect(
         items(first[1]).where((i) => i['embed'] != null).map((i) => i['embed']),
-        ['hard-break', 'hard-break', 'tab']);
+        ['hard-break']);
+    expect(
+        items(first[2]).where((i) => i['embed'] != null).map((i) => i['embed']),
+        ['tab']);
     expect(sections[1]['attrs'], {
       'columnCount': 2,
       'columnGap': 36.0,
@@ -377,13 +399,10 @@ void main() {
       {'rowSpan': 2},
     ]);
     expect(children(rows[1]).map((c) => text(children(c).single)), ['D', 'E']);
-    expect(r.report.unsupportedFeatures, {
-      'column-break',
-      'superscript-subscript',
-      'small-caps',
-      'equations',
-      'section-break-type',
-    });
+    // Superscript and small caps are modeled run attrs now.
+    final sup = items(first[2]).firstWhere((i) => i['text'] == 'sup');
+    expect(sup['attrs'], {'verticalAlign': 'super', 'smallCaps': true});
+    expect(r.report.unsupportedFeatures, {'equations'});
   });
 
   test('styles resolve basedOn chains, docDefaults and character styles', () {
@@ -396,16 +415,27 @@ void main() {
       rels: {'styles.xml': 'styles'},
     ));
     final blocks = children(tree(r));
+    // A plain paragraph style stays a named style of the document table
+    // (with its basedOn chain); its formatting is not copied into the runs.
     expect(blocks[0], {
       'type': 'paragraph',
-      'attrs': {'textAlign': 'center'},
+      'attrs': {'styleId': 'Derived'},
       'items': [
-        {
-          'text': 'derived',
-          'attrs': {'bold': true, 'color': '#ff0000', 'fontSize': 16.0},
-        },
+        {'text': 'derived'},
       ],
     });
+    final styles = storedNamedStyles(r.state.doc);
+    expect(styles['Derived']!.basedOn, 'Base');
+    expect(styles['Derived']!.runAttrs, {'bold': true, 'fontSize': 16.0});
+    expect(styles['Base']!.paragraphAttrs, {'textAlign': 'center'});
+    expect(styles['Base']!.runAttrs, {'color': '#ff0000'});
+    final derived = resolvedNamedStyleAttrs(getNamedStyles(r.state), 'Derived');
+    expect(derived.paragraph, {'textAlign': 'center'});
+    expect(derived.run, {'color': '#ff0000', 'bold': true, 'fontSize': 16.0});
+    // The table survives an export / re-import cycle.
+    final again = decodeDocx(encodeDocx(r.state),
+        allocator: createTestAllocator('styles-again'));
+    expect(storedNamedStyles(again.doc), styles);
     // A localized style id is still recognised as a heading by its name;
     // values equal to the editor's heading look are not materialized.
     expect(blocks[1], {
@@ -415,16 +445,20 @@ void main() {
         {'text': 'Heading'}
       ],
     });
+    // A character style is referenced by the runs; a direct "off" toggle
+    // still beats it.
     expect(items(blocks[2]), [
       {
         'text': 'emph',
-        'attrs': {'fontFamily': 'Georgia', 'italic': true}
+        'attrs': {'charStyle': 'Emph'}
       },
       {
         'text': 'not',
-        'attrs': {'fontFamily': 'Georgia'}
+        'attrs': {'charStyle': 'Emph', 'italic': false}
       },
     ]);
+    expect(styles['Emph']!.type, NamedStyleType.character);
+    expect(styles['Emph']!.runAttrs, {'italic': true, 'fontFamily': 'Georgia'});
   });
 
   test('text boxes and shapes from DrawingML with VML fallback', () {

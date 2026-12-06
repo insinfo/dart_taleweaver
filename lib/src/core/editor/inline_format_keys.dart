@@ -17,4 +17,11 @@ const List<String> inlineFormatAttrKeys = [
   'fontFamily',
   'link',
   'textTransform',
+  // Word character effects (DART: beyond the TS key list).
+  'verticalAlign',
+  'smallCaps',
+  'hidden',
+  'letterSpacing',
+  // Named character style reference (DART: Word styles).
+  'charStyle',
 ];

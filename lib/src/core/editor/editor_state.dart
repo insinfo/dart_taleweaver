@@ -16,6 +16,7 @@ import '../state/attrs.dart';
 import '../state/inline_content.dart';
 import '../state/history.dart';
 import '../state/mark_attrs.dart';
+import 'character_format.dart';
 import '../state/mark_ranges.dart';
 import '../state/ops/delete_range.dart';
 import '../state/ops/insert_fragment.dart';
@@ -61,6 +62,7 @@ import '../state/table_cell_range.dart';
 import '../state/ops/insert_block.dart';
 import '../state/ops/remove_block.dart';
 import '../state/ops/section_break.dart';
+import 'page_layout_actions.dart' show reducePageLayoutAction;
 import '../state/ops/merge_section.dart';
 import '../state/ops/merge_blocks.dart';
 import '../state/paragraph_neighbour.dart';
@@ -94,6 +96,7 @@ import 'selection_guards.dart';
 import 'proposals.dart';
 import 'editor_dev_mode.dart';
 import 'typing_attrs.dart';
+import 'paragraph_style_reducer.dart';
 
 class EditorConfig {
   final double containerWidth;
@@ -115,6 +118,19 @@ class EditorConfig {
     this.htmlParser,
     this.extensions,
   });
+
+  /// This configuration with [suggestingAuthor] replaced (null turns
+  /// suggesting mode off). Keep in step when adding a field above.
+  EditorConfig withSuggestingAuthor(String? author) => EditorConfig(
+        containerWidth: containerWidth,
+        now: now,
+        suggestingAuthor: author,
+        componentRegistry: componentRegistry,
+        pageConfig: pageConfig,
+        attrRegistry: attrRegistry,
+        htmlParser: htmlParser,
+        extensions: extensions,
+      );
 }
 
 class EditorState {
@@ -952,6 +968,16 @@ EditorState reduceEditor(
   EditorConfig config = const EditorConfig(),
 ]) {
   final now = config.now?.call() ?? DateTime.now().millisecondsSinceEpoch;
+  // DART: bind the config's attr registry to the document (the [Editor]
+  // shell does this on adoption) so ¶ `markAttrs` writers judge inclusive
+  // keys on the bare reducer path too.
+  final configRegistry = config.attrRegistry;
+  if (configRegistry != null && attrRegistryOf(editor.state.doc) == null) {
+    bindAttrRegistry(editor.state.doc, configRegistry);
+  }
+  if (action is ChangeCaseAction) {
+    return reduceChangeCase(editor, action, config, now);
+  }
   // Selection-only actions (and container resizes) keep the SAME document
   // version, as in TS (an `Edit` without `change` leaves `editor.document`
   // untouched): identity of `state` means "no document change" to every
@@ -1005,6 +1031,9 @@ EditorState reduceEditor(
     final shell = Editor.fromState(editor, config);
     reduceEditorInPlace(shell, action);
     return shell.toEditorState();
+  }
+  if (action is PageLayoutAction) {
+    return reducePageLayoutAction(editor, action, config, now);
   }
   if (action is InsertNodeAction) {
     final registry =
@@ -1208,6 +1237,10 @@ EditorState reduceEditor(
         lastDirtyIds: result.dirtyIds);
   }
   final span = editor.selection;
+  // DART: paragraph formatting, named styles, multilevel lists.
+  final paragraphStyled =
+      reduceParagraphStyleAction(editor, action, config, now);
+  if (paragraphStyled != null) return paragraphStyled;
   if (action is AddCommentAction ||
       action is ResolveCommentAction ||
       action is ReopenCommentAction ||
@@ -2018,6 +2051,32 @@ EditorState reduceEditor(
       lastDirtyIds: result.dirtyIds,
     );
   }
+  if (action is ApplyOperationAction) {
+    editor.history.beginCapture(selectionBefore: span);
+    final result = action.operation(editor.state);
+    if (identical(result.state, editor.state)) {
+      editor.history.commit(selectionAfter: span);
+      return editor;
+    }
+    var after = action.selectionAfter?.call(result.state) ?? span;
+    if (resolveBlock(result.state, after.anchor.blockId) == null ||
+        resolveBlock(result.state, after.focus.blockId) == null) {
+      final root = getBlock(result.state, result.state.rootId);
+      final first = root == null ? null : firstLeafBlock(result.state, root);
+      if (first != null) {
+        final caret = Position(blockId: first.id, offset: 0);
+        after = Selection(anchor: caret, focus: caret);
+      }
+    }
+    editor.history.commit(selectionAfter: after);
+    return EditorState(
+      state: result.state,
+      selection: after,
+      history: editor.history,
+      containerWidth: editor.containerWidth,
+      lastDirtyIds: result.dirtyIds,
+    );
+  }
   if (action is SetTableHeaderRowsAction) {
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
@@ -2746,7 +2805,9 @@ EditorState reduceEditor(
       action is SetHighlightAction ||
       action is SetFontSizeAction ||
       action is SetFontFamilyAction ||
-      action is SetTextTransformAction) {
+      action is SetTextTransformAction ||
+      action is ToggleVerticalAlignAction ||
+      action is SetCharacterFormatAction) {
     final attrs = switch (action) {
       // Toggle ON writes `true`; toggle OFF REMOVES the attr (`null` in a
       // merge), never `false` (port of `toggle-style.ts`).
@@ -2782,6 +2843,9 @@ EditorState reduceEditor(
       SetTextTransformAction(:final value) => <String, dynamic>{
           'textTransform': value == 'none' ? null : value
         },
+      ToggleVerticalAlignAction(:final value) =>
+        toggleVerticalAlignAttrs(editor, value),
+      SetCharacterFormatAction(:final attrs) => attrs,
       _ => const <String, dynamic>{},
     };
     if (isCollapsed(span)) {
@@ -2792,13 +2856,26 @@ EditorState reduceEditor(
         getTypingAttrsFor(editor.state, span, editor.storedAttrs),
         attrs,
       );
+      // DART (Word): in an EMPTY paragraph the command also formats its ¶
+      // mark (`markAttrs`), so the empty line, its list marker and the next
+      // typed text all take it (one undoable edit; not while suggesting).
+      final markTarget = config.suggestingAuthor == null
+          ? emptyParagraphMarkTarget(editor.state, span.focus, attrs)
+          : null;
+      OperationResult? markWrite;
+      if (markTarget != null) {
+        editor.history.beginCoalescedCapture(
+            selectionBefore: span, coalesceKey: 'command', timestampMs: now);
+        markWrite = writeParagraphMarkAttrs(editor.state, markTarget, attrs);
+        editor.history.commit(selectionAfter: span);
+      }
       return EditorState(
-        state: editor.state,
+        state: markWrite?.state ?? editor.state,
         selection: editor.selection,
         history: editor.history,
         containerWidth: editor.containerWidth,
-        lastDirtyIds: null,
-        lastChange: editor.lastChange,
+        lastDirtyIds: markWrite?.dirtyIds,
+        lastChange: markWrite == null ? editor.lastChange : null,
         storedAttrs: nextStored,
         activeTrigger: editor.activeTrigger,
         lastProposal: editor.lastProposal,

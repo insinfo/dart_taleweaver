@@ -19,7 +19,11 @@ typedef EditorStateListener = void Function(EditorState state);
 class DigitalEditorController {
   EditorState _editor;
   final bool mac;
-  final EditorConfig config;
+
+  /// Reducer configuration. Mutable so a shell can switch Word's *Controlar
+  /// alterações* on/off (or rename the reviewing author) at runtime: every
+  /// later dispatch reduces with the new value; past history is untouched.
+  EditorConfig config;
   bool _isComposing = false;
   final List<EditorStateListener> _listeners = [];
 

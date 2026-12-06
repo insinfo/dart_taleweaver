@@ -330,7 +330,9 @@ void main() {
       expectRoundTrip(build(
         box('document', [
           box('section', [t('with header')], attrs: {'headerBlockId': 'h'}),
-          box('section', [t('without header')]),
+          // '' unlinks the section with no header (absent = linked).
+          box('section', [t('without header')], attrs: {'headerBlockId': ''}),
+          box('section', [t('linked to previous: no header either')]),
         ]),
         templates: [
           box('template-body', [t('Header')], id: 'h'),

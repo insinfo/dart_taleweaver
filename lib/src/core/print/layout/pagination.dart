@@ -389,7 +389,8 @@ List<PageBox> paginateBlock(
     double? topInset,
     double? bottomInset,
     FootnoteFlow? footnotes,
-    FloatRelayout? floatRelayout}) {
+    FloatRelayout? floatRelayout,
+    double? firstPageTopInset}) {
   final effectiveTop =
       math.max(topInset ?? config.margins.top, headerSlot?.blockSize ?? 0.0);
   final effectiveBottom = math.max(
@@ -451,8 +452,19 @@ List<PageBox> paginateBlock(
     final fits = <_PageFit>[];
     var at = const FlowBreak(0);
     do {
-      final fit =
-          _fitPage(source, at, pageHeight, config.margins.left, effectiveTop);
+      // A continuous section break starts the flow below content already on
+      // its first page ([firstPageTopInset], page-relative).
+      final first = fits.isEmpty &&
+          firstPageTopInset != null &&
+          firstPageTopInset > effectiveTop;
+      final fit = first
+          ? _fitPage(
+              source,
+              at,
+              math.max(1.0, pageHeight - (firstPageTopInset - effectiveTop)),
+              config.margins.left,
+              firstPageTopInset)
+          : _fitPage(source, at, pageHeight, config.margins.left, effectiveTop);
       fits.add(fit);
       at = fit.next;
     } while (at.childIndex < source.children.length);
@@ -481,6 +493,50 @@ List<PageBox> paginateBlock(
 typedef FloatRelayout = BlockBox Function(Map<String, double> pushedFloats);
 
 /// Whether [box] is a top-level float of a paginated flow.
+/// The document-flow bottom the keep-with-next chain starting at child
+/// [from] needs on one page: every child of the chain (each with
+/// `break-after: avoid`) plus the opening part of the first child after it
+/// — its first `orphans` lines for a paragraph, its first row for a table,
+/// the whole box otherwise. `null` when nothing follows the chain (or a
+/// forced break does), i.e. no constraint.
+double? _keepWithNextBottom(List<LayoutBox> kids, int from) {
+  var j = from;
+  var last = from;
+  while (j < kids.length) {
+    final kid = kids[j];
+    if (_isFloatBox(kid)) {
+      j++;
+      continue;
+    }
+    if (_styleOf(kid)?.breakAfter != BreakAfter.avoid) break;
+    last = j;
+    j++;
+  }
+  if (j >= kids.length) return null;
+  final next = kids[j];
+  final nextStyle = _styleOf(next);
+  if (nextStyle?.breakBefore == BreakBefore.page ||
+      nextStyle?.breakBefore == BreakBefore.column) {
+    return null;
+  }
+  if (next is BlockBox &&
+      next.children.length > 1 &&
+      next.children.first is LineBox) {
+    final orphans = nextStyle?.orphans ?? 2;
+    final n = math.max(1, math.min(orphans, next.children.length));
+    final line = next.children[n - 1];
+    return next.y + line.y + line.blockSize;
+  }
+  if (next is TableBox && next.children.isNotEmpty) {
+    final first = next.rowHeights.isNotEmpty
+        ? next.rowHeights.first
+        : next.children.first.blockSize;
+    return next.y + first;
+  }
+  final chainBottom = kids[last].y + kids[last].blockSize;
+  return math.max(chainBottom, next.y + next.blockSize);
+}
+
 bool _isFloatBox(LayoutBox box) {
   final style = _styleOf(box);
   return style != null && style.float != Float.none;
@@ -665,7 +721,18 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
     if (sub == 0 && out.isNotEmpty) {
       // break-before: page — a forced break cannot precede the first piece
       // of content on a page.
-      if (style?.breakBefore == BreakBefore.page) break;
+      // A column break in a single-column flow is a page break (Word).
+      if (style?.breakBefore == BreakBefore.page ||
+          style?.breakBefore == BreakBefore.column) {
+        break;
+      }
+      // break-after: avoid (Word "Manter com o próximo"): the chain of
+      // children keeping with their successor moves on whole when it and
+      // the opening lines of the child after it do not fit here.
+      if (style?.breakAfter == BreakAfter.avoid) {
+        final need = _keepWithNextBottom(kids, ci);
+        if (need != null && extentWith(child.y, need) > pageHeight) break;
+      }
     }
     final fits = extentWith(child.y, child.y + child.blockSize) <= pageHeight;
     if (sub == 0 &&

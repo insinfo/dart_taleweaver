@@ -146,9 +146,9 @@ Map<String, Object?> canonical(State state) {
     final block = read(id);
     if (block == null) return;
     canon(blockIds, 'block', id);
-    for (final key in const ['headerBlockId', 'footerBlockId']) {
+    for (final key in _templateKeys) {
       final ref = block.attrs[key];
-      if (ref is String) assign(ref);
+      if (ref is String && ref.isNotEmpty) assign(ref);
     }
     for (final item in block.inlineContent?.items ?? const <InlineItem>[]) {
       if (item is EmbedItem && item.properties['contentBlockId'] is String) {
@@ -181,7 +181,7 @@ Map<String, Object?> canonical(State state) {
     for (final e in raw.entries) {
       final key = e.key;
       final v = e.value;
-      if ((key == 'headerBlockId' || key == 'footerBlockId') && v is String) {
+      if (_templateKeys.contains(key) && v is String && v.isNotEmpty) {
         out[key] = node(v);
       } else if (key == 'listId' && v is String) {
         out[key] = canon(lists, 'list', v);
@@ -393,3 +393,12 @@ Uint8List fixture(
 
 String part(String root, String inner) =>
     '<?xml version="1.0" encoding="UTF-8"?><w:$root $wNs>$inner</w:$root>';
+
+const List<String> _templateKeys = [
+  'headerBlockId',
+  'footerBlockId',
+  'firstHeaderBlockId',
+  'firstFooterBlockId',
+  'evenHeaderBlockId',
+  'evenFooterBlockId',
+];

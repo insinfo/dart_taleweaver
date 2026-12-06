@@ -161,6 +161,8 @@ List<RenderNode> flattenContents(List<RenderNode> children) {
 IntrinsicContribution _textContribution(
     TextBox node, ComputedStyle? cs, TextShaper shaper) {
   if (cs == null || node.text.isEmpty) return _zero;
+  // DART: hidden text (`display: none` run) takes no space.
+  if (cs.display == Display.none) return _zero;
   // Shape the DISPLAY text under `text-transform` (e.g. `ß`→`SS`).
   final text = cs.textTransform != TextTransform.none
       ? transformRun(node.text, cs.textTransform).display

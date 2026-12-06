@@ -34,25 +34,7 @@ class TableCellComponent implements ContainerComponentDefinition {
 
     return createElementBox(
       view.id.value,
-      const Style(
-        display: Display.tableCell,
-        borderBlockStartWidth: 1.0,
-        borderBlockEndWidth: 1.0,
-        borderInlineStartWidth: 1.0,
-        borderInlineEndWidth: 1.0,
-        borderBlockStartStyle: BorderStyle.solid,
-        borderBlockEndStyle: BorderStyle.solid,
-        borderInlineStartStyle: BorderStyle.solid,
-        borderInlineEndStyle: BorderStyle.solid,
-        borderBlockStartColor: '#dadce0',
-        borderBlockEndColor: '#dadce0',
-        borderInlineStartColor: '#dadce0',
-        borderInlineEndColor: '#dadce0',
-        paddingBlockStart: Length.px(4),
-        paddingBlockEnd: Length.px(4),
-        paddingInlineStart: Length.px(8),
-        paddingInlineEnd: Length.px(8),
-      ),
+      tableCellStyleFor(view.attrs),
       childRenderNodes,
       metadata,
     );
@@ -60,3 +42,76 @@ class TableCellComponent implements ContainerComponentDefinition {
 }
 
 const tableCellComponent = TableCellComponent();
+
+const double _defaultBorderWidth = 1.0;
+const String _defaultBorderColor = '#dadce0';
+final RegExp _cellHex = RegExp(r'^#[0-9a-fA-F]{6}$');
+
+/// The cell's box style: the default light grid plus Word cell formatting
+/// stored on the block (`shading`, `borders`, `verticalAlign`, `cellWidth`;
+/// see `state/ops/table_formatting.dart`). Border widths are stored in points
+/// and rendered in CSS px.
+Style tableCellStyleFor(Map<String, dynamic> attrs) {
+  ({double width, BorderStyle style, String color}) side(String name) {
+    final raw = attrs['borders'];
+    final value = raw is Map ? raw[name] : null;
+    if (value is! Map) {
+      return (
+        width: _defaultBorderWidth,
+        style: BorderStyle.solid,
+        color: _defaultBorderColor
+      );
+    }
+    if (value['style'] == 'none') {
+      return (width: 0, style: BorderStyle.none, color: _defaultBorderColor);
+    }
+    final width = value['width'];
+    final color = value['color'];
+    return (
+      width: width is num && width.isFinite && width > 0
+          ? (width * 96 / 72 * 100).roundToDouble() / 100
+          : _defaultBorderWidth,
+      style: BorderStyle.solid,
+      color: color is String && _cellHex.hasMatch(color)
+          ? color
+          : _defaultBorderColor,
+    );
+  }
+
+  final top = side('top');
+  final bottom = side('bottom');
+  final left = side('left');
+  final right = side('right');
+  final shading = attrs['shading'];
+  final align = switch (attrs['verticalAlign']) {
+    'middle' => VerticalAlign.middle,
+    'bottom' => VerticalAlign.bottom,
+    _ => null,
+  };
+  final width = attrs['cellWidth'];
+  return Style(
+    display: Display.tableCell,
+    inlineSize: width is num && width.isFinite && width > 0 && width <= 100
+        ? Length.percent(width.toDouble())
+        : null,
+    backgroundColor:
+        shading is String && _cellHex.hasMatch(shading) ? shading : null,
+    verticalAlign: align,
+    borderBlockStartWidth: top.width,
+    borderBlockEndWidth: bottom.width,
+    borderInlineStartWidth: left.width,
+    borderInlineEndWidth: right.width,
+    borderBlockStartStyle: top.style,
+    borderBlockEndStyle: bottom.style,
+    borderInlineStartStyle: left.style,
+    borderInlineEndStyle: right.style,
+    borderBlockStartColor: top.color,
+    borderBlockEndColor: bottom.color,
+    borderInlineStartColor: left.color,
+    borderInlineEndColor: right.color,
+    paddingBlockStart: Length.px(4),
+    paddingBlockEnd: Length.px(4),
+    paddingInlineStart: Length.px(8),
+    paddingInlineEnd: Length.px(8),
+  );
+}

@@ -16,11 +16,37 @@ class ListLevelConfig {
   final int start;
   final String restart;
 
+  /// DART: Word's level text template (`w:lvlText`), e.g. `'%1.%2.'` — `%n`
+  /// is the counter of level n formatted in that level's [style]. `null` =
+  /// the classic single-level marker (`'<counter>.'`, or the bullet glyph).
+  final String? text;
+
   const ListLevelConfig({
     required this.style,
     required this.start,
     required this.restart,
+    this.text,
   });
+}
+
+/// The JSON map of a level ([text] only when set, so TS-shaped defs stay
+/// byte-identical).
+Map<String, dynamic> listLevelToMap(ListLevelConfig l) => {
+      'style': l.style,
+      'start': l.start,
+      'restart': l.restart,
+      if (l.text != null) 'text': l.text,
+    };
+
+/// The level of a stored JSON map ([listLevelToMap]).
+ListLevelConfig listLevelFromMap(Map raw) {
+  final text = raw['text'];
+  return ListLevelConfig(
+    style: raw['style'] as String? ?? 'decimal',
+    start: raw['start'] as int? ?? 1,
+    restart: raw['restart'] as String? ?? 'none',
+    text: text is String && text.isNotEmpty ? text : null,
+  );
 }
 
 /// Per-list numbering config: one entry per nesting level.
@@ -61,13 +87,7 @@ Map<String, ListDef> getListDefsForState(State state) {
     if (levelsRaw != null) {
       final levels = <ListLevelConfig>[];
       for (final raw in levelsRaw) {
-        if (raw is Map) {
-          levels.add(ListLevelConfig(
-            style: raw['style'] as String? ?? 'decimal',
-            start: raw['start'] as int? ?? 1,
-            restart: raw['restart'] as String? ?? 'none',
-          ));
-        }
+        if (raw is Map) levels.add(listLevelFromMap(raw));
       }
       out[listId] = ListDef(levels: levels);
     }
@@ -83,12 +103,7 @@ ListDef? getListDef(TwDoc doc, String listId) {
   final levelsRaw = raw['levels'] as List? ?? const [];
   return ListDef(levels: [
     for (final l in levelsRaw)
-      if (l is Map)
-        ListLevelConfig(
-          style: l['style'] as String? ?? 'decimal',
-          start: l['start'] as int? ?? 1,
-          restart: l['restart'] as String? ?? 'none',
-        ),
+      if (l is Map) listLevelFromMap(l),
   ]);
 }
 
@@ -99,12 +114,6 @@ Map<String, ListDef> getListDefsForDocument(Document document) =>
 /// Write a list definition in the current transaction.
 void writeListDefInTx(TwDoc doc, String listId, ListDef def) {
   doc.listDefs[listId] = {
-    'levels': def.levels
-        .map((l) => {
-              'style': l.style,
-              'start': l.start,
-              'restart': l.restart,
-            })
-        .toList(),
+    'levels': def.levels.map(listLevelToMap).toList(),
   };
 }

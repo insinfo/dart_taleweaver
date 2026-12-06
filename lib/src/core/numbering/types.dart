@@ -33,9 +33,14 @@ class CounterValue {
   final int value;
   final String formatted;
 
+  /// DART: [formatted] is a multilevel level-text template's output (`1.1.`,
+  /// `a)`) — the whole marker, so the list item adds no `.` suffix.
+  final bool templated;
+
   const CounterValue({
     required this.value,
     required this.formatted,
+    this.templated = false,
   });
 }
 

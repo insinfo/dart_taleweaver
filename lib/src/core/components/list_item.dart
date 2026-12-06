@@ -53,7 +53,10 @@ class ListItemComponent implements LeafComponentDefinition {
 
     if (counter != null) {
       final isBullet = _bulletGlyphs.contains(counter.formatted);
-      markerText = isBullet ? counter.formatted : '${counter.formatted}.';
+      // DART: a multilevel template already is the whole marker (`1.1.`).
+      markerText = isBullet || counter.templated
+          ? counter.formatted
+          : '${counter.formatted}.';
       ordered = !isBullet;
     }
 

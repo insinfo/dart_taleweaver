@@ -35,10 +35,19 @@ class ColumnConfig {
   final double columnGap;
   final ColumnRule? columnRule;
 
+  /// Unequal column widths (Word `w:cols w:equalWidth="0"`), points; `null`
+  /// = equal columns. Scaled to the content width at layout time.
+  final List<double>? columnWidths;
+
+  /// Spacing after each column but the last (unequal columns only).
+  final List<double>? columnSpacings;
+
   const ColumnConfig({
     required this.columnCount,
     required this.columnGap,
     this.columnRule,
+    this.columnWidths,
+    this.columnSpacings,
   });
 }
 
@@ -60,5 +69,16 @@ bool columnRulesEqual(ColumnRule? a, ColumnRule? b) {
 bool columnConfigsEqual(ColumnConfig a, ColumnConfig b) {
   return a.columnCount == b.columnCount &&
       a.columnGap == b.columnGap &&
-      columnRulesEqual(a.columnRule, b.columnRule);
+      columnRulesEqual(a.columnRule, b.columnRule) &&
+      _listsEqual(a.columnWidths, b.columnWidths) &&
+      _listsEqual(a.columnSpacings, b.columnSpacings);
+}
+
+bool _listsEqual(List<double>? a, List<double>? b) {
+  if (a == null || b == null) return identical(a, b);
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }

@@ -120,8 +120,9 @@ ReplaceRangePlan? planReplaceRange(
   // text-to-text span, whose FOCUS survives) the end of the anchor's kept
   // prefix inside the focus. The span start is the grapheme-SNAPPED seam the
   // delete used (upstream `deletePlan.anchorOffset`).
-  final cursorOffset =
-      deletePlan is CrossBlockDeletePlan && deletePlan.joinedAnchorId != null
+  final cursorOffset = deletePlan is SameBlockDeletePlan
+      ? deletePlan.anchorOffset
+      : deletePlan is CrossBlockDeletePlan && deletePlan.joinedAnchorId != null
           ? deletePlan.joinedAnchorLength
           : snapOffset(
               resolveBlock(state, normalized.anchor.blockId)

@@ -16,6 +16,7 @@ import '../build_state_from_blocks.dart';
 import '../comments.dart';
 import '../inline_content.dart';
 import '../list_defs.dart';
+import '../named_styles.dart';
 import '../state.dart';
 import '../suggestions.dart';
 import 'document_serializer.dart';
@@ -107,6 +108,13 @@ Map<String, dynamic> _encodeDocument(
 
   final suggestions = _encodeSuggestions(state);
   if (suggestions != null) out['suggestions'] = suggestions;
+
+  // DART: the named-style table (Word styles), when the document has one.
+  final styles = storedNamedStyles(state.doc);
+  if (styles.isNotEmpty) {
+    final ids = styles.keys.toList()..sort();
+    out['styles'] = {for (final id in ids) id: styles[id]!.toJson()};
+  }
 
   return out;
 }
@@ -227,15 +235,7 @@ Map<String, dynamic>? _encodeListDefs(State state) {
   final sortedKeys = defs.keys.toList()..sort();
   for (final listId in sortedKeys) {
     final def = defs[listId]!;
-    out[listId] = {
-      'levels': def.levels
-          .map((l) => {
-                'style': l.style,
-                'start': l.start,
-                'restart': l.restart,
-              })
-          .toList()
-    };
+    out[listId] = {'levels': def.levels.map(listLevelToMap).toList()};
   }
   return out;
 }
@@ -334,7 +334,7 @@ State _decodeDocument(
     _flattenNode(node, null, templateContents, allocator, resolver);
   }
 
-  return buildStateFromBlocks(BuildStateFromBlocksArgs(
+  final state = buildStateFromBlocks(BuildStateFromBlocksArgs(
     rootId: rootId,
     blocks: blocks,
     embedContents: embedContents.isNotEmpty ? embedContents : null,
@@ -343,6 +343,19 @@ State _decodeDocument(
     comments: _decodeComments(map['comments']),
     suggestions: _decodeSuggestions(map['suggestions']),
   ));
+  // DART: the named-style table (absent in TS documents).
+  final rawStyles = map['styles'];
+  if (rawStyles != null) {
+    if (!_isRecord(rawStyles)) throw MalformedDocumentError(jsonFormat);
+    final styles = <String, NamedStyle>{};
+    for (final e in (rawStyles as Map<String, dynamic>).entries) {
+      final style = NamedStyle.fromJson(e.key, e.value);
+      if (style == null) throw MalformedDocumentError(jsonFormat);
+      styles[e.key] = style;
+    }
+    replaceNamedStylesInTx(state.doc, styles);
+  }
+  return state;
 }
 
 class _FlattenedRef {
@@ -519,10 +532,12 @@ ListLevelConfig _decodeListLevel(dynamic raw) {
   if (restart is! String || !_counterRestarts.contains(restart))
     throw MalformedDocumentError(jsonFormat);
 
+  final text = map['text'];
   return ListLevelConfig(
     style: style,
     start: start.toInt(),
     restart: restart,
+    text: text is String && text.isNotEmpty ? text : null,
   );
 }
 

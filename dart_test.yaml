@@ -1,0 +1,5 @@
+tags:
+  # Testes ponta a ponta (test/e2e): dirigem o editor real no Chromium via
+  # package:playwright. Só rodam com RUN_E2E=1 (sem ela ficam "skipped");
+  # ver docs/testes_e2e.md.
+  e2e: {}

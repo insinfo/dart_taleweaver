@@ -22,15 +22,36 @@ import '../../comments.dart';
 import '../../extract_text.dart';
 import '../../inline_content.dart';
 import '../../list_defs.dart';
+import '../../named_styles.dart';
 import '../../ops/insert_cross_reference.dart' show crossReferenceEmbedType;
 import '../../ops/insert_footnote.dart' show footnoteAnchorEmbedType;
+import '../../section_layout.dart'
+    show
+        LineNumbering,
+        allTemplateAttrKeys,
+        isPageNumberFormat,
+        lineNumberingContinuous,
+        lineNumberingRestartSection,
+        sectionColumnWidths,
+        templateAttrKey,
+        templateVariantDefault,
+        templateVariants;
+import '../../../footnotes/endnotes.dart'
+    show
+        endnoteNoteKind,
+        endnoteNumberingFormat,
+        endnotePlacement,
+        endnotePlacementSection;
 import '../../ops/insert_tab.dart' show tabEmbedType;
 import '../../page_field.dart';
 import '../../state.dart';
 import '../../suggestions.dart';
+import '../../document_properties.dart';
 import 'docx_common.dart';
+import 'docx_paragraph_format.dart';
 import 'docx_report.dart';
 import 'docx_xml.dart';
+import 'docx_table_format.dart';
 import 'docx_zip.dart';
 
 /// Exports [state] as a DOCX package.
@@ -59,13 +80,31 @@ const Set<String> _sectionKeys = {
   'pageGap',
   'headerBlockId',
   'footerBlockId',
+  'firstHeaderBlockId',
+  'firstFooterBlockId',
+  'evenHeaderBlockId',
+  'evenFooterBlockId',
+  'headerDistance',
+  'footerDistance',
   'columnCount',
   'columnGap',
   'columnRule',
+  'columnWidths',
+  'columnSpacings',
   'landscape',
   'pageWidth',
   'pageHeight',
   'margins',
+};
+
+/// Per-section settings a section-less document keeps on its root (they
+/// are not inherited by explicit sections).
+const Set<String> _implicitSectionKeys = {
+  'titlePage',
+  'pageNumberFormat',
+  'pageNumberStart',
+  'sectionBreakType',
+  'lineNumbering',
 };
 
 class _Part {
@@ -115,6 +154,8 @@ class _DocxExporter {
   final _Part _document = _Part('word/document.xml');
   late final _Part _footnotesPart = _Part('word/footnotes.xml');
   final List<String> _footnotes = [];
+  late final _Part _endnotesPart = _Part('word/endnotes.xml');
+  final List<String> _endnotes = [];
   final Map<String, String> _templateRels = {};
   int _headerCount = 0;
   int _footerCount = 0;
@@ -146,6 +187,8 @@ class _DocxExporter {
   bool _needsFieldUpdate = false;
   bool _linkStyle = false;
   bool _inMainStory = false;
+  // Named styles referenced by `w:pStyle` / `w:rStyle` (see `_stylesXml`).
+  final Set<String> _usedStyles = {};
 
   _DocxExporter(this.state);
 
@@ -182,23 +225,32 @@ class _DocxExporter {
       }
     }
     if (implicit.isNotEmpty || sections.isEmpty) {
-      sections.add((blocks: implicit, attrs: _rootSectionAttrs(rootAttrs)));
+      sections.add((
+        blocks: implicit,
+        attrs: {
+          ..._rootSectionAttrs(rootAttrs),
+          // Per-section settings a section-less document keeps on its root.
+          for (final key in _implicitSectionKeys)
+            if (rootAttrs.containsKey(key)) key: rootAttrs[key],
+        },
+      ));
     }
 
     final body = StringBuffer();
     _inMainStory = true;
-    String? previousHeader;
-    String? previousFooter;
+    final previousTemplates = <String, String?>{};
     for (var k = 0; k < sections.length; k++) {
       final section = sections[k];
       final sectPr = _sectPr(
         section.attrs,
         rootAttrs,
-        previousHeader: previousHeader,
-        previousFooter: previousFooter,
+        previousTemplates: previousTemplates,
       );
-      previousHeader = section.attrs['headerBlockId'] as String? ?? '';
-      previousFooter = section.attrs['footerBlockId'] as String? ?? '';
+      // A section without its own reference is linked to the previous one.
+      for (final key in allTemplateAttrKeys) {
+        final id = section.attrs[key];
+        if (id is String) previousTemplates[key] = id;
+      }
       final last = k == sections.length - 1;
       final width = _contentWidthTwips(section.attrs);
       body.write(_blocks(section.blocks, _document, width,
@@ -207,8 +259,11 @@ class _DocxExporter {
     }
     _inMainStory = false;
 
-    final documentXml = '$_xmlHeader<w:document $_nsDecl><w:body>$body'
-        '</w:body></w:document>';
+    final pageColor = cssToHex(rootAttrs['pageColor']);
+    final background =
+        pageColor == null ? '' : '<w:background w:color="$pageColor"/>';
+    final documentXml = '$_xmlHeader<w:document $_nsDecl>$background<w:body>'
+        '$body</w:body></w:document>';
     _put('word/document.xml', documentXml,
         '${_ctBase}wordprocessingml.document.main+xml');
 
@@ -238,8 +293,30 @@ class _DocxExporter {
       _parts[relsPartOf('word/footnotes.xml')] =
           utf8.encode(_footnotesPart.relsXml());
     }
+    if (_endnotes.isNotEmpty) {
+      _document.add('endnotes', 'endnotes.xml');
+      _put(
+        'word/endnotes.xml',
+        '$_xmlHeader<w:endnotes $_nsDecl>'
+            '<w:endnote w:type="separator" w:id="-1"><w:p><w:pPr>'
+            '<w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>'
+            '<w:r><w:separator/></w:r></w:p></w:endnote>'
+            '<w:endnote w:type="continuationSeparator" w:id="0"><w:p><w:pPr>'
+            '<w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>'
+            '<w:r><w:continuationSeparator/></w:r></w:p></w:endnote>'
+            '${_endnotes.join()}</w:endnotes>',
+        '${_ctBase}wordprocessingml.endnotes+xml',
+      );
+      _parts[relsPartOf('word/endnotes.xml')] =
+          utf8.encode(_endnotesPart.relsXml());
+    }
     _writeComments();
     _parts[relsPartOf('word/document.xml')] = utf8.encode(_document.relsXml());
+    final coreProperties = documentPropertiesOf(state);
+    _put(
+        corePropertiesPart,
+        docxCorePropertiesXml(coreProperties, DateTime.now()),
+        corePropertiesContentType);
 
     final entries = <ZipEntry>[
       ZipEntry('[Content_Types].xml', utf8.encode(_contentTypesXml())),
@@ -247,7 +324,9 @@ class _DocxExporter {
         '_rels/.rels',
         utf8.encode('$_xmlHeader<Relationships xmlns="$nsPkgRels">'
             '<Relationship Id="rId1" Type="${_relBase}officeDocument" '
-            'Target="word/document.xml"/></Relationships>'),
+            'Target="word/document.xml"/>'
+            '<Relationship Id="rId2" Type="$corePropertiesRelType" '
+            'Target="$corePropertiesPart"/></Relationships>'),
       ),
       for (final entry in _parts.entries)
         ZipEntry(entry.key, entry.value,
@@ -318,23 +397,26 @@ class _DocxExporter {
   String _sectPr(
     Map<String, dynamic> attrs,
     ReadonlyAttrs rootAttrs, {
-    required String? previousHeader,
-    required String? previousFooter,
+    required Map<String, String?> previousTemplates,
   }) {
     final out = StringBuffer('<w:sectPr>');
     for (final kind in const ['header', 'footer']) {
-      final id = attrs['${kind}BlockId'];
-      final previous = kind == 'header' ? previousHeader : previousFooter;
-      if (id is String && id.isNotEmpty) {
-        final rel = _templateRel(id, kind);
-        if (rel != null) {
-          out.write('<w:${kind}Reference w:type="default" r:id="$rel"/>');
+      for (final variant in templateVariants) {
+        final key = templateAttrKey(kind, variant);
+        final id = attrs[key];
+        final previous = previousTemplates[key];
+        final type = variant == templateVariantDefault ? 'default' : variant;
+        if (id is String && id.isNotEmpty) {
+          final rel = _templateRel(id, kind);
+          if (rel != null) {
+            out.write('<w:${kind}Reference w:type="$type" r:id="$rel"/>');
+          }
+        } else if (id == '' && previous != null && previous.isNotEmpty) {
+          // Word inherits a missing reference from the previous section; an
+          // empty part stops that inheritance.
+          out.write('<w:${kind}Reference w:type="$type" '
+              'r:id="${_templateRel('', kind)}"/>');
         }
-      } else if (previous != null && previous.isNotEmpty) {
-        // Word inherits a missing reference from the previous section; an
-        // empty part stops that inheritance.
-        out.write('<w:${kind}Reference w:type="default" '
-            'r:id="${_templateRel('', kind)}"/>');
       }
     }
     final format = rootAttrs['footnoteNumberingFormat'];
@@ -355,6 +437,13 @@ class _DocxExporter {
       if (restart != null) out.write('<w:numRestart w:val="$restart"/>');
       out.write('</w:footnotePr>');
     }
+    final breakType = switch (attrs['sectionBreakType']) {
+      'continuous' => 'continuous',
+      'even-page' => 'evenPage',
+      'odd-page' => 'oddPage',
+      _ => null,
+    };
+    if (breakType != null) out.write('<w:type w:val="$breakType"/>');
     // A document without page setup leaves the page to the consumer's
     // defaults, exactly like the editor does; only explicit values are
     // written so they round-trip unchanged.
@@ -370,12 +459,45 @@ class _DocxExporter {
           'w:h="${ptToTwips(size.height)}"'
           '${size.width > size.height ? ' w:orient="landscape"' : ''}/>');
     }
-    if (attrs['pageMargins'] is Map || attrs['margins'] is Map) {
+    final headerDistance = attrs['headerDistance'];
+    final footerDistance = attrs['footerDistance'];
+    if (attrs['pageMargins'] is Map ||
+        attrs['margins'] is Map ||
+        headerDistance is num ||
+        footerDistance is num) {
+      final header = headerDistance is num && headerDistance >= 0
+          ? ptToTwips(headerDistance)
+          : 720;
+      final footer = footerDistance is num && footerDistance >= 0
+          ? ptToTwips(footerDistance)
+          : 720;
       out.write('<w:pgMar w:top="${ptToTwips(_margin(attrs, 'blockStart'))}" '
           'w:right="${ptToTwips(_margin(attrs, 'inlineEnd'))}" '
           'w:bottom="${ptToTwips(_margin(attrs, 'blockEnd'))}" '
           'w:left="${ptToTwips(_margin(attrs, 'inlineStart'))}" '
-          'w:header="720" w:footer="720" w:gutter="0"/>');
+          'w:header="$header" w:footer="$footer" w:gutter="0"/>');
+    }
+    final lineNumbering = LineNumbering.fromAttr(attrs['lineNumbering']);
+    if (lineNumbering != null) {
+      final restart = switch (lineNumbering.mode) {
+        lineNumberingContinuous => 'continuous',
+        lineNumberingRestartSection => 'newSection',
+        _ => 'newPage',
+      };
+      out.write('<w:lnNumType w:countBy="${lineNumbering.countBy}"'
+          '${lineNumbering.start > 1 ? ' w:start="${lineNumbering.start - 1}"' : ''}'
+          ' w:distance="${ptToTwips(lineNumbering.distance)}"'
+          ' w:restart="$restart"/>');
+    }
+    final pageFormat = attrs['pageNumberFormat'];
+    final pageStart = attrs['pageNumberStart'];
+    final pageNumFmt = isPageNumberFormat(pageFormat) && pageFormat != 'decimal'
+        ? counterStyleToNumFmt(pageFormat as String)
+        : null;
+    if (pageNumFmt != null || pageStart is num) {
+      out.write('<w:pgNumType'
+          '${pageNumFmt == null ? '' : ' w:fmt="$pageNumFmt"'}'
+          '${pageStart is num ? ' w:start="${pageStart.toInt()}"' : ''}/>');
     }
     final count = attrs['columnCount'];
     final gap = attrs['columnGap'];
@@ -390,11 +512,25 @@ class _DocxExporter {
               rule['color'] != '#000000')) {
         features.add('column-rule-style');
       }
-      out.write('<w:cols w:num="${count.floor()}" w:space="$gapTwips"'
-          '${separator ? ' w:sep="1"' : ''}/>');
+      final unequal = sectionColumnWidths(attrs);
+      if (unequal != null && unequal.widths.length == count.floor()) {
+        out.write('<w:cols w:num="${count.floor()}" w:space="$gapTwips"'
+            '${separator ? ' w:sep="1"' : ''} w:equalWidth="0">');
+        for (var k = 0; k < unequal.widths.length; k++) {
+          final space = k < unequal.spacings.length
+              ? ' w:space="${ptToTwips(unequal.spacings[k])}"'
+              : '';
+          out.write('<w:col w:w="${ptToTwips(unequal.widths[k])}"$space/>');
+        }
+        out.write('</w:cols>');
+      } else {
+        out.write('<w:cols w:num="${count.floor()}" w:space="$gapTwips"'
+            '${separator ? ' w:sep="1"' : ''}/>');
+      }
     } else {
       out.write('<w:cols w:space="$gapTwips"/>');
     }
+    if (attrs['titlePage'] == true) out.write('<w:titlePg/>');
     out.write('</w:sectPr>');
     return out.toString();
   }
@@ -484,12 +620,19 @@ class _DocxExporter {
       final level = attrs['level'];
       final n = level is int && level >= 1 && level <= 6 ? level : 1;
       pPr.write('<w:pStyle w:val="Heading$n"/>');
+    } else if (attrs[paragraphStyleAttr] case final String id
+        when id.isNotEmpty && id != normalStyleId) {
+      _usedStyles.add(id);
+      pPr.write('<w:pStyle w:val="${xmlEscape(id)}"/>');
     }
+    pPr.write(docxKeepXml(attrs));
     if (attrs['breakBefore'] == 'page') pPr.write('<w:pageBreakBefore/>');
+    pPr.write(docxWidowControlXml(attrs));
     if (block.type == 'list-item') {
       final numPr = _numPr(block);
       if (numPr != null) pPr.write(numPr);
     }
+    pPr.write(docxBordersShadingXml(attrs));
     final tabs = attrs['tabStops'];
     if (tabs is List && tabs.isNotEmpty) {
       pPr.write('<w:tabs>');
@@ -521,12 +664,7 @@ class _DocxExporter {
     final line = attrs['lineHeight'];
     if (before is num) spacing.write(' w:before="${ptToTwips(before)}"');
     if (after is num) spacing.write(' w:after="${ptToTwips(after)}"');
-    if (line is num && line > 0) {
-      spacing.write(' w:line="${(line * 240).round()}" w:lineRule="auto"');
-    } else if (line is Map && line['unit'] == 'px' && line['value'] is num) {
-      spacing.write(' w:line="${ptToTwips(line['value'] as num)}" '
-          'w:lineRule="exact"');
-    }
+    spacing.write(docxLineSpacingAttrs(line));
     if (spacing.isNotEmpty) pPr.write('<w:spacing$spacing/>');
     final ind = StringBuffer();
     final start = attrs['marginInlineStart'];
@@ -563,6 +701,10 @@ class _DocxExporter {
     final content = StringBuffer();
     final legacy = _legacyTargets[block.id];
     if (legacy != null) content.write(_bookmarkStart(legacy));
+    // Word has no paragraph-level column break: a leading break run.
+    if (attrs['breakBefore'] == 'column') {
+      content.write('<w:r><w:br w:type="column"/></w:r>');
+    }
     content.write(_inline(block.inlineContent?.items ?? const [], part));
     if (legacy != null) content.write(_bookmarkEnd(legacy));
     return '<w:p>${pPr.isEmpty ? '' : '<w:pPr>$pPr</w:pPr>'}$content</w:p>';
@@ -599,6 +741,11 @@ class _DocxExporter {
 
   String _runPropsBody(ReadonlyAttrs attrs, {String? style}) {
     final out = StringBuffer();
+    final charStyle = attrs[characterStyleAttr];
+    if (style == null && charStyle is String && charStyle.isNotEmpty) {
+      _usedStyles.add(charStyle);
+      style = xmlEscape(charStyle);
+    }
     if (style != null) out.write('<w:rStyle w:val="$style"/>');
     final family = attrs['fontFamily'];
     if (family is String && family.trim().isNotEmpty) {
@@ -607,9 +754,13 @@ class _DocxExporter {
           'w:cs="$f"/>');
     }
     if (attrs['bold'] == true) out.write('<w:b/>');
+    if (attrs['bold'] == false) out.write('<w:b w:val="0"/>');
     if (attrs['italic'] == true) out.write('<w:i/>');
+    if (attrs['italic'] == false) out.write('<w:i w:val="0"/>');
     if (attrs['textTransform'] == 'uppercase') out.write('<w:caps/>');
+    if (attrs['smallCaps'] == true) out.write('<w:smallCaps/>');
     if (attrs['strikethrough'] == true) out.write('<w:strike/>');
+    if (attrs['hidden'] == true) out.write('<w:vanish/>');
     final color = cssToHex(attrs['color']);
     if (color != null) out.write('<w:color w:val="$color"/>');
     final spacing = attrs['letterSpacing'];
@@ -646,6 +797,12 @@ class _DocxExporter {
       shd = '<w:shd w:val="clear" w:color="auto" w:fill="$background"/>';
     }
     if (shd != null) out.write(shd);
+    final script = switch (attrs['verticalAlign']) {
+      'super' => 'superscript',
+      'sub' => 'subscript',
+      _ => null,
+    };
+    if (script != null) out.write('<w:vertAlign w:val="$script"/>');
     final lang = attrs['lang'];
     if (lang is String && lang.isNotEmpty) {
       out.write('<w:lang w:val="${xmlEscape(lang)}"/>');
@@ -825,6 +982,15 @@ class _DocxExporter {
         final id = props['contentBlockId'];
         final body = id is String ? getEmbedContent(state, BlockId(id)) : null;
         if (body == null) return null;
+        if (props['noteKind'] == endnoteNoteKind) {
+          final number = _endnotes.length + 1;
+          _endnotes.add(_footnoteXml(number, body, endnote: true));
+          return (
+            xml: run('<w:endnoteReference w:id="$number"/>',
+                style: 'EndnoteReference'),
+            marker: false,
+          );
+        }
         final number = _footnotes.length + 1;
         _footnotes.add(_footnoteXml(number, body));
         return (
@@ -1027,35 +1193,38 @@ class _DocxExporter {
 
   // -- footnotes ------------------------------------------------------------
 
-  String _footnoteXml(int number, Block body) {
+  String _footnoteXml(int number, Block body, {bool endnote = false}) {
     final children = _childrenOf(body, getEmbedContent);
     final saved = _inMainStory;
     _inMainStory = false;
-    final out = StringBuffer('<w:footnote w:id="$number">');
+    final tag = endnote ? 'endnote' : 'footnote';
+    final style = endnote ? 'EndnoteReference' : 'FootnoteReference';
+    final notesPart = endnote ? _endnotesPart : _footnotesPart;
+    final out = StringBuffer('<w:$tag w:id="$number">');
     var first = true;
     for (final child in children) {
       if (first && _textBlocks.contains(child.type)) {
         first = false;
-        final xml = _paragraph(child, _footnotesPart);
+        final xml = _paragraph(child, notesPart);
         // Insert the reference mark and Word's customary space.
         final insertAt = xml.contains('</w:pPr>')
             ? xml.indexOf('</w:pPr>') + 8
             : xml.indexOf('>') + 1;
         out.write(xml.substring(0, insertAt));
-        out.write('<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr>'
-            '<w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> </w:t>'
+        out.write('<w:r><w:rPr><w:rStyle w:val="$style"/></w:rPr>'
+            '<w:${tag}Ref/></w:r><w:r><w:t xml:space="preserve"> </w:t>'
             '</w:r>');
         out.write(xml.substring(insertAt));
         continue;
       }
-      out.write(_block(child, _footnotesPart, 9026));
+      out.write(_block(child, notesPart, 9026));
     }
     if (first && children.isEmpty) {
-      out.write('<w:p><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/>'
-          '</w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> '
+      out.write('<w:p><w:r><w:rPr><w:rStyle w:val="$style"/>'
+          '</w:rPr><w:${tag}Ref/></w:r><w:r><w:t xml:space="preserve"> '
           '</w:t></w:r></w:p>');
     }
-    out.write('</w:footnote>');
+    out.write('</w:$tag>');
     _inMainStory = saved;
     return out.toString();
   }
@@ -1199,10 +1368,15 @@ class _DocxExporter {
     final header = table.attrs['headerRowCount'];
     final headerRows = header is int ? header : 0;
     const border = 'w:val="single" w:sz="4" w:space="0" w:color="DADCE0"';
-    final out = StringBuffer('<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/>'
+    final tblW = table.attrs['autofit'] == 'content'
+        ? '<w:tblW w:w="0" w:type="auto"/>'
+        : '<w:tblW w:w="5000" w:type="pct"/>';
+    final out = StringBuffer('<w:tbl><w:tblPr>$tblW'
         '<w:tblBorders><w:top $border/><w:left $border/><w:bottom $border/>'
         '<w:right $border/><w:insideH $border/><w:insideV $border/>'
-        '</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblLook w:val="04A0" '
+        '</w:tblBorders><w:tblLayout w:type="'
+        '${table.attrs['autofit'] == 'content' ? 'autofit' : 'fixed'}"/>'
+        '<w:tblLook w:val="04A0" '
         'w:firstRow="1" w:lastRow="0" w:firstColumn="1" w:lastColumn="0" '
         'w:noHBand="0" w:noVBand="1"/></w:tblPr><w:tblGrid>');
     for (final w in widths) {
@@ -1211,7 +1385,11 @@ class _DocxExporter {
     out.write('</w:tblGrid>');
     for (var r = 0; r < rows.length; r++) {
       out.write('<w:tr>');
-      if (r < headerRows) out.write('<w:trPr><w:tblHeader/></w:trPr>');
+      final rowFormat = docxRowFormattingXml(rows[r].attrs);
+      if (r < headerRows || rowFormat.isNotEmpty) {
+        out.write('<w:trPr>$rowFormat'
+            '${r < headerRows ? '<w:tblHeader/>' : ''}</w:trPr>');
+      }
       for (final slot in layout[r]) {
         var width = 0;
         for (var k = slot.col;
@@ -1230,6 +1408,7 @@ class _DocxExporter {
         if (_span(cell.attrs['rowSpan']) > 1) {
           tcPr.write('<w:vMerge w:val="restart"/>');
         }
+        tcPr.write(docxCellFormattingXml(cell.attrs));
         out.write('<w:tc><w:tcPr>$tcPr</w:tcPr>');
         out.write(
             _blocks(_childrenOf(cell, getBlock), part, width, cell: true));
@@ -1554,9 +1733,57 @@ class _DocxExporter {
 
   // -- package parts --------------------------------------------------------
 
+  /// The document's named style table (`state/named_styles.dart`) as
+  /// `<w:style>` entries: every style it stores or the content references,
+  /// with their `basedOn` ancestors. Normal and the headings are written by
+  /// [_stylesXml] itself (with a modified definition when stored).
+  String _namedStylesXml() {
+    final styles = namedStylesOfDoc(state.doc);
+    final stored = storedNamedStyles(state.doc);
+    const fixed = {
+      normalStyleId,
+      'DefaultParagraphFont',
+      'Hyperlink',
+      'FootnoteText',
+      'FootnoteReference',
+      'EndnoteText',
+      'EndnoteReference',
+      'CommentText',
+      'CommentReference',
+      docxHelperStyleId,
+    };
+    final wanted = <String>{};
+    void want(String? id) {
+      if (id == null || fixed.contains(id) || !wanted.add(id)) return;
+      final style = styles[id];
+      if (style == null) {
+        wanted.remove(id);
+        return;
+      }
+      want(style.basedOn);
+      want(style.next);
+    }
+
+    for (final id in [...stored.keys, ..._usedStyles]) {
+      if (headingLevelOfStyleId(id) == null) want(id);
+    }
+    final out = StringBuffer();
+    for (final id in wanted) {
+      out.write(docxNamedStyleXml(styles[id]!, _runPropsBody));
+    }
+    return out.toString();
+  }
+
   String _stylesXml() {
+    final stored = storedNamedStyles(state.doc);
     final headings = StringBuffer();
     for (var level = 1; level <= 6; level++) {
+      final modified = stored[headingStyleId(level)];
+      if (modified != null) {
+        headings.write(docxNamedStyleXml(modified, _runPropsBody,
+            outlineLevel: level - 1));
+        continue;
+      }
       final size = (docxHeadingSizes[level]! * 2).round();
       headings.write('<w:style w:type="paragraph" w:styleId="Heading$level">'
           '<w:name w:val="heading $level"/><w:basedOn w:val="Normal"/>'
@@ -1575,8 +1802,7 @@ class _DocxExporter {
         'w:after="${ptToTwips(docxBaselineSpaceAfter)}" '
         'w:line="${(docxBaselineLineHeight * 240).round()}" '
         'w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>'
-        '<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
-        '<w:name w:val="Normal"/><w:qFormat/></w:style>'
+        '${_normalStyleXml(stored[normalStyleId])}'
         '<w:style w:type="character" w:default="1" '
         'w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph '
         'Font"/><w:uiPriority w:val="1"/><w:semiHidden/><w:unhideWhenUsed/>'
@@ -1591,6 +1817,11 @@ class _DocxExporter {
         '<w:style w:type="character" w:styleId="FootnoteReference"><w:name '
         'w:val="footnote reference"/><w:rPr><w:vertAlign '
         'w:val="superscript"/></w:rPr></w:style>'
+        '<w:style w:type="paragraph" w:styleId="EndnoteText"><w:name '
+        'w:val="endnote text"/><w:basedOn w:val="Normal"/></w:style>'
+        '<w:style w:type="character" w:styleId="EndnoteReference"><w:name '
+        'w:val="endnote reference"/><w:rPr><w:vertAlign '
+        'w:val="superscript"/></w:rPr></w:style>'
         '<w:style w:type="paragraph" w:styleId="CommentText"><w:name '
         'w:val="annotation text"/><w:basedOn w:val="Normal"/></w:style>'
         '<w:style w:type="character" w:styleId="CommentReference"><w:name '
@@ -1600,13 +1831,46 @@ class _DocxExporter {
         '<w:basedOn w:val="Normal"/><w:semiHidden/><w:pPr><w:spacing '
         'w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr>'
         '<w:rPr><w:sz w:val="2"/><w:szCs w:val="2"/></w:rPr></w:style>'
+        '${_namedStylesXml()}'
         '</w:styles>';
   }
 
+  /// `Normal`, with a modified definition's formatting when stored.
+  String _normalStyleXml(NamedStyle? modified) {
+    if (modified == null) {
+      return '<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
+          '<w:name w:val="Normal"/><w:qFormat/></w:style>';
+    }
+    return docxNamedStyleXml(modified, _runPropsBody)
+        .replaceFirst('<w:style ', '<w:style w:default="1" ');
+  }
+
+  Map<String, dynamic> get _rootAttrs => {
+        ...?getBlock(state, state.rootId)?.attrs,
+      };
+
+  /// `w:endnotePr` for settings: the endnote format and placement.
+  String _endnotePrXml() {
+    if (_endnotes.isEmpty) return '';
+    final format = endnoteNumberingFormat(state);
+    final placement = endnotePlacement(state);
+    final numFmt =
+        format == 'lower-roman' ? null : counterStyleToNumFmt(format);
+    if (numFmt == null && placement != endnotePlacementSection) return '';
+    return '<w:endnotePr>'
+        '${placement == endnotePlacementSection ? '<w:pos w:val="sectEnd"/>' : ''}'
+        '${numFmt == null ? '' : '<w:numFmt w:val="$numFmt"/>'}'
+        '</w:endnotePr>';
+  }
+
   String _settingsXml() => '$_xmlHeader<w:settings $_nsDecl>'
-      '<w:zoom w:percent="100"/><w:defaultTabStop w:val="720"/>'
+      '<w:zoom w:percent="100"/>'
+      '${cssToHex(_rootAttrs['pageColor']) == null ? '' : '<w:displayBackgroundShape/>'}'
+      '<w:defaultTabStop w:val="720"/>'
+      '${_rootAttrs['evenAndOddHeaders'] == true ? '<w:evenAndOddHeaders/>' : ''}'
       '<w:characterSpacingControl w:val="doNotCompress"/>'
       '${_needsFieldUpdate ? '<w:updateFields w:val="true"/>' : ''}'
+      '${_endnotePrXml()}'
       '<w:compat><w:compatSetting w:name="compatibilityMode" '
       'w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>'
       '</w:compat></w:settings>';

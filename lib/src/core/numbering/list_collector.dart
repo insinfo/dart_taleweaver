@@ -28,7 +28,10 @@ List<CounterEvent> collectListEvents(State state) {
     final overrideRaw = block.attrs['listCounterOverride'];
     final override = overrideRaw is num ? overrideRaw.toInt() : null;
 
-    final breakBefore = prevListId != listId;
+    // DART: `listContinue` (Word "Continuar numeração") resumes the list's
+    // counters across an interruption instead of restarting them.
+    final breakBefore =
+        prevListId != listId && block.attrs['listContinue'] != true;
 
     events.add(CounterEvent(
       blockId: block.id,

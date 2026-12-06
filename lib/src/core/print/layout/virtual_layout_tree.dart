@@ -3,12 +3,16 @@
 /// Port of `packages/print/src/layout/virtual-layout-tree.ts`.
 library;
 
+import 'dart:math' as math;
+
 import '../../editor/block_parent_lookup.dart';
+import '../../footnotes/endnotes.dart';
 import '../../footnotes/policy.dart';
 import '../../render/render.dart';
 import '../../render/render_node.dart';
 import '../../render/render_pipeline.dart';
 import '../../state/block_id.dart';
+import '../../state/section_layout.dart';
 import '../../state/state.dart';
 import '../../styles/computed_style.dart';
 import '../../styles/style.dart';
@@ -24,6 +28,7 @@ import 'layout_field_convergence.dart';
 import 'layout_reuse.dart';
 import 'page_box.dart';
 import 'page_config.dart';
+import 'page_features.dart';
 import 'page_of_field_target.dart';
 import 'pagination.dart';
 import 'resolve_page_fields.dart';
@@ -52,6 +57,15 @@ class _PageSlicePlan {
   /// fields); `null` on a footnote-free page.
   final FootnotePageSlice? footnotes;
 
+  /// The resolved Word section layout (template variants, numbering).
+  final SectionLayout layout;
+
+  /// 0-based index of the page inside its section.
+  final int localPageIndex;
+
+  /// The page's displayed number (section restart / format applied).
+  final PageLabel label;
+
   const _PageSlicePlan({
     required this.pageIndex,
     required this.sectionIndex,
@@ -63,7 +77,41 @@ class _PageSlicePlan {
     required this.topInset,
     required this.bottomInset,
     this.footnotes,
+    this.layout = const SectionLayout(sectionId: null),
+    this.localPageIndex = 0,
+    this.label = const PageLabel(1),
   });
+
+  _PageSlicePlan copyWith({
+    List<LayoutBox>? children,
+    Set<BlockId>? ownerBlockIds,
+    int? pageIndex,
+    double? blockOffset,
+    int? localPageIndex,
+    PageLabel? label,
+  }) =>
+      _PageSlicePlan(
+        pageIndex: pageIndex ?? this.pageIndex,
+        sectionIndex: sectionIndex,
+        section: section,
+        blockOffset: blockOffset ?? this.blockOffset,
+        children: children ?? this.children,
+        ownerBlockIds: ownerBlockIds ?? this.ownerBlockIds,
+        rootStyle: rootStyle,
+        topInset: topInset,
+        bottomInset: bottomInset,
+        footnotes: footnotes,
+        layout: layout,
+        localPageIndex: localPageIndex ?? this.localPageIndex,
+        label: label ?? this.label,
+      );
+
+  /// The template id rendered in [region] on this page.
+  BlockId? templateFor(String region, bool evenAndOddHeaders) =>
+      templateForPage(layout, region,
+          evenAndOddHeaders: evenAndOddHeaders,
+          localPageIndex: localPageIndex,
+          pageNumber: label.number);
 }
 
 /// Lazy, cached page tree over [SectionPlan] + [LayoutDriver].
@@ -84,6 +132,11 @@ class VirtualLayoutTree {
 
   State _state;
   List<SectionPlan> _sectionPlans = const [];
+  List<SectionLayout> _sectionLayouts = const [];
+  DocumentPageOptions _pageOptions = const DocumentPageOptions();
+
+  /// First line number of each page (line-numbered sections only).
+  Map<int, int> _lineNumberStarts = const {};
   List<_PageSlicePlan> _pagePlans = const [];
   final Map<int, PageBox> _pageCache = {};
 
@@ -137,6 +190,17 @@ class VirtualLayoutTree {
 
   /// Ordered [SectionPlan]s for the current document.
   List<SectionPlan> get sectionPlans => _sectionPlans;
+
+  /// Resolved Word section layouts, aligned with [sectionPlans].
+  List<SectionLayout> get sectionLayouts => _sectionLayouts;
+
+  /// The displayed page number of every page (section restarts/formats).
+  List<PageLabel> get pageLabels => [for (final plan in _pagePlans) plan.label];
+
+  /// The header/footer template body rendered on page [index] in [region]
+  /// (`header` / `footer`), honoring first-page / even-page variants.
+  BlockId? templateIdOfPage(int index, String region) =>
+      _pagePlans[index].templateFor(region, _pageOptions.evenAndOddHeaders);
 
   /// Total number of pages across all sections.
   int get pageCount => _pagePlans.length;
@@ -305,8 +369,9 @@ class VirtualLayoutTree {
       final slice = _pagePlans[idx];
       final touchesSection = slice.section.sectionId != null &&
           dirtyIds.contains(slice.section.sectionId);
-      final touchesHeader = slice.section.headerBlockId != null &&
-          dirtyIds.contains(slice.section.headerBlockId);
+      final touchesHeader = slice.layout.templateIds.any(dirtyIds.contains) ||
+          (slice.section.headerBlockId != null &&
+              dirtyIds.contains(slice.section.headerBlockId));
       final touchesFooter = slice.section.footerBlockId != null &&
           dirtyIds.contains(slice.section.footerBlockId);
       final touchesBody =
@@ -357,6 +422,9 @@ class VirtualLayoutTree {
       final prev = oldPlans[idx];
       final next = _pagePlans[idx];
       if (prev.blockOffset != next.blockOffset ||
+          prev.label != next.label ||
+          prev.localPageIndex != next.localPageIndex ||
+          prev.layout.templateIds.any(dirtyIds.contains) ||
           prev.topInset != next.topInset ||
           prev.bottomInset != next.bottomInset ||
           prev.section.sectionId != next.section.sectionId ||
@@ -383,6 +451,28 @@ class VirtualLayoutTree {
       config.pageConfig,
       defaultColumns: defaultColumns,
     );
+    final layouts = resolveSectionLayouts(_state);
+    _sectionLayouts = layouts.length == _sectionPlans.length
+        ? layouts
+        : [
+            for (final plan in _sectionPlans)
+              SectionLayout(sectionId: plan.sectionId, templates: {
+                'header:$templateVariantDefault': plan.headerBlockId,
+                'footer:$templateVariantDefault': plan.footerBlockId,
+              }),
+          ];
+    _pageOptions = documentPageOptions(_state);
+    final endnotes = endnoteEntries(_state);
+    final endnotesBySection =
+        endnotePlacement(_state) == endnotePlacementSection
+            ? <BlockId?, List<EndnoteEntry>>{
+                for (final e in endnotes)
+                  e.sectionId: [
+                    for (final x in endnotes)
+                      if (x.sectionId == e.sectionId) x
+                  ],
+              }
+            : const <BlockId?, List<EndnoteEntry>>{};
 
     final policy = documentFootnotePolicy(_state);
     if (policy.reset != 'restart-per-page') _footnotePageNumbers = null;
@@ -431,6 +521,14 @@ class VirtualLayoutTree {
             hyphenator: config.hyphenator);
     _footnoteBodies = bodies;
     final measureMarker = fieldMeasurerFromShaper(config.shaper);
+    final endnoteBodies = endnotes.isEmpty
+        ? null
+        : bodies ??
+            RenderedFootnoteBodies(
+                rendered: rendered.embedContents,
+                shaper: config.shaper,
+                fallbackStyle: config.fallbackStyle,
+                hyphenator: config.hyphenator);
 
     // Top-level block → the layout-field embed keys it hosts.
     final fieldKeysByNode = <String, Set<String>>{};
@@ -447,19 +545,81 @@ class VirtualLayoutTree {
       // Footnote continuations still pending at a section end flow into the
       // next section's first page (TS sweeps across sections).
       var carries = const <FootnoteCarry>[];
+      // Displayed page numbers (section restarts / formats, Word parity for
+      // odd/even breaks and variants).
+      final numbers = PageNumberCounter();
 
       for (var sIdx = 0; sIdx < _sectionPlans.length; sIdx++) {
         final section = _sectionPlans[sIdx];
+        final layout = _sectionLayouts[sIdx];
+        var localIndex = 0;
         final secCfg = section.pageConfig;
         final colCfg = section.columnConfig;
         final trackWidth = computeTrackInlineSize(secCfg.contentWidth, colCfg);
         // Growing slots (TS `computeSlotInsets`): a header/footer taller than
-        // its margin band pushes the body content area inwards.
+        // its margin band pushes the body content area inwards. Every
+        // variant (first / even / default) the section can show counts.
         final topInset = effectiveTopInsetFor(secCfg,
-            header: _slotHeight(section.headerBlockId, secCfg.contentWidth));
+            header: _variantSlotHeight(
+                layout, 'header', section.headerBlockId, secCfg.contentWidth));
         final bottomInset = effectiveBottomInsetFor(secCfg,
-            footer: _slotHeight(section.footerBlockId, secCfg.contentWidth));
+            footer: _variantSlotHeight(
+                layout, 'footer', section.footerBlockId, secCfg.contentWidth));
         final contentHeight = secCfg.pageSize.height - topInset - bottomInset;
+
+        // Odd/even page section breaks: a blank page of the previous section
+        // fills the parity gap (it is numbered, like in Word).
+        if (sIdx > 0 &&
+            slices.isNotEmpty &&
+            (layout.breakType == sectionBreakOddPage ||
+                layout.breakType == sectionBreakEvenPage)) {
+          final wantOdd = layout.breakType == sectionBreakOddPage;
+          if (numbers.peekStart(layout).isOdd != wantOdd) {
+            final last = slices.last;
+            slices.add(last.copyWith(
+              pageIndex: pageIndex,
+              blockOffset: cumulativeBlockOffset,
+              children: const [],
+              ownerBlockIds: <BlockId>{},
+              localPageIndex: last.localPageIndex + 1,
+              label: numbers.next(last.layout, sectionStart: false),
+            ));
+            pageIndex++;
+            cumulativeBlockOffset += last.section.pageConfig.pageSize.height +
+                last.section.pageConfig.pageGap;
+          }
+        }
+
+        // Continuous section break: the section starts below the content of
+        // the previous section's last page when it shares its paper size
+        // (footnoted flows keep the next-page behavior).
+        double? continueTop;
+        if (sIdx > 0 &&
+            layout.breakType == sectionBreakContinuous &&
+            slices.isNotEmpty &&
+            bodies == null &&
+            slices.last.footnotes == null) {
+          final last = slices.last;
+          final lastCfg = last.section.pageConfig;
+          if (lastCfg.pageSize.width == secCfg.pageSize.width &&
+              lastCfg.pageSize.height == secCfg.pageSize.height) {
+            final used = usedContentBottom(last.children) ?? last.topInset;
+            final bottom = secCfg.pageSize.height - bottomInset;
+            if (bottom - used > 24) continueTop = math.max(used, topInset);
+          }
+        }
+        // Merges a laid-out first page into the previous section's last
+        // page (continuous break).
+        void mergeIntoLast(List<LayoutBox> children) {
+          final last = slices.removeLast();
+          slices.add(last.copyWith(
+            children: [...last.children, ...children],
+            ownerBlockIds: {
+              ...last.ownerBlockIds,
+              ..._collectOwnerBlockIds(children),
+            },
+          ));
+        }
 
         // Lay out each top-level flow block in this section at trackWidth.
         // Adjacent block margins collapse (TS `bfc.ts`); the section flow
@@ -492,10 +652,35 @@ class VirtualLayoutTree {
               placeInFlow: _shiftY,
             );
         final stack = stackSection(const {});
-        final flowBoxes = stack.children;
-        final y = stack.blockSize;
+        var flowBoxes = stack.children;
+        var y = stack.blockSize;
+        // Endnotes: after the last block of the document (or of each
+        // section with `endnotePlacement: section-end`).
+        final sectionEndnotes =
+            endnotePlacement(_state) == endnotePlacementSection
+                ? endnotesBySection[section.sectionId] ?? const <EndnoteEntry>[]
+                : sIdx == _sectionPlans.length - 1
+                    ? endnotes
+                    : const <EndnoteEntry>[];
+        if (sectionEndnotes.isNotEmpty && endnoteBodies != null) {
+          final extra = buildEndnoteFlowBoxes(
+            entries: sectionEndnotes,
+            bodies: endnoteBodies,
+            inlineSize: trackWidth,
+            startY: y,
+            measure: measureMarker,
+            fallbackStyle: rootStyle,
+            keyPrefix: section.sectionId?.value ?? _state.rootId.value,
+            writingMode: rootStyle.writingMode,
+            direction: rootStyle.direction,
+          );
+          if (extra.isNotEmpty) {
+            flowBoxes = [...flowBoxes, ...extra];
+            y = extra.last.y + extra.last.blockSize;
+          }
+        }
         final flowIndex = <String, int>{
-          for (var i = 0; i < flowBoxes.length; i++)
+          for (var i = 0; i < stack.children.length; i++)
             sectionNodes[stack.sourceIndices[i]].key: i,
         };
 
@@ -518,7 +703,11 @@ class VirtualLayoutTree {
             topInset: topInset,
             bottomInset: bottomInset,
             footnotes: footnotes,
+            layout: layout,
+            localPageIndex: localIndex,
+            label: numbers.next(layout, sectionStart: localIndex == 0),
           ));
+          localIndex++;
           pageIndex++;
           cumulativeBlockOffset += secCfg.pageSize.height + secCfg.pageGap;
         }
@@ -557,6 +746,7 @@ class VirtualLayoutTree {
             }
             continue;
           }
+          final firstTop = continueTop;
           final multiPages = distributeIntoMultiColumnPages(
             boxes: flowBoxes,
             contentInlineSize: secCfg.contentWidth,
@@ -567,8 +757,17 @@ class VirtualLayoutTree {
             writingMode: rootStyle.writingMode,
             direction: rootStyle.direction,
             computedStyle: rootStyle,
+            firstPageContentHeight: firstTop == null
+                ? null
+                : secCfg.pageSize.height - bottomInset - firstTop,
           );
-          for (final mcBox in multiPages) {
+          for (var m = 0; m < multiPages.length; m++) {
+            final mcBox = multiPages[m];
+            if (m == 0 && firstTop != null) {
+              mergeIntoLast(
+                  [translateLayoutBox(mcBox, secCfg.margins.left, firstTop)]);
+              continue;
+            }
             // Page-relative: the column set sits at the content origin.
             addSlice([translateLayoutBox(mcBox, secCfg.margins.left, topInset)],
                 null);
@@ -621,6 +820,7 @@ class VirtualLayoutTree {
               computedStyle: rootStyle,
               topInset: topInset,
               bottomInset: bottomInset,
+              firstPageTopInset: continueTop,
               // Cross-page float pushing (TS VL fast path: single-column,
               // footnote-free flows with a float / clear).
               floatRelayout: flowHasFloatOrClear(sectionNodes)
@@ -631,8 +831,12 @@ class VirtualLayoutTree {
                     }
                   : null,
             );
-            for (final p in paginated) {
-              addSlice(p.children, null);
+            for (var i = 0; i < paginated.length; i++) {
+              if (i == 0 && continueTop != null) {
+                mergeIntoLast(paginated[i].children);
+                continue;
+              }
+              addSlice(paginated[i].children, null);
             }
           }
         }
@@ -681,13 +885,33 @@ class VirtualLayoutTree {
       index = outcome.result.pass.index;
       fieldValues = outcome.result.globalFieldValues;
     }
+    final labels = [for (final p in slices) p.label];
+    if (fieldSpecs.isNotEmpty && labels.any((l) => l.format != 'decimal') ||
+        _sectionLayouts.any((l) => l.pageNumberStart != null)) {
+      // Page-mode cross-references show the target page's DISPLAYED number
+      // (section restart / format), like Word's PAGEREF.
+      final relabeled = Map<String, String>.of(fieldValues);
+      for (final spec in fieldSpecs) {
+        if (!spec.isCrossRefPage || spec.targetId == null) continue;
+        final page = pageOfFieldTarget(index, spec.targetId!, parentOf);
+        if (page < 0 || page >= labels.length) continue;
+        final style = spec.numberStyle == 'decimal'
+            ? labels[page].format
+            : spec.numberStyle;
+        relabeled[spec.embedKey] = formatPageNumber(labels[page].number, style);
+      }
+      fieldValues = relabeled;
+    }
     _fieldValues = fieldValues;
     _fieldRunValue = layoutFieldRunResolver(
       plan: index,
       totalPages: slices.length,
       parentOf: parentOf,
       globalFieldValues: fieldValues,
+      pageLabelOf: (page) =>
+          page >= 0 && page < labels.length ? labels[page] : null,
     );
+    _lineNumberStarts = _computeLineNumberStarts(slices);
 
     _pagePlans = List.unmodifiable(slices);
     _pageSlots = null;
@@ -721,8 +945,8 @@ class VirtualLayoutTree {
     final templates = <BlockId, int>{};
     final footnotes = <BlockId, int>{};
     for (final plan in _pagePlans) {
-      final header = plan.section.headerBlockId;
-      final footer = plan.section.footerBlockId;
+      final header = plan.templateFor('header', _pageOptions.evenAndOddHeaders);
+      final footer = plan.templateFor('footer', _pageOptions.evenAndOddHeaders);
       if (header != null) templates.putIfAbsent(header, () => plan.pageIndex);
       if (footer != null) templates.putIfAbsent(footer, () => plan.pageIndex);
       for (final item
@@ -745,8 +969,9 @@ class VirtualLayoutTree {
         _state,
         id,
         config.registry,
-        pageNumber: plan.pageIndex + 1,
+        pageNumber: plan.label.number,
         pageCount: totalPages,
+        pageNumberFormat: plan.label.format,
       );
       return layoutTemplateRenderNode(
         root: rendered,
@@ -759,17 +984,57 @@ class VirtualLayoutTree {
 
     // Page-relative slot origins (TS `materializePage`): header at
     // `(left, 0)`, footer at `(left, pageHeight − effectiveBottomInset)`.
-    var headerSlot =
-        placeHeaderSlot(layoutSlot(plan.section.headerBlockId), secCfg);
+    final evenOdd = _pageOptions.evenAndOddHeaders;
+    var headerSlot = placeHeaderSlot(
+        layoutSlot(plan.templateFor('header', evenOdd)), secCfg);
     var footerSlot = placeFooterSlot(
-        layoutSlot(plan.section.footerBlockId), secCfg, plan.bottomInset);
+        layoutSlot(plan.templateFor('footer', evenOdd)),
+        secCfg,
+        plan.bottomInset);
 
     final valueOf = _fieldRunValue;
     LayoutBox bind(LayoutBox box) => valueOf == null
         ? box
         : substituteFieldRunsInBox(box, valueOf,
             shaper: config.shaper, pageIndex: plan.pageIndex);
-    final children = [for (final child in plan.children) bind(child)];
+    final bodyChildren = [for (final child in plan.children) bind(child)];
+    // Page color / watermark below the body, line numbers in the margin.
+    final lineNumbering = plan.layout.lineNumbering;
+    final lineStart = _lineNumberStarts[plan.pageIndex];
+    final measure = fieldMeasurerFromShaper(config.shaper);
+    final children = [
+      ...pageBackgroundBoxes(
+        options: _pageOptions,
+        pageWidth: secCfg.pageSize.width,
+        pageHeight: secCfg.pageSize.height,
+        pageIndex: plan.pageIndex,
+        measure: measure,
+      ),
+      ...bodyChildren,
+      if (lineNumbering != null && lineStart != null)
+        ...lineNumberBoxes(
+          lines: collectNumberedLines(bodyChildren),
+          firstNumber: lineStart,
+          config: lineNumbering,
+          measure: measure,
+          fallbackStyle: plan.rootStyle,
+          pageIndex: plan.pageIndex,
+        ),
+    ];
+    // Header / footer distance from the page edge (Word `w:pgMar
+    // w:header` / `w:footer`).
+    final headerDistance = plan.layout.headerDistance;
+    if (headerSlot != null && headerDistance != null) {
+      headerSlot =
+          translateLayoutBox(headerSlot, 0, headerDistance) as BlockBox;
+    }
+    final footerDistance = plan.layout.footerDistance;
+    if (footerSlot != null && footerDistance != null) {
+      final target =
+          secCfg.pageSize.height - footerDistance - footerSlot.blockSize;
+      footerSlot =
+          translateLayoutBox(footerSlot, 0, target - footerSlot.y) as BlockBox;
+    }
     if (headerSlot != null) headerSlot = bind(headerSlot) as BlockBox;
     if (footerSlot != null) footerSlot = bind(footerSlot) as BlockBox;
 
@@ -810,6 +1075,43 @@ class VirtualLayoutTree {
       effectiveTopInset: plan.topInset,
       effectiveBottomInset: plan.bottomInset,
     ));
+  }
+
+  /// The tallest template [layout] can show in [region] (all variants).
+  double _variantSlotHeight(
+      SectionLayout layout, String region, BlockId? planId, double inlineSize) {
+    var height = _slotHeight(planId, inlineSize);
+    for (final variant in templateVariants) {
+      final id = layout.template(region, variant);
+      if (id == null || id == planId) continue;
+      final h = _slotHeight(id, inlineSize);
+      if (h > height) height = h;
+    }
+    return height;
+  }
+
+  /// First line number of every page of a line-numbered section.
+  Map<int, int> _computeLineNumberStarts(List<_PageSlicePlan> slices) {
+    if (!slices.any((s) => s.layout.lineNumbering != null)) return const {};
+    final out = <int, int>{};
+    var next = 1;
+    int? section;
+    for (final slice in slices) {
+      final config = slice.layout.lineNumbering;
+      final newSection = slice.sectionIndex != section;
+      section = slice.sectionIndex;
+      if (config == null) continue;
+      if (config.mode == lineNumberingRestartPage ||
+          (newSection &&
+              (config.mode == lineNumberingRestartSection ||
+                  slice.sectionIndex == 0 ||
+                  next == 1))) {
+        next = config.start;
+      }
+      out[slice.pageIndex] = next;
+      next += collectNumberedLines(slice.children).length;
+    }
+    return out;
   }
 
   /// Natural block size of the template body [id] laid out at [inlineSize]

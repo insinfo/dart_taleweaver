@@ -449,7 +449,24 @@ TableBox _layoutTable(ElementBox table, _FlowContext ctx, double inlineSize) {
       columnWidths: widths,
       columnWidthsResolved: true,
       headerRowCount: table.metadata?.headerRowCount ?? 0,
-      computedStyle: style);
+      computedStyle: style,
+      rowMinHeights: _rowMinHeights(table, groups));
+}
+
+/// The px `min-block-size` of each row element (Word row height "pelo
+/// menos"); 0 for an anonymous row or one without a minimum.
+List<double> _rowMinHeights(ElementBox table, List<_RowGroup> groups) {
+  final styles = <String, ComputedStyle?>{
+    for (final child in table.children)
+      if (child is ElementBox) child.key: child.computedStyle,
+  };
+  return [
+    for (final row in groups)
+      switch (styles[row.key]?.minBlockSize) {
+        ComputedPxLength(:final value) when value > 0 => value,
+        _ => 0.0,
+      },
+  ];
 }
 
 /// Border + padding of a block container, resolved against [inlineSize].

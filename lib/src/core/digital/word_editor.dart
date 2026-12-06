@@ -22,6 +22,8 @@ import '../cascade/builtin_attrs.dart';
 import '../components/component_registry.dart';
 import '../editor/editor_action.dart';
 import '../editor/editor_state.dart';
+import '../editor/page_layout_actions.dart';
+import '../state/section_layout.dart';
 import '../state/block.dart';
 import '../state/block_id.dart';
 import '../state/block_position.dart';
@@ -49,11 +51,54 @@ import 'ui/chrome/word_editor_title_bar.dart';
 import 'ui/ribbon/word_editor_ribbon.dart';
 import 'ui/word_editor_icons.dart';
 import 'word_pagination.dart';
+// Review / view experience (comments, tracked changes, proofing, panes).
+import '../decorations/builtin_highlights.dart';
+import '../decorations/decorations.dart';
+import '../state/comments.dart';
+import '../state/extract_text.dart';
+import '../state/ops/comment_ops.dart';
+import '../state/ops/set_block_attrs.dart';
+import '../state/outline.dart';
+import '../state/word_count.dart';
+// Insert / table / file / interaction tools.
+import 'dart:typed_data';
+import '../print/canvas_shaper.dart';
+import '../state/bookmarks.dart';
+import '../state/document_properties.dart';
+import '../state/ops/bookmark_ops.dart';
+import '../state/ops/table_formatting.dart';
+import '../state/serialize/base64.dart';
+import '../state/serialize/binary_serializer.dart';
+import 'word_pdf_export.dart';
+// Paragraph formatting, named styles, format painter and multilevel lists.
+import 'dart:math' as math;
+import '../components/paragraph_format_attrs.dart';
+import '../editor/format_painter.dart';
+import '../editor/paragraph_style_reducer.dart' show selectionFormatting;
+import '../numbering/multilevel_presets.dart';
+import '../state/named_styles.dart';
+import '../styles/line_height_rule.dart';
+import 'paragraph_shortcuts.dart';
 
+part 'ui/chrome/word_editor_review.dart';
+part 'ui/chrome/word_editor_comments_pane.dart';
+part 'ui/chrome/word_editor_review_pane.dart';
+part 'ui/chrome/word_editor_navigation_pane.dart';
+part 'ui/chrome/word_editor_review_dialogs.dart';
 part 'ui/chrome/word_editor_rulers.dart';
 part 'ui/ribbon/word_editor_ribbon_panels.dart';
 part 'ui/chrome/word_editor_dialogs.dart';
 part 'ui/chrome/word_editor_file_commands.dart';
+part 'ui/chrome/word_editor_font_dialog.dart';
+part 'ui/chrome/word_editor_insert_tools.dart';
+part 'ui/chrome/word_editor_table_tools.dart';
+part 'ui/chrome/word_editor_backstage.dart';
+part 'ui/chrome/word_editor_context_menu.dart';
+part 'ui/chrome/word_editor_shortcuts.dart';
+part 'ui/ribbon/word_editor_page_panels.dart';
+part 'ui/chrome/word_editor_paragraph_tools.dart';
+part 'ui/chrome/word_editor_paragraph_dialog.dart';
+part 'ui/ribbon/word_editor_styles_gallery.dart';
 
 /// Whether the document is editable or is presented as a reader.
 enum TaleweaverEditorMode { editor, viewer }
@@ -339,10 +384,13 @@ class TaleweaverEditor {
   /// bar once the replacement document is mounted.
   List<String> _fileImportWarnings = const [];
 
+  /// Review / view chrome (comments, tracked changes, panes, proofing).
+  late final _WordReview _review = _WordReview(this);
+
   TaleweaverEditor._(this.host, this.options)
       : _mode = options.mode,
         _documentView = options.documentView,
-        _zoom = options.zoom.clamp(.5, 2.0).toDouble() {
+        _zoom = options.zoom.clamp(.2, 5.0).toDouble() {
     if (options.controller != null && options.initialEditorState != null) {
       throw ArgumentError(
           'controller e initialEditorState não podem ser usados juntos.');
@@ -378,6 +426,7 @@ class TaleweaverEditor {
 
   EditorState dispatch(EditorAction action) {
     _assertAlive();
+    _rememberRepeatableAction(action);
     return _documentHost.dispatch(action);
   }
 
@@ -404,7 +453,8 @@ class TaleweaverEditor {
     root.classList
         .toggle('tw-editor--viewer', mode == TaleweaverEditorMode.viewer);
     if (mode == TaleweaverEditorMode.viewer) _closeDialog();
-    _documentHost.setReadOnly(mode == TaleweaverEditorMode.viewer);
+    _documentHost.setReadOnly(
+        mode == TaleweaverEditorMode.viewer || _review.forcesReadOnly);
     _headerHost?.setReadOnly(mode == TaleweaverEditorMode.viewer);
     _footerHost?.setReadOnly(mode == TaleweaverEditorMode.viewer);
     _syncChrome(editorState);
@@ -429,7 +479,7 @@ class TaleweaverEditor {
   void setZoom(double value) {
     _assertAlive();
     final previous = _zoom;
-    _zoom = value.clamp(.5, 2.0).toDouble();
+    _zoom = value.clamp(.2, 5.0).toDouble();
     _page.style.setProperty('zoom', _zoom.toStringAsFixed(2));
     // CSS zoom changes DOMRect measurements but not the CSS-pixel values
     // used to construct browser-flow page decorations. Keep the paginator in
@@ -481,6 +531,8 @@ class TaleweaverEditor {
     _templateOverlayAnimationFrame = null;
     _rulerResizeObserver?.disconnect();
     _rulerResizeObserver = null;
+    _disposeInteractionTools();
+    _review.destroy();
     _pagination.destroy();
     _headerHost?.destroy();
     _footerHost?.destroy();
@@ -584,16 +636,25 @@ class TaleweaverEditor {
       headerBodyId: () => _headerBodyId,
       footerBodyId: () => _footerBodyId,
       onPageCountChanged: _handlePhysicalPageCount,
+      templateForPage: _rootTemplateForPage,
+      pageLabelFor: _rootPageLabel,
     )..mount(
         editorState,
         enabled: _documentView == TaleweaverDocumentView.paginated,
       );
     _installRulerObservers();
+    _installCharacterShortcuts();
+    _installParagraphTools();
+    _installPageLayoutShortcuts();
     _syncRulers(editorState, _pageConfigForState(editorState));
     setZoom(_zoom);
     _syncSectionPaginationChrome(editorState);
     _scheduleSectionTemplateOverlay(editorState);
     _syncChrome(editorState);
+    // Before the interaction tools: its capture keydown (Ctrl+F → painel de
+    // navegação, Ctrl+Alt+M, Ctrl+Shift+E) must see keys first.
+    _review.install();
+    _installInteractionTools();
   }
 
   EditorConfig _effectiveEditorConfig() {
@@ -725,12 +786,8 @@ class TaleweaverEditor {
         return null;
       }
 
-      profiles.add(WordPaginationSectionProfile(
-        sectionId: section.id,
-        metrics: _paginationMetrics(page),
-        headerBodyId: templateId('headerBlockId'),
-        footerBodyId: templateId('footerBlockId'),
-      ));
+      profiles.add(_sectionPageProfile(
+          state, section, _paginationMetrics(page), templateId));
       id = section.nextSiblingId;
     }
     return profiles;
@@ -815,8 +872,7 @@ class TaleweaverEditor {
     final templateId = templateRoot.id.value;
     for (final block in iterateBlocksInDocumentOrder(state.state)) {
       if (block.type != 'section' && block.id != state.state.rootId) continue;
-      if (block.attrs['headerBlockId'] == templateId ||
-          block.attrs['footerBlockId'] == templateId) {
+      if (allTemplateAttrKeys.any((key) => block.attrs[key] == templateId)) {
         return block.type == 'section' ? block : null;
       }
     }
@@ -861,6 +917,7 @@ class TaleweaverEditor {
   void _handleDocumentChange(EditorState state) {
     if (_destroyed) return;
     _dirty = true;
+    _onInteractionDocumentChanged(state);
     options.onChanged?.call(state);
   }
 
@@ -958,9 +1015,13 @@ class TaleweaverEditor {
     root.classList.toggle('tw-editor--in-table', tableContext != null);
     root.classList.toggle('tw-editor--in-image', image != null);
     root.classList.toggle('tw-editor--in-drawing', drawing != null);
+    _syncPageLayoutChrome(state);
     _syncImageSelection(image);
     _syncDrawingSelection(drawing);
-    if (tableContext == null && _activeTab == 'table') _activateTab('home');
+    if (tableContext == null &&
+        (_activeTab == 'table' || _activeTab == 'table-design')) {
+      _activateTab('home');
+    }
     if (image == null && _activeTab == 'image') _activateTab('home');
     if (drawing == null && _activeTab == 'drawing') _activateTab('home');
     if (image != null && !_wasInImageContext) _activateTab('image');
@@ -974,15 +1035,16 @@ class TaleweaverEditor {
     for (final entry in _commands.entries) {
       if (entry.key == 'undo' || entry.key == 'redo') continue;
       if ({
-        'editor',
-        'viewer',
-        'view-paginated',
-        'view-continuous',
-        'rulers',
-        'copy',
-        'zoom-in',
-        'zoom-out'
-      }.contains(entry.key)) {
+            'editor',
+            'viewer',
+            'view-paginated',
+            'view-continuous',
+            'rulers',
+            'copy',
+            'zoom-in',
+            'zoom-out'
+          }.contains(entry.key) ||
+          _reviewViewerSafeCommands.contains(entry.key)) {
         entry.value.disabled = false;
       } else {
         entry.value.disabled = inactive;
@@ -1016,6 +1078,7 @@ class TaleweaverEditor {
         : getBlock(state.state, tableContext.tableId);
     final headerRows = table?.attrs['headerRowCount'];
     _setPressed('table-header-row', headerRows is num && headerRows > 0);
+    _syncTableToolsChrome(state, tableContext, inactive);
 
     const imageCommands = {
       'image-align-left',
@@ -1032,6 +1095,9 @@ class TaleweaverEditor {
     _setPressed('image-align-right', wrap == 'right');
     _setPressed('image-wrap-inline', wrap == null || wrap == 'break');
     _syncFontControls(attrs);
+    _syncCharacterFormatChrome(attrs);
+    _review.sync(state);
+    _syncParagraphChrome(state);
   }
 
   /// Synchronizes native selects in both directions. A selected run may use a
@@ -1307,17 +1373,20 @@ class TaleweaverEditor {
     // surfaces rather than whichever section happens to be first in the tree.
     final section = _activeSectionForState(state) ??
         getBlock(state.state, state.state.rootId);
-    final header = section?.attrs['headerBlockId'];
-    final footer = section?.attrs['footerBlockId'];
+    // First-page / even-page variants and linked sections resolve here.
+    final header =
+        section == null ? null : _editableTemplateId(state, 'header');
+    final footer =
+        section == null ? null : _editableTemplateId(state, 'footer');
     _syncTemplateSurface(
       region: 'header',
       container: _headerSurface,
-      currentId: header is String ? BlockId(header) : null,
+      currentId: header,
     );
     _syncTemplateSurface(
       region: 'footer',
       container: _footerSurface,
-      currentId: footer is String ? BlockId(footer) : null,
+      currentId: footer,
     );
   }
 
@@ -1400,12 +1469,7 @@ class TaleweaverEditor {
     if (section == null || section.type != 'section') return;
     final templateId = _templateBodyId(resolved!.block, state);
     if (templateId == null) return;
-    String? region;
-    if (section.attrs['headerBlockId'] == templateId.value) {
-      region = 'header';
-    } else if (section.attrs['footerBlockId'] == templateId.value) {
-      region = 'footer';
-    }
+    final region = _templateRegionOf(state, templateId);
     if (region == null) return;
 
     final sectionElement = _documentHost.blockElement(section.id);
@@ -1511,6 +1575,9 @@ class TaleweaverEditor {
 
   Map<String, dynamic> _activeAttrs([EditorState? state]) {
     final current = state ?? editorState;
+    // A caret's pending typing format / an empty paragraph's mark.
+    final pending = _pendingCharacterAttrs(current);
+    if (pending != null) return pending;
     // For a non-collapsed range, inspect its document-order start rather than
     // the focus edge. Formatting actions commonly leave focus immediately
     // after the formatted run, which otherwise made the ribbon look inactive.

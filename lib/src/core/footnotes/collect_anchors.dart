@@ -13,7 +13,8 @@ const String sectionBlockType = 'section';
 
 const List<FootnoteAnchorRef> emptyFootnoteAnchors = <FootnoteAnchorRef>[];
 
-/// Collect every footnote anchor in the main document, in document order.
+/// Collect every footnote anchor in the main document, in document order
+/// (endnote anchors — `noteKind: 'endnote'` — excluded).
 List<FootnoteAnchorRef> collectFootnoteAnchors(State state) {
   final refs = <FootnoteAnchorRef>[];
   Block? current = getBlock(state, state.rootId);
@@ -24,6 +25,9 @@ List<FootnoteAnchorRef> collectFootnoteAnchors(State state) {
       for (final item in content.items) {
         if (item is! EmbedItem) continue;
         if (item.embedType != footnoteAnchorEmbedType) continue;
+        // Endnotes share the anchor embed but never enter the footnote flow
+        // (see `endnotes.dart`).
+        if (item.properties['noteKind'] == 'endnote') continue;
         final raw = item.properties['contentBlockId'];
         if (raw is! String) continue;
         refs.add(FootnoteAnchorRef(

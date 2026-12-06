@@ -1514,3 +1514,1161 @@
     width: 100%;
   }
 }
+
+/* Character formatting: x² / x₂ / A… glyph commands, the Aa case menu and
+ * the Fonte dialog (word_editor_font_dialog.dart). */
+.tw-editor__command--glyph .tw-editor__command-glyph {
+  display: inline-block;
+  min-width: 1em;
+  font-family: Georgia, serif;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.tw-editor__command-glyph sup,
+.tw-editor__command-glyph sub {
+  font-size: 9px;
+}
+
+.tw-editor__font-select--case select {
+  width: 52px;
+}
+
+.tw-editor__dialog.tw-editor__font-dialog {
+  width: min(520px, 100%);
+}
+
+.tw-editor__dialog-tabs {
+  display: flex;
+  gap: 2px;
+  margin: 4px 0 12px;
+  border-bottom: 1px solid #c8cfd8;
+}
+
+.tw-editor__dialog-tab {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: #3c4043;
+  background: transparent;
+  cursor: pointer;
+}
+
+.tw-editor__dialog-tab[aria-selected="true"] {
+  color: var(--tw-accent);
+  border-bottom-color: var(--tw-accent);
+}
+
+.tw-editor__dialog-panel[hidden] {
+  display: none;
+}
+
+.tw-editor__font-dialog-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+.tw-editor__font-color {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tw-editor__font-color input[type="color"] {
+  width: 56px;
+  padding: 2px;
+}
+
+.tw-editor__font-effects {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  margin: 4px 0 8px;
+  padding: 8px 10px 10px;
+  border: 1px solid #c8cfd8;
+  border-radius: 3px;
+}
+
+.tw-editor__font-effects legend {
+  padding: 0 4px;
+  color: #3c4043;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.tw-editor__dialog p.tw-editor__font-preview-label {
+  margin: 8px 0 4px;
+  font-weight: 600;
+}
+
+.tw-editor__font-preview {
+  display: grid;
+  min-height: 56px;
+  place-items: center;
+  overflow: hidden;
+  border: 1px solid #c8cfd8;
+  border-radius: 3px;
+  background: #fff;
+  font-size: 16px;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ */
+/* Revisão e Exibir: balões, painéis, modos de marcação e de exibição   */
+/* ------------------------------------------------------------------ */
+
+.tw-editor__body {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.tw-editor__side-pane {
+  display: flex;
+  width: 280px;
+  min-width: 220px;
+  flex: 0 0 auto;
+  flex-direction: column;
+  overflow: hidden;
+  border-right: 1px solid var(--tw-line);
+  background: #fff;
+}
+
+.tw-editor__side-pane[hidden] {
+  display: none;
+}
+
+.tw-editor__pane {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  padding: 10px 12px;
+  overflow: auto;
+}
+
+.tw-editor__pane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.tw-editor__pane-header h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.tw-editor__pane-close {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 3px;
+  color: var(--tw-muted);
+  background: transparent;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.tw-editor__pane-close:hover {
+  background: #eef1f5;
+}
+
+.tw-editor__pane-summary {
+  margin: 0 0 8px;
+  color: var(--tw-muted);
+  font-size: 12px;
+}
+
+.tw-editor__nav-search-row {
+  display: flex;
+  gap: 4px;
+}
+
+.tw-editor__nav-search {
+  min-width: 0;
+  flex: 1 1 auto;
+  height: 30px;
+  padding: 4px 8px;
+  border: 1px solid #9aa9b9;
+  border-radius: 3px;
+}
+
+.tw-editor__nav-search:focus {
+  border-color: var(--tw-accent);
+  outline: none;
+}
+
+.tw-editor__nav-arrow {
+  width: 28px;
+  border: 1px solid #c8cfd8;
+  border-radius: 3px;
+  background: #fff;
+  font-size: 10px;
+}
+
+.tw-editor__nav-count {
+  min-height: 16px;
+  margin: 4px 0;
+  color: var(--tw-muted);
+  font-size: 12px;
+}
+
+.tw-editor__nav-tabs {
+  display: flex;
+  gap: 14px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--tw-line);
+}
+
+.tw-editor__nav-tab {
+  padding: 5px 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--tw-muted);
+  background: transparent;
+}
+
+.tw-editor__nav-tab[aria-selected="true"] {
+  color: var(--tw-accent);
+  border-bottom-color: var(--tw-accent);
+}
+
+.tw-editor__nav-headings,
+.tw-editor__nav-results,
+.tw-editor__review-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tw-editor__nav-headings[hidden],
+.tw-editor__nav-results[hidden] {
+  display: none;
+}
+
+.tw-editor__nav-heading,
+.tw-editor__nav-result {
+  display: block;
+  width: 100%;
+  padding: 5px 8px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 3px;
+  color: var(--tw-ink);
+  background: transparent;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tw-editor__nav-heading[data-level="1"] {
+  font-weight: 600;
+}
+
+.tw-editor__nav-result {
+  white-space: normal;
+  border-bottom: 1px solid #eef1f5;
+}
+
+.tw-editor__nav-result mark {
+  background: #ffd500aa;
+}
+
+.tw-editor__nav-heading:hover,
+.tw-editor__nav-result:hover {
+  background: #eef3fa;
+}
+
+.tw-editor__nav-heading--current,
+.tw-editor__nav-result--active {
+  color: var(--tw-accent-dark);
+  background: var(--tw-accent-soft);
+  box-shadow: inset 3px 0 0 var(--tw-accent);
+}
+
+.tw-editor__nav-empty,
+.tw-editor__review-empty {
+  padding: 8px 2px;
+  color: var(--tw-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.tw-editor__review-item {
+  padding: 8px;
+  border-bottom: 1px solid #eef1f5;
+  cursor: pointer;
+}
+
+.tw-editor__review-item:hover,
+.tw-editor__review-item--active {
+  background: #f3f7fc;
+}
+
+.tw-editor__review-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.tw-editor__review-item-head small {
+  color: var(--tw-muted);
+}
+
+.tw-editor__review-kind {
+  padding: 1px 5px;
+  border-radius: 8px;
+  color: #fff;
+  background: #6b7785;
+  font-size: 10px;
+}
+
+.tw-editor__review-item[data-kind="insertion"] .tw-editor__review-kind {
+  background: #107c41;
+}
+
+.tw-editor__review-item[data-kind="deletion"] .tw-editor__review-kind {
+  background: #c50f1f;
+}
+
+.tw-editor__review-item[data-kind="comment"] .tw-editor__review-kind {
+  background: #c27c0e;
+}
+
+.tw-editor__review-text {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.tw-editor__review-replies {
+  color: var(--tw-muted);
+}
+
+/* Markup area: balloons beside the page (they scroll with it). */
+.tw-editor__page-stack {
+  position: relative;
+}
+
+.tw-editor--markup-area .tw-editor__page-stack {
+  padding-left: max(30px, calc((100% - var(--tw-page-width) - 300px) / 2));
+  padding-right: calc(max(30px, calc((100% - var(--tw-page-width) - 300px) / 2)) + 300px);
+}
+
+.tw-editor__markup {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+}
+
+.tw-editor__balloon {
+  position: absolute;
+  width: 268px;
+  padding: 8px 10px;
+  border: 1px solid #d5dbe3;
+  border-left: 3px solid #c27c0e;
+  border-radius: 4px;
+  color: var(--tw-ink);
+  background: #fff;
+  box-shadow: 0 1px 4px #17203322;
+  font-size: 12px;
+  cursor: default;
+  transition: top 0.12s ease;
+}
+
+.tw-editor__balloon--active {
+  border-color: #a9b7c8;
+  border-left-color: #e08600;
+  box-shadow: 0 3px 12px #17203340;
+}
+
+.tw-editor__balloon--resolved {
+  opacity: 0.62;
+}
+
+.tw-editor__balloon--change {
+  border-left-color: #c50f1f;
+}
+
+.tw-editor__balloon--formatting {
+  border-left-color: #5c2e91;
+}
+
+.tw-editor__balloon-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.tw-editor__balloon-avatar {
+  display: inline-grid;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.tw-editor__balloon-who {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tw-editor__balloon-date {
+  color: var(--tw-muted);
+  font-size: 10px;
+}
+
+.tw-editor__balloon-badge {
+  padding: 1px 5px;
+  border-radius: 8px;
+  color: #107c41;
+  background: #e6f4ea;
+  font-size: 10px;
+}
+
+.tw-editor__balloon-body {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.tw-editor__balloon-reply {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #eef1f5;
+}
+
+.tw-editor__balloon-input {
+  display: block;
+  width: 100%;
+  min-height: 46px;
+  margin-top: 6px;
+  padding: 5px 7px;
+  resize: vertical;
+  border: 1px solid #9aa9b9;
+  border-radius: 3px;
+  font: inherit;
+}
+
+.tw-editor__balloon-input:focus {
+  border-color: var(--tw-accent);
+  outline: none;
+}
+
+.tw-editor__balloon-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.tw-editor__balloon-action {
+  padding: 2px 8px;
+  border: 1px solid #c8cfd8;
+  border-radius: 3px;
+  color: #21456d;
+  background: #fff;
+  font-size: 11px;
+}
+
+.tw-editor__balloon-action:hover {
+  background: #f3f7fc;
+}
+
+.tw-editor__balloon-action--primary {
+  border-color: var(--tw-accent);
+  color: #fff;
+  background: var(--tw-accent);
+}
+
+.tw-editor__balloon-action--primary:hover {
+  background: var(--tw-accent-dark);
+}
+
+/* Change bars (Toda a marcação / Marcação simples). */
+.tw-editor__document .tw-rev-changed {
+  position: relative;
+}
+
+.tw-editor__document .tw-rev-changed::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -14px;
+  border-left: 2px solid #c50f1f;
+  pointer-events: none;
+}
+
+/* Marcação simples: deletions hidden, insertions shown as plain text. */
+.tw-editor--markup-simple .tw-rev--del {
+  display: none;
+}
+
+.tw-editor--markup-simple span[style]:has(> .tw-rev--ins) {
+  color: inherit !important;
+  text-decoration-line: none !important;
+}
+
+.tw-editor--markup-simple u:has(.tw-rev--ins),
+.tw-editor--markup-simple s:has(.tw-rev--ins) {
+  text-decoration: none;
+}
+
+.tw-editor--markup-none .tw-editor__document,
+.tw-editor--markup-original .tw-editor__document {
+  caret-color: transparent;
+}
+
+/* Labelled small ribbon buttons. */
+.tw-editor__command--labeled {
+  display: inline-flex;
+  width: auto;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.tw-editor__command--labeled > span:last-child {
+  font-size: 12px;
+}
+
+.tw-editor__markup-select {
+  height: 24px;
+  max-width: 160px;
+  border: 1px solid #c8cfd8;
+  border-radius: 3px;
+  background: #fff;
+}
+
+/* Status bar items. */
+.tw-editor__status-item {
+  padding: 1px 4px;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.tw-editor__status-item:hover,
+.tw-editor__status-item:focus-visible {
+  background: #ffffff24;
+  outline: none;
+}
+
+.tw-editor__status-item--off {
+  text-decoration: line-through;
+  opacity: 0.8;
+}
+
+.tw-editor__status-views {
+  display: flex;
+  gap: 2px;
+}
+
+.tw-editor__status-view {
+  width: 22px;
+  height: 18px;
+  position: relative;
+}
+
+.tw-editor__status-view::before {
+  content: "";
+  position: absolute;
+  inset: 4px 6px;
+  border: 1px solid #fff;
+  border-radius: 1px;
+}
+
+.tw-editor__status-view[data-view="reading"]::before {
+  inset: 4px 4px;
+  border-left-width: 4px;
+}
+
+.tw-editor__status-view[data-view="continuous"]::before {
+  inset: 5px 3px;
+}
+
+.tw-editor__status-view[aria-pressed="true"] {
+  background: #ffffff38;
+}
+
+/* Dialogs. */
+.tw-editor__stats-table {
+  width: 100%;
+  margin-bottom: 10px;
+  border-collapse: collapse;
+}
+
+.tw-editor__stats-table th,
+.tw-editor__stats-table td {
+  padding: 5px 2px;
+  border-bottom: 1px solid #eef1f5;
+  font-size: 13px;
+  font-weight: 400;
+  text-align: start;
+}
+
+.tw-editor__stats-table td {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.tw-editor__dialog select.tw-editor__language-list {
+  height: auto;
+  margin-bottom: 10px;
+}
+
+.tw-editor__zoom-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin-bottom: 10px;
+}
+
+.tw-editor__zoom-choices input[type="radio"] {
+  width: auto;
+  height: auto;
+  margin: 0;
+}
+
+.tw-editor__zoom-percent {
+  cursor: pointer;
+}
+
+/* Modo de leitura e Foco. */
+.tw-editor--reading .tw-editor__titlebar,
+.tw-editor--reading .tw-editor__tabs,
+.tw-editor--reading .tw-editor__ribbon,
+.tw-editor--reading .tw-editor__rulers,
+.tw-editor--reading .tw-editor__vertical-ruler,
+.tw-editor--focus .tw-editor__titlebar,
+.tw-editor--focus .tw-editor__tabs,
+.tw-editor--focus .tw-editor__ribbon,
+.tw-editor--focus .tw-editor__rulers,
+.tw-editor--focus .tw-editor__vertical-ruler,
+.tw-editor--focus .tw-editor__status,
+.tw-editor--focus .tw-editor__side-pane {
+  display: none !important;
+}
+
+.tw-editor--reading .tw-editor__workspace {
+  background: #f7f3ea;
+}
+
+.tw-editor--reading .tw-editor__page {
+  box-shadow: none;
+  background: #fffdf8;
+}
+
+.tw-editor--focus .tw-editor__workspace {
+  background: #1f2329;
+}
+
+.tw-editor__mode-exit {
+  position: absolute;
+  z-index: 15;
+  top: 8px;
+  right: 14px;
+  padding: 5px 12px;
+  border: 1px solid #c8cfd8;
+  border-radius: 14px;
+  color: #21456d;
+  background: #fffffff0;
+  box-shadow: 0 2px 8px #17203330;
+  font-size: 12px;
+}
+
+/* Linhas de grade. */
+.tw-editor--gridlines .tw-editor__document {
+  background-image:
+    linear-gradient(to bottom, #c9d6e6 1px, transparent 1px),
+    linear-gradient(to right, #c9d6e6 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* Inserir / Tabela / Arquivo / Interação (ui/chrome/word_editor_*_tools). */
+.tw-editor__popup,
+.tw-editor__menu-popup,
+.tw-editor__context-menu {
+  position: absolute;
+  z-index: 40;
+  min-width: 180px;
+  padding: 6px;
+  border: 1px solid #c8cfd8;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 6px 20px #17203340;
+  font-size: 13px;
+  color: #1f2933;
+}
+
+.tw-editor__popup-item,
+.tw-editor__context-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tw-editor__popup-item:hover,
+.tw-editor__popup-item:focus,
+.tw-editor__context-item:hover:not([disabled]),
+.tw-editor__context-item:focus {
+  outline: none;
+  background: #e8f0fb;
+}
+
+.tw-editor__context-item[disabled] {
+  color: #9aa3ad;
+  cursor: default;
+}
+
+.tw-editor__context-item kbd {
+  color: #6b7480;
+  font: inherit;
+  font-size: 11px;
+}
+
+.tw-editor__context-separator {
+  height: 1px;
+  margin: 4px 2px;
+  background: #e3e6ea;
+}
+
+.tw-editor__table-picker-label {
+  margin: 2px 2px 6px;
+  font-weight: 600;
+}
+
+.tw-editor__table-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(10, 16px);
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.tw-editor__table-picker-cell {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid #b9c2cc;
+  background: #fff;
+  cursor: pointer;
+}
+
+.tw-editor__table-picker-cell--on {
+  border-color: #d47500;
+  background: #fde7c8;
+}
+
+.tw-editor__symbol-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 30px);
+  gap: 2px;
+  margin-bottom: 6px;
+}
+
+.tw-editor__symbol-grid--large {
+  grid-template-columns: repeat(12, 30px);
+  max-height: 220px;
+  overflow: auto;
+}
+
+.tw-editor__symbol {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid #e3e6ea;
+  border-radius: 3px;
+  background: #fff;
+  font: 16px/1 "Segoe UI Symbol", "Noto Sans Symbols", serif;
+  cursor: pointer;
+}
+
+.tw-editor__symbol:hover,
+.tw-editor__symbol:focus {
+  border-color: #2b579a;
+  background: #e8f0fb;
+}
+
+.tw-editor__symbol-dialog {
+  width: min(470px, 94vw);
+}
+
+.tw-editor__special-list {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid #e3e6ea;
+}
+
+.tw-editor__special-item {
+  display: grid;
+  grid-template-columns: 30px 1fr auto;
+  gap: 8px;
+}
+
+.tw-editor__special-item small {
+  color: #6b7480;
+}
+
+.tw-editor__special-char {
+  text-align: center;
+  font-size: 15px;
+}
+
+.tw-editor__dialog .tw-editor__dialog-list {
+  width: 100%;
+  min-height: 120px;
+}
+
+.tw-editor__dialog-subheading {
+  display: block;
+  margin: 6px 0 4px;
+  font-size: 12px;
+}
+
+.tw-editor__link-dialog {
+  width: min(480px, 94vw);
+}
+
+.tw-editor__table-style-gallery {
+  display: flex;
+  gap: 4px;
+}
+
+.tw-editor__table-style.tw-editor__command {
+  padding: 3px;
+}
+
+.tw-editor__table-style-preview {
+  display: grid;
+  grid-template-columns: repeat(3, 12px);
+  grid-auto-rows: 7px;
+  gap: 0;
+}
+
+.tw-editor__table-style.tw-editor__command [data-tw-icon] {
+  display: none;
+}
+
+.tw-editor__ribbon-select,
+.tw-editor__ribbon-number {
+  height: 24px;
+  border: 1px solid #c8cfd8;
+  border-radius: 3px;
+  background: #fff;
+  font: inherit;
+  font-size: 12px;
+}
+
+.tw-editor__ribbon-number {
+  width: 64px;
+  padding: 0 4px;
+}
+
+.tw-editor__ribbon-label {
+  min-width: 46px;
+  font-size: 12px;
+  color: #3c4650;
+}
+
+.tw-editor__cell-align .tw-editor__command {
+  min-width: 24px;
+}
+
+.tw-editor__recovery {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px auto;
+  padding: 8px 12px;
+  max-width: 760px;
+  border: 1px solid #e6c36a;
+  border-radius: 6px;
+  background: #fff7dc;
+  font-size: 13px;
+}
+
+.tw-editor__recovery span {
+  flex: 1;
+}
+
+.tw-editor__print-frame {
+  position: fixed;
+  width: 0;
+  height: 0;
+  border: 0;
+  visibility: hidden;
+}
+
+.tw-editor__properties-stats {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #3c4650;
+}
+
+.tw-editor__properties-stats dd {
+  margin: 0;
+}
+
+.tw-editor--printing .tw-editor__titlebar,
+.tw-editor--printing .tw-editor__tabs,
+.tw-editor--printing .tw-editor__ribbon,
+.tw-editor--printing .tw-editor__rulers,
+.tw-editor--printing .tw-editor__vertical-ruler,
+.tw-editor--printing .tw-editor__status,
+.tw-editor--printing .tw-editor__side-pane,
+.tw-editor--printing .tw-editor__recovery,
+.tw-editor--printing .tw-editor__context-menu {
+  display: none !important;
+}
+
+.tw-editor--printing .tw-editor__workspace {
+  overflow: visible;
+  padding: 0;
+  background: none;
+}
+
+.tw-editor--printing .tw-editor__page {
+  margin: 0;
+  box-shadow: none;
+  break-after: page;
+}
+
+/* Page / section features: contextual header & footer design tab, page
+   color, option checkboxes and menu headings. */
+.tw-editor__tab--contextual-header-footer {
+  color: #1f4e79;
+  background: #eaf2fb;
+}
+
+.tw-editor--in-header-footer .tw-editor__tab--contextual-header-footer {
+  display: block;
+}
+
+.tw-editor__ribbon-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 8px 2px 0;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.tw-editor__ribbon-option input[type='number'] {
+  width: 64px;
+}
+
+.tw-editor__popup-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #5a6270;
+}
+
+.tw-editor__columns-table {
+  display: grid;
+  gap: 4px;
+  max-height: 240px;
+  overflow: auto;
+}
+
+.tw-editor--page-color {
+  --tw-paper: var(--tw-page-color, #fff);
+}
+
+.tw-editor--page-color .tw-editor__page-header,
+.tw-editor--page-color .tw-editor__page-footer {
+  background-color: var(--tw-page-color, #fff) !important;
+}
+
+/* ── Paragraph tools, styles gallery and paragraph dialogs ──────────────
+   (ui/chrome/word_editor_paragraph_tools.dart, word_editor_paragraph_dialog.dart,
+   ui/ribbon/word_editor_styles_gallery.dart) */
+
+.tw-editor__styles {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.tw-editor__style-gallery--named {
+  flex: 0 1 auto;
+}
+
+.tw-editor__style--named strong {
+  font-family: inherit;
+}
+
+.tw-editor__command--menu::after {
+  content: "";
+  display: inline-block;
+  margin-left: 2px;
+  border-top: 4px solid #666;
+  border-right: 3px solid transparent;
+  border-left: 3px solid transparent;
+  vertical-align: middle;
+}
+
+.tw-editor__icon--text {
+  font-family: inherit;
+  font-weight: 600;
+}
+
+.tw-editor__para-menu {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  min-width: 220px;
+  max-height: 70vh;
+  flex-direction: column;
+  padding: 4px 0;
+  overflow: auto;
+  border: 1px solid #c8ccd2;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+}
+
+.tw-editor__para-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px 5px 6px;
+  border: 0;
+  color: #262626;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tw-editor__para-menu-item:hover:not(:disabled),
+.tw-editor__para-menu-item:focus-visible {
+  background: #e8f1fb;
+}
+
+.tw-editor__para-menu-item:disabled {
+  color: #9aa0a6;
+  cursor: default;
+}
+
+.tw-editor__para-menu-check {
+  width: 14px;
+  color: var(--tw-accent, #2b579a);
+  text-align: center;
+}
+
+.tw-editor__para-menu-separator {
+  height: 1px;
+  margin: 4px 0;
+  background: #e1e4e8;
+}
+
+.tw-editor__para-menu-swatch {
+  width: 14px;
+  height: 14px;
+  border: 1px solid #b8bdc4;
+}
+
+.tw-editor__multilevel-sample {
+  display: flex;
+  min-width: 62px;
+  flex-direction: column;
+  padding: 2px 4px;
+  border: 1px solid #d4d9de;
+  font-size: 10px;
+  line-height: 12px;
+}
+
+.tw-editor__multilevel-sample span:nth-child(2) {
+  padding-left: 8px;
+}
+
+.tw-editor__multilevel-sample span:nth-child(3) {
+  padding-left: 16px;
+}
+
+.tw-editor--format-painter .tw-editor__document,
+.tw-editor--format-painter .tw-editor__document * {
+  cursor: copy;
+}
+
+.tw-editor__dialog.tw-editor__paragraph-dialog,
+.tw-editor__dialog.tw-editor__style-dialog {
+  width: min(560px, calc(100vw - 32px));
+}
+
+.tw-editor__para-fieldset {
+  margin: 0 0 10px;
+  padding: 6px 10px 8px;
+  border: 1px solid #dfe3e8;
+}
+
+.tw-editor__para-fieldset legend {
+  padding: 0 4px;
+  color: #444;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.tw-editor__para-preview {
+  height: 110px;
+  padding: 8px 12px;
+  overflow: hidden;
+  border: 1px solid #dfe3e8;
+  background: #fff;
+  font-size: 7px;
+  line-height: 1.2;
+}
+
+.tw-editor__para-preview p {
+  margin: 0 0 4px;
+}
+
+.tw-editor__para-preview-ghost {
+  color: #b0b5bb;
+}
+
+.tw-editor__para-preview-sample {
+  color: #202124;
+}
+
+.tw-editor__style-dialog-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 6px;
+}

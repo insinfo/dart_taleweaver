@@ -6,6 +6,8 @@ import '../state/block_position.dart';
 import '../state/attrs.dart';
 import '../state/find_matches.dart';
 import '../state/inline_content.dart';
+import '../state/list_defs.dart';
+import '../state/named_styles.dart';
 import '../state/drawing.dart';
 import '../state/state.dart';
 import '../styles/tab_stops.dart';
@@ -715,4 +717,125 @@ class RejectSuggestionGroupAction extends EditorAction {
 /// Insert a soft line break (`hard-break` embed) at the caret.
 class InsertLineBreakAction extends EditorAction {
   const InsertLineBreakAction();
+}
+
+/// Dart-only host seam: apply a pure document [operation] (one of the
+/// `state/ops` functions, or a composition of them) as ONE undoable command.
+///
+/// The reducer runs [operation] against the current document inside a single
+/// history capture. When the operation leaves the document unchanged (returns
+/// the same [State]) the action is a no-op. [selectionAfter] may place the
+/// caret in the new document; it defaults to the current selection, rebased
+/// to the first leaf when its block no longer exists.
+class ApplyOperationAction extends EditorAction {
+  final OperationResult Function(State state) operation;
+  final Selection? Function(State next)? selectionAfter;
+  const ApplyOperationAction(this.operation, {this.selectionAfter});
+}
+
+/// Word's superscript / subscript toggle (`x²` / `x₂`, Ctrl+Shift+= /
+/// Ctrl+=): [value] is `'super'` or `'sub'`. Turns the script ON for the
+/// selection (or the typing attrs at a caret) unless all of it already has
+/// [value], in which case it is removed. One `verticalAlign` key, so the two
+/// are mutually exclusive.
+class ToggleVerticalAlignAction extends EditorAction {
+  final String value;
+  const ToggleVerticalAlignAction(this.value);
+}
+
+/// Applies several character attrs at once (the Fonte dialog, paste
+/// formatting): merged over the selection's runs (`null` removes a key), or
+/// recorded as the typing attrs at a collapsed caret — one undo step.
+class SetCharacterFormatAction extends EditorAction {
+  final ReadonlyAttrs attrs;
+  const SetCharacterFormatAction(this.attrs);
+}
+
+/// Word's "Maiúsculas e minúsculas" (Aa / Shift+F3): rewrites the selected
+/// text's case as a document edit (run formatting is kept). A collapsed
+/// caret targets the word around it. [mode] is one of `'sentence'`,
+/// `'lower'`, `'upper'`, `'title'`, `'toggle'` or `'cycle'` (Shift+F3:
+/// UPPER → lower → Title → UPPER).
+class ChangeCaseAction extends EditorAction {
+  final String mode;
+  const ChangeCaseAction(this.mode);
+}
+
+// ── Paragraph formatting, named styles and multilevel lists (DART) ───────
+// Reduced by `paragraph_style_reducer.dart`.
+
+/// Merges paragraph-level attrs into every text block of the selection
+/// (`null` removes a key): the Parágrafo dialog, the spacing / keep / border
+/// / shading commands and Ctrl+Q (all [paragraphFormatKeys] → `null`).
+class SetParagraphAttrsAction extends EditorAction {
+  final ReadonlyAttrs attrs;
+  const SetParagraphAttrsAction(this.attrs);
+}
+
+/// Word's hanging-indent shortcut (Ctrl+T / Ctrl+Shift+T): moves the left
+/// indent one default tab stop while the first line stays where it is.
+class AdjustHangingIndentAction extends EditorAction {
+  final bool increase;
+  const AdjustHangingIndentAction({this.increase = true});
+}
+
+/// Applies the named style [styleId]: a paragraph style restyles every
+/// text block of the selection (heading styles retype to `heading`, others
+/// to a styled `paragraph`/`list-item`, clearing direct paragraph
+/// formatting); a character style marks the selected runs (`charStyle`).
+class ApplyNamedStyleAction extends EditorAction {
+  final String styleId;
+  const ApplyNamedStyleAction(this.styleId);
+}
+
+/// Creates or modifies [style] in the document's style table (Modificar /
+/// Criar estilo). With [applyToSelection] the style is also applied.
+class DefineNamedStyleAction extends EditorAction {
+  final NamedStyle style;
+  final bool applyToSelection;
+  const DefineNamedStyleAction(this.style, {this.applyToSelection = false});
+}
+
+/// "Atualizar estilo para corresponder à seleção": redefines [styleId] from
+/// the formatting at the selection start and drops that formatting from the
+/// selected paragraphs' direct attrs (they now inherit it).
+class UpdateNamedStyleFromSelectionAction extends EditorAction {
+  final String styleId;
+  const UpdateNamedStyleFromSelectionAction(this.styleId);
+}
+
+/// Turns the selected paragraphs into a multilevel list with [levels]
+/// (Lista de vários níveis gallery). Selected list items keep their level
+/// and get the new definition.
+class ApplyMultilevelListAction extends EditorAction {
+  final List<ListLevelConfig> levels;
+  const ApplyMultilevelListAction(this.levels);
+}
+
+/// "Definir novo formato de número": replaces level [level] of the focus
+/// list's definition with [config].
+class SetListLevelFormatAction extends EditorAction {
+  final int level;
+  final ListLevelConfig config;
+  const SetListLevelFormatAction(this.level, this.config);
+}
+
+/// "Continuar numeração": the focus list continues the previous list of the
+/// same kind (its items join that list and resume its counters).
+class ContinueNumberingAction extends EditorAction {
+  const ContinueNumberingAction();
+}
+
+/// "Reiniciar em [start]": the focus list item starts a new numbering run.
+class RestartNumberingAction extends EditorAction {
+  final int start;
+  const RestartNumberingAction([this.start = 1]);
+}
+
+/// Base of the Word page/section layout commands declared in
+/// `page_layout_actions.dart` (header/footer variants, page numbering,
+/// section break types, column breaks, endnotes …), reduced by
+/// `reducePageLayoutAction`.
+abstract class PageLayoutAction extends EditorAction {
+  const PageLayoutAction();
 }

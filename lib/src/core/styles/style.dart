@@ -283,7 +283,11 @@ enum Clear {
 enum BreakBefore {
   auto,
   page,
-  avoid;
+  avoid,
+
+  /// Word column break (`<w:br w:type="column"/>`): the next column of a
+  /// multi-column section, the next page in a single-column one.
+  column;
 
   String get value {
     switch (this) {
@@ -293,6 +297,8 @@ enum BreakBefore {
         return 'page';
       case BreakBefore.avoid:
         return 'avoid';
+      case BreakBefore.column:
+        return 'column';
     }
   }
 }

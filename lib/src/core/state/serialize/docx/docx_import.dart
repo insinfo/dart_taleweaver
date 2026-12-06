@@ -17,14 +17,27 @@ import '../../build_state_from_blocks.dart';
 import '../../comments.dart';
 import '../../inline_content.dart';
 import '../../list_defs.dart';
+import '../../named_styles.dart';
 import '../../ops/insert_cross_reference.dart' show crossReferenceEmbedType;
 import '../../ops/insert_footnote.dart' show footnoteAnchorEmbedType;
 import '../../ops/insert_tab.dart' show tabEmbedType;
 import '../../page_field.dart';
+import '../../section_layout.dart'
+    show
+        allTemplateAttrKeys,
+        templateAttrKey,
+        templateVariantDefault,
+        templateVariantEven,
+        templateVariantFirst;
+import '../../../footnotes/endnotes.dart'
+    show endnoteNoteKind, endnotePlacementSection;
 import '../../state.dart';
 import '../../suggestions.dart';
+import '../../document_properties.dart' show documentPropertiesAttr;
 import 'docx_common.dart';
+import 'docx_paragraph_format.dart';
 import 'docx_report.dart';
+import 'docx_table_format.dart';
 import 'docx_xml.dart';
 import 'docx_zip.dart';
 
@@ -217,6 +230,10 @@ class _DocxImporter {
   XmlElement? _defaultRPr;
   XmlElement? _defaultPPr;
   String? _defaultParagraphStyle;
+  // Named styles kept as styles (`state/named_styles.dart`), and the ids
+  // that stay flattened into direct formatting.
+  final Map<String, NamedStyle> namedStyles = {};
+  final Set<String> _flattenedStyles = {};
   String? _minorFont;
   String? _majorFont;
 
@@ -232,6 +249,8 @@ class _DocxImporter {
   // Notes, comments, suggestions.
   final Map<String, XmlElement> _footnotes = {};
   String? _footnotesPart;
+  final Map<String, XmlElement> _endnotes = {};
+  String? _endnotesPart;
   final List<_Node> embedRoots = [];
   final List<_Node> templateRoots = [];
   final Map<String, String> _templateByPart = {};
@@ -308,15 +327,11 @@ class _DocxImporter {
     _loadStyles(main);
     _loadNumbering(main);
     _loadFootnotes(main);
+    _loadEndnotes(main);
     _loadComments(main);
     for (final rel in _rels(main).values) {
       if (rel.external) continue;
       switch (rel.type) {
-        case 'endnotes':
-          if (_hasRealNotes(rel.target, 'endnote')) {
-            unsupportedParts.add(rel.target);
-            features.add('endnotes');
-          }
         case 'glossaryDocument':
           unsupportedParts.add(rel.target);
       }
@@ -335,22 +350,50 @@ class _DocxImporter {
     sections.add((blocks: current, sectPr: body.wc('sectPr')));
 
     final rootAttrs = <String, dynamic>{};
+    try {
+      final coreXml = _xml(corePropertiesPart);
+      if (coreXml != null) {
+        final properties = docxCorePropertiesFrom(coreXml).toJson();
+        if (properties.isNotEmpty) {
+          rootAttrs[documentPropertiesAttr] = properties;
+        }
+      }
+    } on FormatException {
+      // Metadata only: a malformed core part never blocks the document.
+    }
     final finalSectPr = sections.last.sectPr;
     rootAttrs.addAll(_footnotePolicy(main, finalSectPr));
+    rootAttrs.addAll(_endnotePolicy(main, finalSectPr));
+    final settingsPart = _partOfType(main, 'settings');
+    final settings = settingsPart == null ? null : _xml(settingsPart);
+    if (settings != null && _on(settings.wc('evenAndOddHeaders'))) {
+      rootAttrs['evenAndOddHeaders'] = true;
+    }
+    final background = document.wc('background')?.w('color');
+    if (background != null &&
+        RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(background)) {
+      rootAttrs['pageColor'] = '#${background.toLowerCase()}';
+    }
 
     final sectionAttrs = <Map<String, dynamic>>[];
-    String? header;
-    String? footer;
+    final inherited = <String, String?>{};
     for (final section in sections) {
       final attrs = _sectionAttrs(section.sectPr, story);
-      // Word inherits a missing reference from the previous section; an
-      // empty part ('' here) stops that inheritance.
-      header = attrs['headerBlockId'] as String? ?? header;
-      footer = attrs['footerBlockId'] as String? ?? footer;
-      attrs.remove('headerBlockId');
-      attrs.remove('footerBlockId');
-      if (header != null && header.isNotEmpty) attrs['headerBlockId'] = header;
-      if (footer != null && footer.isNotEmpty) attrs['footerBlockId'] = footer;
+      // Word inherits a missing reference from the previous section, like
+      // the model's "linked to previous" (attribute absent); an empty part
+      // ('' here) stops that inheritance and is kept as '' when there is
+      // something to stop.
+      for (final key in allTemplateAttrKeys) {
+        final own = attrs.remove(key) as String?;
+        if (own == null) continue;
+        final previous = inherited[key];
+        inherited[key] = own;
+        if (own.isNotEmpty) {
+          attrs[key] = own;
+        } else if (previous != null && previous.isNotEmpty) {
+          attrs[key] = '';
+        }
+      }
       sectionAttrs.add(attrs);
     }
 
@@ -413,6 +456,7 @@ class _DocxImporter {
       comments: comments,
       suggestions: _suggestions.values.toList(),
     ));
+    if (namedStyles.isNotEmpty) replaceNamedStylesInTx(state.doc, namedStyles);
     return DocxImportResultData(
       state,
       DocxImportReport(
@@ -433,15 +477,6 @@ class _DocxImporter {
       nodes.isEmpty ? [_emptyParagraph()] : nodes;
 
   _Node _emptyParagraph() => _Node.leaf(_id(), 'paragraph', {}, []);
-
-  bool _hasRealNotes(String part, String name) {
-    final root = _xml(part);
-    if (root == null) return false;
-    return root.childrenNamed(nsW, name).any((n) {
-      final type = n.w('type');
-      return type == null || type == 'normal';
-    });
-  }
 
   // -- flatten --------------------------------------------------------------
 
@@ -558,6 +593,113 @@ class _DocxImporter {
       current = style.basedOn;
     }
     return out;
+  }
+
+  /// The part of [chain] (root first) up to and including the default
+  /// paragraph style — what stays flattened under a named style.
+  List<_Style> _baseChain(List<_Style> chain) {
+    final i = chain.indexWhere((s) => s.id == _defaultParagraphStyle);
+    return i < 0 ? const [] : chain.sublist(0, i + 1);
+  }
+
+  static const Set<String> _internalCharacterStyles = {
+    'DefaultParagraphFont',
+    'FootnoteReference',
+    'EndnoteReference',
+    'CommentReference',
+    'Hyperlink',
+    'FollowedHyperlink',
+    'PageNumber',
+    'LineNumber',
+  };
+
+  bool _modelableStyle(_Style style) {
+    if (style.id == docxHelperStyleId) return false;
+    if (style.type == 'character') {
+      return !_internalCharacterStyles.contains(style.id);
+    }
+    if (style.type != 'paragraph' || style.id == _defaultParagraphStyle) {
+      return false;
+    }
+    final chain = _chain(style.id);
+    if (_headingLevelOf(chain) != null) return false;
+    return !chain.any((s) => s.pPr?.wc('numPr') != null);
+  }
+
+  static const List<String> _styleParagraphKeys = [
+    'textAlign',
+    'marginInlineStart',
+    'marginInlineEnd',
+    'textIndent',
+    'marginBlockStart',
+    'marginBlockEnd',
+    'lineHeight',
+    'breakBefore',
+    'keepWithNext',
+    'keepLinesTogether',
+    'widowControl',
+    'paragraphBorders',
+    'paragraphShading',
+  ];
+
+  /// Registers style [id] in [namedStyles] (with its `basedOn` ancestors that
+  /// qualify) and returns it, or `null` when the style stays flattened into
+  /// direct formatting (the default paragraph style, headings, list styles,
+  /// Word-internal character styles, unknown ids).
+  String? _namedStyle(String? id) {
+    if (id == null) return null;
+    if (namedStyles.containsKey(id)) return id;
+    if (_flattenedStyles.contains(id)) return null;
+    final style = _styles[id];
+    if (style == null || !_modelableStyle(style)) {
+      _flattenedStyles.add(id);
+      return null;
+    }
+    _flattenedStyles.add(id); // cycle guard while the parent resolves
+    final parentStyle = _styles[style.basedOn];
+    final parent = parentStyle != null && parentStyle.type == style.type
+        ? _namedStyle(style.basedOn)
+        : null;
+    _flattenedStyles.remove(id);
+    // The chain segment this style owns: itself and the ancestors that are
+    // neither a registered parent nor the flattened default style.
+    final segment = <_Style>[];
+    for (final s in _chain(id).reversed) {
+      if (s.id == parent ||
+          s.id == _defaultParagraphStyle ||
+          s.id == 'DefaultParagraphFont') {
+        break;
+      }
+      segment.insert(0, s);
+    }
+    final paragraph = <String, dynamic>{};
+    final run = <String, dynamic>{};
+    for (final s in segment) {
+      if (style.type == 'paragraph') {
+        final props = _paraProps(s.pPr);
+        for (final key in _styleParagraphKeys) {
+          if (props.containsKey(key)) paragraph[key] = props[key];
+        }
+      }
+      run.addAll(_runProps(s.rPr, <String>{}));
+    }
+    paragraph.removeWhere((_, v) => v == null);
+    run.removeWhere((k, v) => v == null || k == 'lang');
+    final builtin = builtinNamedStyle(id);
+    namedStyles[id] = NamedStyle(
+      id: id,
+      name: builtin?.name ?? style.name,
+      type: style.type == 'character'
+          ? NamedStyleType.character
+          : NamedStyleType.paragraph,
+      basedOn: parent,
+      next: builtin?.next,
+      paragraphAttrs: paragraph,
+      runAttrs: run,
+      builtin: builtin != null,
+      quickStyle: builtin?.quickStyle ?? true,
+    );
+    return id;
   }
 
   int? _headingLevelOf(List<_Style> chain) {
@@ -754,14 +896,48 @@ class _DocxImporter {
     }
   }
 
-  EmbedItem? _footnoteAnchor(XmlElement reference, Map<String, dynamic> attrs) {
+  void _loadEndnotes(String main) {
+    final part = _partOfType(main, 'endnotes');
+    if (part == null) return;
+    final root = _xml(part);
+    if (root == null) return;
+    _endnotesPart = part;
+    for (final note in root.childrenNamed(nsW, 'endnote')) {
+      final type = note.w('type');
+      if (type != null && type != 'normal') continue;
+      final id = note.w('id');
+      if (id != null) _endnotes[id] = note;
+    }
+  }
+
+  /// Root attrs from `w:endnotePr` (section, then settings).
+  Map<String, dynamic> _endnotePolicy(String main, XmlElement? sectPr) {
+    final settingsPart = _partOfType(main, 'settings');
+    final settingsPr =
+        settingsPart == null ? null : _xml(settingsPart)?.wc('endnotePr');
+    final pr = sectPr?.wc('endnotePr') ?? settingsPr;
+    final out = <String, dynamic>{};
+    final fmt = (pr?.wc('numFmt') ?? settingsPr?.wc('numFmt'))?.val;
+    final format = numFmtToCounterStyle(fmt);
+    if (format != null && format != 'lower-roman') {
+      out['endnoteNumberingFormat'] = format;
+    }
+    final pos = (pr?.wc('pos') ?? settingsPr?.wc('pos'))?.val;
+    if (pos == 'sectEnd') out['endnotePlacement'] = endnotePlacementSection;
+    return out;
+  }
+
+  EmbedItem? _footnoteAnchor(XmlElement reference, Map<String, dynamic> attrs,
+      {bool endnote = false}) {
     final id = reference.w('id');
-    final note = id == null ? null : _footnotes.remove(id);
+    final note =
+        id == null ? null : (endnote ? _endnotes : _footnotes).remove(id);
     if (note == null) return null;
     if (_on(_attrToggle(reference.w('customMarkFollows')))) {
       features.add('custom-footnote-mark');
     }
-    final story = _Story(_footnotesPart!, _rels(_footnotesPart!));
+    final notesPart = endnote ? _endnotesPart! : _footnotesPart!;
+    final story = _Story(notesPart, _rels(notesPart));
     final children = <_Node>[];
     _blocks(note, story, children.add, null, false);
     _flushPending(story, children.add);
@@ -783,8 +959,14 @@ class _DocxImporter {
     embedRoots.add(body);
     return EmbedItem(
       embedType: footnoteAnchorEmbedType,
-      attrs: attrs,
-      properties: {'contentBlockId': body.id.value},
+      // The reference style's superscript is the anchor's own look.
+      attrs: attrs['verticalAlign'] == 'super'
+          ? ({...attrs}..remove('verticalAlign'))
+          : attrs,
+      properties: {
+        'contentBlockId': body.id.value,
+        if (endnote) 'noteKind': endnoteNoteKind,
+      },
     );
   }
 
@@ -957,6 +1139,15 @@ class _DocxImporter {
         'inlineStart': left,
       };
     }
+    // Header/footer distances; Word's default 0.5in (720) stays implicit.
+    final headerTwips = _int(margin?.w('header'));
+    final footerTwips = _int(margin?.w('footer'));
+    if (headerTwips != null && headerTwips >= 0 && headerTwips != 720) {
+      attrs['headerDistance'] = measureToPt(margin!.w('header'));
+    }
+    if (footerTwips != null && footerTwips >= 0 && footerTwips != 720) {
+      attrs['footerDistance'] = measureToPt(margin!.w('footer'));
+    }
     final cols = sectPr.wc('cols');
     final count = _int(cols?.w('num'));
     if (count != null && count > 1) {
@@ -971,38 +1162,83 @@ class _DocxImporter {
         };
       }
       if (cols.w('equalWidth') == '0' || cols.w('equalWidth') == 'false') {
-        features.add('unequal-columns');
+        final widths = <double>[];
+        final spacings = <double>[];
+        final colEls = cols.childrenNamed(nsW, 'col').toList();
+        for (var k = 0; k < colEls.length; k++) {
+          final w = measureToPt(colEls[k].w('w'));
+          if (w == null || w <= 0) break;
+          widths.add(w);
+          if (k < colEls.length - 1) {
+            spacings.add(measureToPt(colEls[k].w('space')) ?? 0);
+          }
+        }
+        if (widths.length == count) {
+          attrs['columnWidths'] = widths;
+          attrs['columnSpacings'] = spacings;
+        } else {
+          features.add('unequal-columns');
+        }
       }
     }
     final type = sectPr.wc('type')?.val;
-    if (type != null && type != 'nextPage') features.add('section-break-type');
-    if (sectPr.wc('lnNumType') != null) features.add('line-numbering');
+    final breakType = switch (type) {
+      'continuous' => 'continuous',
+      'evenPage' => 'even-page',
+      'oddPage' => 'odd-page',
+      _ => null,
+    };
+    if (breakType != null) attrs['sectionBreakType'] = breakType;
+    if (type == 'nextColumn') features.add('section-break-type');
+    final lnNum = sectPr.wc('lnNumType');
+    if (lnNum != null) {
+      final countBy = _int(lnNum.w('countBy')) ?? 1;
+      if (countBy > 0) {
+        attrs['lineNumbering'] = {
+          'mode': switch (lnNum.w('restart')) {
+            'continuous' => 'continuous',
+            'newSection' => 'restart-section',
+            _ => 'restart-page',
+          },
+          'countBy': countBy,
+          'start': (_int(lnNum.w('start')) ?? 0) + 1,
+          'distance': measureToPt(lnNum.w('distance')) ?? 18.0,
+        };
+      }
+    }
     final pgNum = sectPr.wc('pgNumType');
-    if (pgNum != null && (pgNum.w('fmt') != null || pgNum.w('start') != null)) {
-      features.add('page-number-format');
+    if (pgNum != null) {
+      final fmt = pgNum.w('fmt');
+      final mapped = numFmtToCounterStyle(fmt);
+      if (mapped != null && mapped != 'decimal') {
+        attrs['pageNumberFormat'] = mapped;
+      } else if (fmt != null && mapped == null) {
+        features.add('page-number-format');
+      }
+      final start = _int(pgNum.w('start'));
+      if (start != null && start >= 0) attrs['pageNumberStart'] = start;
     }
     if (sectPr.wc('sectPrChange') != null) {
       features.add('tracked-section-change');
     }
     final titlePage = _on(sectPr.wc('titlePg'));
+    if (titlePage) attrs['titlePage'] = true;
     for (final kind in const ['header', 'footer']) {
       for (final ref in sectPr.childrenNamed(nsW, '${kind}Reference')) {
         final refType = ref.w('type') ?? 'default';
         final rId = ref.attr('id', nsR);
-        if (refType == 'first') {
-          if (titlePage) features.add('first-page-header');
-          continue;
-        }
-        if (refType == 'even') {
-          features.add('even-page-header');
-          continue;
-        }
         if (rId == null) continue;
         final rel = story.rels[rId];
         if (rel == null || rel.external) continue;
         final template =
             _template(rel.target, kind == 'header' ? 'hdr' : 'ftr');
-        if (template != null) attrs['${kind}BlockId'] = template;
+        if (template == null) continue;
+        final variant = switch (refType) {
+          'first' => templateVariantFirst,
+          'even' => templateVariantEven,
+          _ => templateVariantDefault,
+        };
+        attrs[templateAttrKey(kind, variant)] = template;
       }
     }
     return attrs;
@@ -1197,15 +1433,11 @@ class _DocxImporter {
           previous = null;
           continue;
         }
-        final fill = tcPr?.wc('shd')?.w('fill');
-        if (fill != null && fill != 'auto' && fill.toUpperCase() != 'FFFFFF') {
-          features.add('cell-shading');
-        }
         final children = <_Node>[];
         final cellStory = _Story(story.part, story.rels);
         _blocks(tc, cellStory, children.add, null, main);
         _flushPending(cellStory, children.add);
-        final attrs = <String, dynamic>{};
+        final attrs = <String, dynamic>{...docxCellAttrsFromTcPr(tcPr)};
         if (span > 1) attrs['colSpan'] = span;
         final cell =
             _Node.container(_id(), 'table-cell', attrs, _nonEmpty(children));
@@ -1218,7 +1450,8 @@ class _DocxImporter {
         column += span;
       }
       if (column > maxColumns) maxColumns = column;
-      rows.add(_Node.container(_id(), 'table-row', {}, cells));
+      rows.add(_Node.container(
+          _id(), 'table-row', {...docxRowAttrsFromTrPr(trPr)}, cells));
     }
     final columns = grid.isNotEmpty ? grid.length : maxColumns;
     final attrs = <String, dynamic>{};
@@ -1282,12 +1515,13 @@ class _DocxImporter {
         if (rule == 'auto') {
           out['lineHeight'] = (line / 240 * 1000).roundToDouble() / 1000;
         } else {
-          out['\$exactLine'] = true;
+          out['lineHeight'] = docxLineHeightRuleFrom(line, rule);
         }
       }
     }
     final pageBreak = pPr.wc('pageBreakBefore');
     if (pageBreak != null) out['breakBefore'] = _on(pageBreak) ? 'page' : null;
+    out.addAll(docxKeepPropsFrom(pPr));
     final numPr = pPr.wc('numPr');
     if (numPr != null) {
       final numId = numPr.wc('numId')?.val;
@@ -1305,11 +1539,10 @@ class _DocxImporter {
       if (others.any((e) => e.val != 'none' && e.val != 'nil')) {
         out['\$border'] = true;
       }
+      out['paragraphBorders'] = docxParagraphBordersFrom(border);
     }
-    final shd = pPr.wc('shd')?.w('fill');
-    if (shd != null && shd != 'auto' && shd.toUpperCase() != 'FFFFFF') {
-      out['\$shading'] = true;
-    }
+    final shd = pPr.wc('shd');
+    if (shd != null) out['paragraphShading'] = docxParagraphShadingFrom(shd);
     if (pPr.wc('framePr') != null) out['\$frame'] = true;
     return out;
   }
@@ -1365,16 +1598,17 @@ class _DocxImporter {
         case 'caps':
           out['textTransform'] = _on(child) ? 'uppercase' : null;
         case 'smallCaps':
-          if (_on(child)) notes.add('small-caps');
+          out['smallCaps'] = _on(child) ? true : null;
         case 'vanish':
-          if (_on(child)) notes.add('hidden-text');
+          out['hidden'] = _on(child) ? true : null;
         case 'outline' || 'emboss' || 'imprint' || 'shadow':
           if (_on(child)) notes.add('text-effects');
         case 'vertAlign':
-          final v = child.val;
-          if (v == 'superscript' || v == 'subscript') {
-            notes.add('superscript-subscript');
-          }
+          out['verticalAlign'] = switch (child.val) {
+            'superscript' => 'super',
+            'subscript' => 'sub',
+            _ => null,
+          };
         case 'color':
           final color = hexToCss(child.val);
           out['color'] = color;
@@ -1427,6 +1661,11 @@ class _DocxImporter {
     final styleId = pPr?.wc('pStyle')?.val ?? _defaultParagraphStyle;
     final chain = _chain(styleId);
     final helper = styleId == docxHelperStyleId;
+    // A plain paragraph style kept as a named style: its own formatting is
+    // resolved at render time, so only the chain up to the default paragraph
+    // style is flattened into direct attrs.
+    final named = pPr?.wc('numPr') == null ? _namedStyle(styleId) : null;
+    final flatChain = named == null ? chain : _baseChain(chain);
 
     // Paragraph properties: defaults → style chain → direct.
     final styled = <String, Object?>{};
@@ -1434,7 +1673,9 @@ class _DocxImporter {
     final tabs = <double, Map<String, dynamic>>{};
     _mergeTabs(tabs, _defaultPPr);
     for (final style in chain) {
-      styled.addAll(_paraProps(style.pPr));
+      if (identical(flatChain, chain) || flatChain.contains(style)) {
+        styled.addAll(_paraProps(style.pPr));
+      }
       _mergeTabs(tabs, style.pPr);
     }
     final direct = _paraProps(pPr);
@@ -1444,10 +1685,6 @@ class _DocxImporter {
     final numId = (direct['\$numId'] ?? styled['\$numId']) as String?;
     final ilvl = (direct['\$ilvl'] ?? styled['\$ilvl'] ?? 0) as int;
     if (pPr?.wc('pPrChange') != null) features.add('paragraph-format-change');
-    if (direct['\$exactLine'] == true || styled['\$exactLine'] == true) {
-      features.add('exact-line-spacing');
-    }
-    if (direct['\$shading'] == true) features.add('paragraph-shading');
     if (direct['\$frame'] == true) features.add('frames');
 
     String type = 'paragraph';
@@ -1467,6 +1704,9 @@ class _DocxImporter {
         if (ilvl > 0) attrs['listLevel'] = ilvl.clamp(0, 8);
       }
     }
+    if (named != null && heading == null && type == 'paragraph') {
+      attrs[paragraphStyleAttr] = named;
+    }
 
     const blockKeys = [
       'textAlign',
@@ -1477,6 +1717,11 @@ class _DocxImporter {
       'marginBlockEnd',
       'lineHeight',
       'breakBefore',
+      'keepWithNext',
+      'keepLinesTogether',
+      'widowControl',
+      'paragraphBorders',
+      'paragraphShading',
     ];
     for (final key in blockKeys) {
       Object? value;
@@ -1484,6 +1729,11 @@ class _DocxImporter {
         value = direct[key];
       } else if (styled.containsKey(key)) {
         value = styled[key];
+        // A heading keeps its paragraph by the heading look, not an attr.
+        if (heading != null &&
+            (key == 'keepWithNext' || key == 'keepLinesTogether')) {
+          value = null;
+        }
         if (type == 'list-item' &&
             (key == 'marginInlineStart' || key == 'textIndent')) {
           value = null;
@@ -1507,7 +1757,7 @@ class _DocxImporter {
     final notes = <String>{};
     final runBase = <String, Object?>{};
     runBase.addAll(_runProps(_defaultRPr, notes));
-    for (final style in chain) {
+    for (final style in flatChain) {
       runBase.addAll(_runProps(style.rPr, notes));
     }
     final styledNotes = Set<String>.of(notes);
@@ -1598,15 +1848,27 @@ class _DocxImporter {
     final out = <_Node>[...para.before];
     // Split at manual page breaks.
     final segments = <List<InlineItem>>[[]];
+    final segmentBreaks = <String>['page'];
     for (final item in para.items) {
       if (item is EmbedItem && item.embedType == _pageBreakPlaceholder) {
         segments.add([]);
+        segmentBreaks
+            .add(item.properties['column'] == true ? 'column' : 'page');
       } else {
         segments.last.add(item);
       }
     }
     bool hasContent(List<InlineItem> items) => items.any(
         (i) => i is TextItem || (i is EmbedItem && !isStructural(i.embedType)));
+    // A column break opening the paragraph moves the whole paragraph to the
+    // next column (how the exporter writes `breakBefore: column`).
+    if (segments.length > 1 &&
+        segmentBreaks[1] == 'column' &&
+        !hasContent(segments[0])) {
+      segments[1].insertAll(0, segments.removeAt(0));
+      segmentBreaks.removeAt(0);
+      segmentBreaks[0] = 'column';
+    }
 
     final allEmpty = segments.every((s) => !hasContent(s));
     if ((helper || dropIfEmpty) && allEmpty && segments.length == 1) {
@@ -1625,9 +1887,6 @@ class _DocxImporter {
       out.add(_Node.atomic(_id(), 'horizontal-line', {}));
       out.addAll(para.after);
       return out;
-    }
-    if (otherBorder || (bottomBorder && !allEmpty)) {
-      features.add('paragraph-borders');
     }
 
     // A paragraph holding exactly one block-capable drawing becomes it.
@@ -1672,7 +1931,9 @@ class _DocxImporter {
         items.add(item);
       }
       final nodeAttrs = Map<String, dynamic>.of(attrs);
-      if (k > 0) nodeAttrs['breakBefore'] = 'page';
+      if (k > 0 || segmentBreaks[0] == 'column') {
+        nodeAttrs['breakBefore'] = segmentBreaks[k];
+      }
       final node = _Node.leaf(_id(), type, nodeAttrs, items);
       if (k == 0) node.wordValue = wordValue;
       nodes.add(node);
@@ -1759,8 +2020,11 @@ class _DocxImporter {
     // values merely restating the editor baseline are not materialised.
     final styled = Map<String, Object?>.of(scope.runBase);
     final charStyle = rPr?.wc('rStyle')?.val;
-    for (final style in _chain(charStyle)) {
-      styled.addAll(_runProps(style.rPr, collected));
+    final namedChar = _namedStyle(charStyle);
+    if (namedChar == null) {
+      for (final style in _chain(charStyle)) {
+        styled.addAll(_runProps(style.rPr, collected));
+      }
     }
     styled.remove('lang');
     if (styled['fontFamily'] == docxBaselineFont) styled.remove('fontFamily');
@@ -1777,10 +2041,19 @@ class _DocxImporter {
       styled.remove('underline');
     }
     merged.addAll(styled);
-    merged.addAll(_runProps(rPr, collected));
+    final own = _runProps(rPr, collected);
+    merged.addAll(own);
     final out = <String, dynamic>{};
     for (final e in merged.entries) {
       if (e.value != null && e.value != false) out[e.key] = e.value;
+    }
+    if (namedChar != null) {
+      out[characterStyleAttr] = namedChar;
+      // A direct "off" (`<w:i w:val="0"/>`) still beats the style.
+      final fromStyle = resolvedNamedStyleAttrs(namedStyles, namedChar).run;
+      for (final e in own.entries) {
+        if (e.value == null && fromStyle[e.key] == true) out[e.key] = false;
+      }
     }
     if (ctx.link != null) out['link'] = ctx.link;
     if (ctx.ins != null) out[insertionSuggestionAttr] = ctx.ins;
@@ -1837,10 +2110,14 @@ class _DocxImporter {
           final type = child.w('type');
           if (type == 'page') {
             _emit(scope, const EmbedItem(embedType: _pageBreakPlaceholder));
+          } else if (type == 'column') {
+            // Split like a page break; the next part starts a new column.
+            _emit(
+                scope,
+                const EmbedItem(
+                    embedType: _pageBreakPlaceholder,
+                    properties: {'column': true}));
           } else {
-            // Column breaks have no model equivalent; a line break keeps the
-            // text apart.
-            if (type == 'column') features.add('column-break');
             _emit(
                 scope, EmbedItem(embedType: hardBreakEmbedType, attrs: attrs));
           }
@@ -1868,7 +2145,8 @@ class _DocxImporter {
           final anchor = _footnoteAnchor(child, attrs);
           if (anchor != null) _emit(scope, anchor);
         case 'endnoteReference':
-          features.add('endnotes');
+          final anchor = _footnoteAnchor(child, attrs, endnote: true);
+          if (anchor != null) _emit(scope, anchor);
         case 'commentReference':
           final wordId = child.w('id');
           final id = _commentId(wordId);

@@ -113,12 +113,7 @@ void main() {
       final br = root.querySelector(
           '[data-block-id="${two.value}"] > br[data-tw-empty-line]');
       expect(br?.getAttribute('style'), contains('font-size: 40px'));
-    },
-        skip: 'Needs a Dart editor/state change (out of the renderers): '
-            'SetFontSizeAction over an empty paragraph\'s ¶, (E,0)–(C,0), '
-            'does not write the block\'s `markAttrs`. The DOM half (filler '
-            '<br> takes the strut run\'s character props) is covered by '
-            'digital_render_to_dom_browser_test.dart.');
+    });
 
     test(
         "a list marker takes its ¶ character props (`list.markerStyle` from "
@@ -145,13 +140,7 @@ void main() {
       expect(markers, hasLength(2));
       expect(markers[0], isNot(contains('font-weight')));
       expect(markers[1], contains('font-weight'));
-    },
-        skip: 'Needs a Dart editor/state change (out of the renderers): '
-            'ToggleStyleAction at a collapsed caret does not record the ¶\'s '
-            '`markAttrs` (TS stores the typing format on the paragraph mark). '
-            'The render/DOM half (render stamps `list.markerStyle`, the '
-            'marker appends its character CSS) is covered by the '
-            '`markAttrs` test below.');
+    });
 
     test(
         'a list marker takes its ¶ character props from `markAttrs` (render '

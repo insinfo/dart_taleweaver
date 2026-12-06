@@ -4,7 +4,11 @@
 /// `packages/print/src/layout/column-config.ts`.
 library;
 
+import 'dart:math' as math;
+
 import '../../render/layout_metadata.dart';
+import '../../state/section_layout.dart'
+    show fitColumnWidths, sectionColumnWidths;
 import '../../styles/column_config.dart';
 import '../../styles/style.dart';
 
@@ -140,11 +144,43 @@ ColumnConfig resolveColumnConfigFromAttrs(
         : parsed as ColumnRule?;
   }
 
+  // Unequal widths (Word `w:equalWidth="0"`): only when they describe every
+  // column of the section.
+  final unequal = sectionColumnWidths(attrs);
+  final widths =
+      unequal != null && unequal.widths.length == columnCount ? unequal : null;
   return ColumnConfig(
     columnCount: columnCount,
     columnGap: columnGap,
     columnRule: columnRule,
+    columnWidths: widths?.widths,
+    columnSpacings: widths?.spacings,
   );
+}
+
+/// The inline size and offset of every column track of [config] inside
+/// [contentInlineSize] (unequal widths scaled to fill it).
+List<({double offset, double size})> columnTracks(
+    double contentInlineSize, ColumnConfig config) {
+  final count = config.columnCount < 1 ? 1 : config.columnCount;
+  final widths = config.columnWidths;
+  if (widths == null || widths.length != count) {
+    final track = computeTrackInlineSize(contentInlineSize, config);
+    return [
+      for (var k = 0; k < count; k++)
+        (offset: k * (track + config.columnGap), size: track),
+    ];
+  }
+  final spacings =
+      config.columnSpacings ?? List<double>.filled(count - 1, config.columnGap);
+  final fitted = fitColumnWidths(widths, spacings, contentInlineSize);
+  final out = <({double offset, double size})>[];
+  var x = 0.0;
+  for (var k = 0; k < count; k++) {
+    out.add((offset: x, size: fitted[k]));
+    x += fitted[k] + (k < spacings.length ? spacings[k] : config.columnGap);
+  }
+  return out;
 }
 
 /// Compute the per-column inline size (track width) for [contentInlineSize]
@@ -152,6 +188,19 @@ ColumnConfig resolveColumnConfigFromAttrs(
 double computeTrackInlineSize(double contentInlineSize, ColumnConfig config) {
   final count = config.columnCount < 1 ? 1 : config.columnCount;
   if (count == 1) return contentInlineSize;
+  final widths = config.columnWidths;
+  if (widths != null && widths.length == count) {
+    // Unequal columns: the flow is laid out once, at the narrowest track, so
+    // no line overflows the column it lands in.
+    final tracks = columnTracks(
+        contentInlineSize,
+        ColumnConfig(
+            columnCount: count,
+            columnGap: config.columnGap,
+            columnWidths: widths,
+            columnSpacings: config.columnSpacings));
+    return tracks.map((t) => t.size).reduce(math.min);
+  }
   final totalGaps = (count - 1) * config.columnGap;
   final track = (contentInlineSize - totalGaps) / count;
   return track > 0 ? track : 0.0;

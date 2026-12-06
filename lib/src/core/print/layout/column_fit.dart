@@ -262,7 +262,11 @@ ColumnFitResult fitColumnsOnPage({
     while (queue.isNotEmpty) {
       final next = queue.first;
       final style = _styleOf(next);
-      if (placed.isNotEmpty && style?.breakBefore == BreakBefore.page) break;
+      if (placed.isNotEmpty &&
+          (style?.breakBefore == BreakBefore.page ||
+              style?.breakBefore == BreakBefore.column)) {
+        break;
+      }
       if (consumed + next.blockSize <= columnHeight) {
         queue.removeAt(0);
         placed.add(_positionAtBlockOffset(next, consumed));
@@ -421,6 +425,7 @@ List<MultiColumnBox> distributeIntoMultiColumnPages({
   Direction direction = Direction.ltr,
   dynamic computedStyle,
   dynamic usedStyle,
+  double? firstPageContentHeight,
 }) {
   final count = columnConfig.columnCount < 1 ? 1 : columnConfig.columnCount;
 
@@ -429,9 +434,14 @@ List<MultiColumnBox> distributeIntoMultiColumnPages({
   var pageIdx = 0;
 
   do {
+    // A continuous section break: the first page only has what is left
+    // below the previous section's content.
+    final height = pageIdx == 0 && firstPageContentHeight != null
+        ? math.min(firstPageContentHeight, pageContentHeight)
+        : pageContentHeight;
     var fit = fitColumnsOnPage(
       boxes: remaining,
-      columnHeight: pageContentHeight,
+      columnHeight: height,
       columnCount: count,
     );
 
@@ -442,7 +452,7 @@ List<MultiColumnBox> distributeIntoMultiColumnPages({
       final balancedHeight = balanceColumnHeight(
         boxes: remaining,
         columnCount: count,
-        maxColumnHeight: pageContentHeight,
+        maxColumnHeight: height,
       );
       fit = fitColumnsOnPage(
         boxes: remaining,
@@ -454,7 +464,7 @@ List<MultiColumnBox> distributeIntoMultiColumnPages({
     pages.add(buildMultiColumnPageBox(
       fit: fit,
       contentInlineSize: contentInlineSize,
-      pageContentHeight: pageContentHeight,
+      pageContentHeight: height,
       columnConfig: columnConfig,
       key: '$keyPrefix-p$pageIdx',
       writingMode: writingMode,
@@ -494,23 +504,30 @@ MultiColumnBox buildMultiColumnPageBox({
     fit.maxColumnHeight > 0 ? fit.maxColumnHeight : 0.0,
   );
 
+  final tracks = columnTracks(contentInlineSize, columnConfig);
+  final unequal = columnConfig.columnWidths != null;
   final colBoxes = <BlockBox>[];
   for (var k = 0; k < fit.columns.length; k++) {
     final slice = fit.columns[k];
-    final colX = direction == Direction.rtl
-        ? (count - 1 - k) * (trackWidth + gap)
-        : k * (trackWidth + gap);
+    final colX = unequal && k < tracks.length
+        ? (direction == Direction.rtl
+            ? contentInlineSize - tracks[k].offset - tracks[k].size
+            : tracks[k].offset)
+        : direction == Direction.rtl
+            ? (count - 1 - k) * (trackWidth + gap)
+            : k * (trackWidth + gap);
+    final colWidth = unequal && k < tracks.length ? tracks[k].size : trackWidth;
     final colHeight =
         slice.consumedBlockSize > 0 ? slice.consumedBlockSize : boxHeight;
     colBoxes.add(BlockBox(
       key: '$key-col-$k',
-      inlineOffset: k * (trackWidth + gap),
+      inlineOffset: unequal ? colX : k * (trackWidth + gap),
       blockOffset: 0,
-      inlineSize: trackWidth,
+      inlineSize: colWidth,
       blockSize: colHeight,
       x: colX,
       y: 0,
-      width: trackWidth,
+      width: colWidth,
       height: colHeight,
       writingMode: writingMode,
       direction: direction,

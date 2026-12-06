@@ -45,6 +45,10 @@ export 'src/core/state/document_order.dart';
 export 'src/core/state/find_matches.dart';
 export 'src/core/state/history.dart';
 export 'src/core/state/list_defs.dart';
+export 'src/core/state/named_styles.dart';
+export 'src/core/components/paragraph_format_attrs.dart';
+export 'src/core/styles/line_height_rule.dart';
+export 'src/core/numbering/multilevel_presets.dart';
 export 'src/core/state/table_context.dart';
 export 'src/core/state/build_document_from_tree.dart';
 export 'src/core/state/active_formatting.dart';
@@ -98,6 +102,10 @@ export 'src/core/state/ops/set_block_attrs.dart';
 export 'src/core/state/ops/set_block_type.dart';
 export 'src/core/state/ops/split_block.dart';
 export 'src/core/state/ops/suggestion_ops.dart';
+export 'src/core/state/ops/bookmark_ops.dart';
+export 'src/core/state/ops/table_formatting.dart';
+export 'src/core/state/document_properties.dart';
+export 'src/core/digital/word_pdf_export.dart';
 
 // ---------------------------------------------------------------------------
 // Geometry-free cursor
@@ -113,6 +121,8 @@ export 'src/core/cursor/selection.dart' hide selectionsEqual;
 // Footnotes & Decorations
 // ---------------------------------------------------------------------------
 export 'src/core/footnotes/index.dart';
+export 'src/core/footnotes/endnotes.dart';
+export 'src/core/state/section_layout.dart';
 export 'src/core/decorations/index.dart';
 
 // ---------------------------------------------------------------------------
@@ -148,6 +158,7 @@ export 'src/core/editor/edit.dart';
 export 'src/core/editor/editor.dart';
 export 'src/core/editor/editor_action.dart';
 export 'src/core/editor/editor_state.dart';
+export 'src/core/editor/page_layout_actions.dart';
 export 'src/core/editor/extensions.dart';
 export 'src/core/editor/find_session.dart';
 export 'src/core/editor/foreign_change.dart';

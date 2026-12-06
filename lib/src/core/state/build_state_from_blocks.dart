@@ -77,13 +77,7 @@ State buildStateFromBlocks(BuildStateFromBlocksArgs args) {
     if (args.listDefs != null) {
       for (final entry in args.listDefs!.entries) {
         doc.listDefs[entry.key] = {
-          'levels': entry.value.levels
-              .map((l) => {
-                    'style': l.style,
-                    'start': l.start,
-                    'restart': l.restart,
-                  })
-              .toList(),
+          'levels': entry.value.levels.map(listLevelToMap).toList(),
         };
       }
     }

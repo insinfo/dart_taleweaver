@@ -91,6 +91,14 @@ void _accumulateNode(
     return;
   }
 
+  // DART: <sup> / <sub> → the `verticalAlign` character attr.
+  if (tag == 'SUP' || tag == 'SUB') {
+    final nextAttrs = Map<String, dynamic>.from(activeAttrs);
+    nextAttrs['verticalAlign'] = tag == 'SUP' ? 'super' : 'sub';
+    _accumulateInline(node, nextAttrs, out);
+    return;
+  }
+
   final markKey = _booleanMarkTags[tag];
   if (markKey != null) {
     final nextAttrs = Map<String, dynamic>.from(activeAttrs);

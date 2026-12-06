@@ -11,12 +11,13 @@ import 'package:web/web.dart' as web;
 
 import 'docx_test_support.dart';
 
-/// A small Word-authored style package: a heading, formatted text, a table
-/// and one feature outside the model (superscript) that must be reported.
+/// A small Word-authored style package: a heading, formatted text (with a
+/// superscript), a table and one feature outside the model (an outline text
+/// effect) that must be reported.
 Uint8List _sampleDocx() => fixture(
       '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Relatório anual</w:t></w:r></w:p>'
       '<w:p><w:r><w:t xml:space="preserve">Texto </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>importante</w:t></w:r>'
-      '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>'
+      '<w:r><w:rPr><w:outline/><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>'
       '<w:tbl><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>'
       '<w:tr><w:tc><w:p><w:r><w:t>A1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B1</w:t></w:r></w:p></w:tc></w:tr>'
       '</w:tbl><w:p><w:r><w:t>Fim</w:t></w:r></w:p>',
@@ -88,8 +89,7 @@ void main() {
     await _until(() => (status.textContent ?? '').startsWith('Carregado'),
         'the DOCX import');
     expect(status.textContent, 'Carregado com 1 aviso');
-    expect(status.getAttribute('title'),
-        docxFeatureMessages['superscript-subscript']);
+    expect(status.getAttribute('title'), docxFeatureMessages['text-effects']);
     expect(editor.documentTitle, 'Relatorio');
     final imported = editor.editorState.state;
     expect(_plainText(imported),
@@ -98,6 +98,11 @@ void main() {
       for (final block in iterateLeafBlocksInDocumentOrder(imported)) block.type
     ];
     expect(types.first, 'heading');
+    final superscript = [
+      for (final block in iterateLeafBlocksInDocumentOrder(imported))
+        ...?block.inlineContent?.items.whereType<TextItem>(),
+    ].firstWhere((item) => item.text == '2');
+    expect(superscript.attrs['verticalAlign'], 'super');
 
     // Save: intercept the download anchor and read the produced package.
     String? href;

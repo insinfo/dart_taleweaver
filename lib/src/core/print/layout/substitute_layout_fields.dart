@@ -12,6 +12,7 @@
 ///   PAGINATED geometry without re-running the inline formatting context.
 library;
 
+import '../../state/section_layout.dart' show PageLabel, formatPageNumber;
 import '../../layout/text_shaper.dart';
 import '../../render/render_node.dart';
 import '../../render/resolve_cross_reference.dart'
@@ -130,7 +131,17 @@ FieldRunValue layoutFieldRunResolver({
   required int totalPages,
   BlockParentLookup? parentOf,
   Map<String, String> globalFieldValues = const {},
+  PageLabel? Function(int pageIndex)? pageLabelOf,
 }) {
+  // The displayed number of a page: its section label (restart + section
+  // format for a field without an explicit style), else `pageIndex + 1`.
+  String pageText(int pageIndex, String numberStyle) {
+    final label = pageLabelOf?.call(pageIndex);
+    if (label == null) return formatCounter(pageIndex + 1, numberStyle);
+    final style = numberStyle == 'decimal' ? label.format : numberStyle;
+    return formatPageNumber(label.number, style);
+  }
+
   return (run, pageIndex) {
     final md = run.metadata;
     if (md == null) return null;
@@ -144,13 +155,11 @@ FieldRunValue layoutFieldRunResolver({
       final target = md.targetId;
       if (target == null) return brokenCrossReferenceText;
       final page = pageOfFieldTarget(plan, BlockId(target), parentOf);
-      return page < 0
-          ? brokenCrossReferenceText
-          : formatCounter(page + 1, numberStyle);
+      return page < 0 ? brokenCrossReferenceText : pageText(page, numberStyle);
     }
     if (isPageFieldRun(run)) {
       return switch (md.fieldKind) {
-        'page-number' => formatCounter(pageIndex + 1, numberStyle),
+        'page-number' => pageText(pageIndex, numberStyle),
         'page-count' => formatCounter(totalPages, numberStyle),
         _ => null,
       };

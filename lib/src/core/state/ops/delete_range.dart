@@ -33,11 +33,17 @@ class SameBlockDeletePlan extends DeleteRangePlan {
   final List<InlineItem> mergedItems;
   final Set<BlockId> embedContentIds;
 
+  /// The grapheme-snapped seam the delete leaves (TS `anchorOffset`): the
+  /// span start WIDENED over a removed bookmark's start marker just before it
+  /// (`bookmarkDeletionSpan`), so it is valid in [mergedItems].
+  final int anchorOffset;
+
   const SameBlockDeletePlan({
     required this.kind,
     required this.blockId,
     required this.mergedItems,
     required this.embedContentIds,
+    this.anchorOffset = 0,
   });
 }
 
@@ -478,17 +484,13 @@ DeleteRangePlan? planDeleteRange(
     if (normalized.anchor.offset == normalized.focus.offset) return null;
 
     final items = block.inlineContent!.items;
-    // Snap the range OUT to grapheme boundaries ONCE; every later step uses it.
+    // Widen over the removed bookmarks' edge markers (TS
+    // `bookmarkDeletionSpan`), then snap the range OUT to grapheme boundaries
+    // ONCE; every later step uses it.
+    final wide = bookmarkDeletionSpan(state, normalized);
     final (startOffset, endOffset) =
-        snapRange(items, normalized.anchor.offset, normalized.focus.offset);
-    final removedBookmarks = bookmarksRemovedBy([
-      DeletedPart(
-        items: items,
-        from: startOffset,
-        to: endOffset,
-        id: block.id.value,
-      ),
-    ]);
+        snapRange(items, wide.span.anchor.offset, wide.span.focus.offset);
+    final removedBookmarks = wide.removed;
 
     final res = deleteKeepingBookmarksItems(
       items,
@@ -511,6 +513,7 @@ DeleteRangePlan? planDeleteRange(
       blockId: block.id,
       mergedItems: merged,
       embedContentIds: embedContentIds,
+      anchorOffset: startOffset,
     );
   }
 

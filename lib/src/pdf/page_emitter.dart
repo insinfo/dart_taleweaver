@@ -6,6 +6,7 @@ library;
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import '../core/cascade/character_attrs.dart';
 import '../core/layout/mat2d.dart';
 import '../core/print/cursor/boundary_mark_index.dart';
 import '../core/print/layout/layout_box.dart';
@@ -355,8 +356,11 @@ class _PageEmitter {
     final key = handle.fontKey;
     usedHandleByKey.putIfAbsent(key, () => handle);
 
-    final halfLeading = (box.height - fontSize) / 2;
-    final baselineEngineY = absY + halfLeading + fontSize;
+    // DART: synthesized small capitals sit on their full-size run's baseline.
+    final baselineSize = smallCapsBaseFontSize(cs) ?? fontSize;
+    final halfLeading = (box.height - baselineSize) / 2;
+    final baselineEngineY = absY + halfLeading + baselineSize;
+    final emTop = baselineEngineY - fontSize;
     final advances = _clusterAdvances(box, text, encoded.clusters.length);
     final rtl = box is TextRunBox && box.bidiLevel.isOdd;
 
@@ -421,12 +425,10 @@ class _PageEmitter {
     if (box is TextRunBox || (box is MarkerBox && box.boundaryMark != null)) {
       final decoFill = fill ?? pdfBlack;
       if (cs.underline) {
-        _fillEngineRect(
-            decoFill, absX, absY + halfLeading + fontSize + 1, box.width, 1);
+        _fillEngineRect(decoFill, absX, baselineEngineY + 1, box.width, 1);
       }
       if (cs.lineThrough) {
-        _fillEngineRect(
-            decoFill, absX, absY + halfLeading + fontSize * 0.5, box.width, 1);
+        _fillEngineRect(decoFill, absX, emTop + fontSize * 0.5, box.width, 1);
       }
     }
 

@@ -29,7 +29,9 @@ String? langFromAttrs(dynamic value) {
 }
 
 TextAlign? textAlignFromAttrs(dynamic value) {
-  if (isTextAlign(value)) {
+  // `isTextAlign` is the CSS vocabulary only: Word's left/right (below) must
+  // be accepted before it, or the ribbon's left / right alignment is lost.
+  if (isTextAlign(value) || value == 'left' || value == 'right') {
     if (value == 'start') return TextAlign.start;
     if (value == 'end') return TextAlign.end;
     // The command API uses Word's left/right vocabulary. Map it to logical
@@ -82,6 +84,7 @@ double? marginBlockEndFromAttrs(dynamic value) {
 /// flowing their attrs through the inline-run registry.
 BreakBefore? breakBeforeFromAttrs(dynamic value) {
   if (value == 'page') return BreakBefore.page;
+  if (value == 'column') return BreakBefore.column;
   if (value == 'avoid') return BreakBefore.avoid;
   if (value == 'auto') return BreakBefore.auto;
   return null;
