@@ -126,6 +126,8 @@ export 'src/core/layout/text_intrinsic.dart';
 export 'src/core/layout/hyphenator.dart';
 export 'src/core/layout/liang_hyphenator.dart';
 export 'src/core/layout/hyphenation_en_us.dart';
+export 'src/core/layout/hyphenation_pt_br.dart';
+export 'src/core/layout/hyphenator_registry.dart';
 export 'src/core/layout/text_shaper.dart';
 export 'src/core/layout/text_spacing.dart';
 export 'src/core/layout/text_clusters.dart';

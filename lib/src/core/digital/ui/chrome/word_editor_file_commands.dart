@@ -1,22 +1,78 @@
 part of taleweaver_word_editor;
 
-/// File-ribbon bridge for DOCX adapters and the built-in Quill-Delta codec.
+/// File-ribbon bridge for the built-in DOCX and Quill-Delta codecs and for
+/// host adapters.
 ///
-/// The editor owns the native file chooser and lifecycle. Quill Delta is a
-/// supported, strict text interchange built into the package; DOCX remains an
-/// explicit adapter because accepting a DOCX without a full converter would
-/// silently lose unsupported document structure.
+/// The editor owns the native file chooser and lifecycle. Without host
+/// callbacks **Abrir DOCX** imports with the built-in converter (features
+/// outside the model are reported in the status bar, never dropped silently)
+/// and **Salvar como DOCX** downloads the document as a DOCX package. Quill
+/// Delta is a strict text interchange built into the package.
 extension _TaleweaverEditorFileCommands on TaleweaverEditor {
   void _requestOpenDocx() {
     _requestOpenFile(
       format: 'docx',
       accept:
           '.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      callback: options.onOpenDocx,
-      missingAdapterMessage:
-          'Configure onOpenDocx para importar este arquivo DOCX.',
+      callback: options.onOpenDocx ?? _openBuiltInDocx,
+      missingAdapterMessage: '',
     );
   }
+
+  /// Imports a DOCX package with the built-in converter. Features the model
+  /// cannot represent are collected for the status bar.
+  Future<void> _openBuiltInDocx(TaleweaverEditorFileRequest request) async {
+    const maxDocxBytes = 64 * 1024 * 1024;
+    if (request.file.size > maxDocxBytes) {
+      throw ArgumentError.value(
+          request.file.size, 'file', 'DOCX files are limited to 64 MB.');
+    }
+    final buffer = await request.file.arrayBuffer().toDart;
+    final result = decodeDocxWithReport(buffer.toDart.asUint8List());
+    request.editor.replaceDocument(_editorStateForImportedDelta(result.state));
+    request.editor._fileImportWarnings = result.report.warnings;
+    final name = request.file.name.trim();
+    final title = name.toLowerCase().endsWith('.docx')
+        ? name.substring(0, name.length - 5)
+        : name;
+    if (title.isNotEmpty) request.editor.setDocumentTitle(title);
+  }
+
+  /// Downloads the current document as a DOCX package (**Salvar como
+  /// DOCX**). Model features Word cannot express exactly are listed in the
+  /// status bar.
+  void _saveDocx() {
+    if (_destroyed) return;
+    final DocxExportResult result;
+    try {
+      result = encodeDocxWithReport(editorState.state);
+    } catch (_) {
+      _statusState.textContent = 'Não foi possível salvar o DOCX.';
+      return;
+    }
+    final blob = web.Blob(
+      <JSAny>[result.bytes.toJS].toJS,
+      web.BlobPropertyBag(type: docxMediaType),
+    );
+    final url = web.URL.createObjectURL(blob);
+    final download = _document.createElement('a') as web.HTMLAnchorElement
+      ..href = url
+      ..download = _downloadName('docx');
+    root.appendChild(download);
+    download.click();
+    download.remove();
+    // Some browsers start reading the blob after the click returns.
+    Timer(const Duration(seconds: 30), () => web.URL.revokeObjectURL(url));
+    final warnings = result.warnings;
+    _setSaveState(
+      warnings.isEmpty
+          ? 'DOCX salvo'
+          : 'DOCX salvo com ${_warningCount(warnings.length)}',
+      warnings: warnings,
+    );
+  }
+
+  String _warningCount(int count) => count == 1 ? '1 aviso' : '$count avisos';
 
   void _requestOpenDelta() {
     _requestOpenFile(
@@ -63,6 +119,7 @@ extension _TaleweaverEditorFileCommands on TaleweaverEditor {
     if (_destroyed) return;
     _statusState.textContent =
         'Abrindo ${format == 'docx' ? 'DOCX' : 'Delta'}…';
+    _fileImportWarnings = const [];
     try {
       await callback(TaleweaverEditorFileRequest(
         editor: this,
@@ -71,7 +128,14 @@ extension _TaleweaverEditorFileCommands on TaleweaverEditor {
       ));
       if (_destroyed) return;
       _dirty = false;
-      _setSaveState('Carregado');
+      final warnings = _fileImportWarnings;
+      _fileImportWarnings = const [];
+      _setSaveState(
+        warnings.isEmpty
+            ? 'Carregado'
+            : 'Carregado com ${_warningCount(warnings.length)}',
+        warnings: warnings,
+      );
       focus();
     } catch (_) {
       if (_destroyed) return;
@@ -164,7 +228,7 @@ extension _TaleweaverEditorFileCommands on TaleweaverEditor {
       final url = web.URL.createObjectURL(blob);
       final download = _document.createElement('a') as web.HTMLAnchorElement
         ..href = url
-        ..download = _deltaDownloadName();
+        ..download = _downloadName('delta.json');
       root.appendChild(download);
       download.click();
       download.remove();
@@ -178,11 +242,11 @@ extension _TaleweaverEditorFileCommands on TaleweaverEditor {
     }
   }
 
-  String _deltaDownloadName() {
+  String _downloadName(String extension) {
     final base = documentTitle.trim().isEmpty
         ? 'documento'
         : documentTitle.trim().replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_');
-    return '$base.delta.json';
+    return '$base.$extension';
   }
 
   Future<void> _exportDelta(

@@ -12,6 +12,7 @@ import '../../render/render_node.dart';
 import '../../styles/computed_style.dart';
 import '../../styles/style.dart';
 import '../../styles/writing_mode.dart';
+import 'float_context.dart';
 import 'layout_box.dart';
 import 'page_box.dart';
 
@@ -232,25 +233,35 @@ class BlockLayoutCache {
 
   /// The cached box of [node] at [inlineSize] when reusable, else a fresh
   /// [layout] (stored for the next pass).
+  ///
+  /// [exclusions] is the float context the block wraps against (a value-
+  /// equal key, e.g. [FloatExclusionKey]; `null` = no float reaches the
+  /// block): a block laid out beside floats is only reused against the SAME
+  /// floats at the same relative position (TS `isLayoutBoxReusable`
+  /// `floatEnvDirtyBlockOffset` gate), and a float appearing / moving /
+  /// disappearing re-wraps it.
   LayoutBox layoutOrReuse(
     ElementBox node,
     double inlineSize,
-    LayoutBox Function() layout,
-  ) {
+    LayoutBox Function() layout, {
+    Object? exclusions,
+  }) {
     final cached = _entries[node.key];
     if (cached != null &&
         cached.inlineSize == inlineSize &&
+        cached.exclusions == exclusions &&
         renderNodesLayoutEquivalent(cached.node, node)) {
       _hits++;
       // Track the latest node so the next pass compares against it.
       if (!identical(cached.node, node)) {
-        _entries[node.key] = _BlockEntry(node, inlineSize, cached.box);
+        _entries[node.key] =
+            _BlockEntry(node, inlineSize, cached.box, exclusions);
       }
       return cached.box;
     }
     _misses++;
     final box = layout();
-    _entries[node.key] = _BlockEntry(node, inlineSize, box);
+    _entries[node.key] = _BlockEntry(node, inlineSize, box, exclusions);
     return box;
   }
 
@@ -271,7 +282,34 @@ class _BlockEntry {
   final ElementBox node;
   final double inlineSize;
   final LayoutBox box;
-  const _BlockEntry(this.node, this.inlineSize, this.box);
+  final Object? exclusions;
+  const _BlockEntry(this.node, this.inlineSize, this.box, this.exclusions);
+}
+
+/// The [BlockLayoutCache.layoutOrReuse] `exclusions` key of a block laid
+/// out against [exclusions] (`null` when no float reaches it).
+FloatExclusionKey? floatExclusionKey(LineExclusions? exclusions) =>
+    exclusions == null ? null : FloatExclusionKey(exclusions.signatureFrom(0));
+
+/// Value-equal cache key of the floats a block wraps against: the placed
+/// floats reaching below its top, relative to it ([LineExclusions.
+/// signatureFrom]).
+class FloatExclusionKey {
+  final List<PlacedFloat> floats;
+  const FloatExclusionKey(this.floats);
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! FloatExclusionKey) return false;
+    if (other.floats.length != floats.length) return false;
+    for (var i = 0; i < floats.length; i++) {
+      if (other.floats[i] != floats[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hashAll(floats);
 }
 
 List<LayoutBox> _childrenOf(LayoutBox box) => switch (box) {

@@ -14,8 +14,9 @@ import '../../styles/computed_style.dart';
 import '../../styles/style.dart';
 import '../page_slots.dart';
 import 'bfc.dart';
-import 'block_margins.dart';
 import 'collect_page_fields.dart';
+import 'float_context.dart';
+import 'float_flow.dart';
 import 'column_fit.dart';
 import 'layout_box.dart';
 import 'layout_driver.dart';
@@ -463,25 +464,40 @@ class VirtualLayoutTree {
         // Lay out each top-level flow block in this section at trackWidth.
         // Adjacent block margins collapse (TS `bfc.ts`); the section flow
         // has no block boundary, so its first child's start margin and last
-        // child's end margin are suppressed. The multi-column fit stacks by
-        // block size and does not read these offsets.
-        final flowBoxes = <LayoutBox>[];
-        final flowIndex = <String, int>{};
-        var y = 0.0;
-        final margins =
-            BlockMarginCollapser(noTopBoundary: true, noBottomBoundary: true);
-        for (final blockId in section.blockIds) {
-          final elem = byKey[blockId.value];
-          if (elem == null) continue;
-          final laid = _layoutFlowBlock(
-              elem, trackWidth, rootStyle, fieldWidths, fieldKeysByNode);
-          final m = usedBlockMargins(elem.computedStyle, trackWidth);
-          final at = margins.offsetBefore(y, m.start);
-          y = margins.place(at, laid.blockSize, m.start, m.end);
-          flowIndex[blockId.value] = flowBoxes.length;
-          flowBoxes.add(_shiftY(
-              laid, laid.blockSize == 0 ? margins.emptyChildOffset : at));
-        }
+        // child's end margin are suppressed. A single-column section is a
+        // BFC root: floats are placed, `clear` applies and the lines beside
+        // a float narrow (TS `bfc.ts`). The multi-column fit stacks by block
+        // size and does not read these offsets (floats stay in flow there).
+        final sectionNodes = <ElementBox>[
+          for (final blockId in section.blockIds)
+            if (byKey[blockId.value] case final elem?) elem,
+        ];
+        final floats = colCfg.columnCount <= 1;
+        FlowStack stackSection(Map<String, double> pushedFloats) =>
+            stackFlowBlocks(
+              nodes: sectionNodes,
+              inlineSize: trackWidth,
+              direction: rootStyle.direction,
+              floats: floats,
+              pushedFloats: pushedFloats,
+              layoutInFlow: (i, exclusions) => _layoutFlowBlock(
+                  sectionNodes[i],
+                  trackWidth,
+                  rootStyle,
+                  fieldWidths,
+                  fieldKeysByNode,
+                  exclusions),
+              layoutFloat: (i) =>
+                  _layoutFloatBlock(sectionNodes[i], trackWidth, rootStyle),
+              placeInFlow: _shiftY,
+            );
+        final stack = stackSection(const {});
+        final flowBoxes = stack.children;
+        final y = stack.blockSize;
+        final flowIndex = <String, int>{
+          for (var i = 0; i < flowBoxes.length; i++)
+            sectionNodes[stack.sourceIndices[i]].key: i,
+        };
 
         void addSlice(List<LayoutBox> children, FootnotePageSlice? footnotes) {
           final owners = _collectOwnerBlockIds(children);
@@ -558,22 +574,24 @@ class VirtualLayoutTree {
                 null);
           }
         } else {
-          final sectionBox = BlockBox(
-            key: section.sectionId?.value ?? _state.rootId.value,
-            inlineOffset: 0,
-            blockOffset: 0,
-            inlineSize: secCfg.contentWidth,
-            blockSize: y,
-            x: 0,
-            y: 0,
-            width: secCfg.contentWidth,
-            height: y,
-            writingMode: rootStyle.writingMode,
-            direction: rootStyle.direction,
-            computedStyle: rootStyle,
-            children: flowBoxes,
-            ownerBlockId: section.sectionId ?? _state.rootId,
-          );
+          BlockBox sectionBoxOf(List<LayoutBox> children, double size) =>
+              BlockBox(
+                key: section.sectionId?.value ?? _state.rootId.value,
+                inlineOffset: 0,
+                blockOffset: 0,
+                inlineSize: secCfg.contentWidth,
+                blockSize: size,
+                x: 0,
+                y: 0,
+                width: secCfg.contentWidth,
+                height: size,
+                writingMode: rootStyle.writingMode,
+                direction: rootStyle.direction,
+                computedStyle: rootStyle,
+                children: children,
+                ownerBlockId: section.sectionId ?? _state.rootId,
+              );
+          final sectionBox = sectionBoxOf(flowBoxes, y);
           if (bodies != null) {
             // The footnote pass (TS `resolveFootnotes`): reserve each page's
             // slot for the footnotes anchored in the blocks starting there.
@@ -603,6 +621,15 @@ class VirtualLayoutTree {
               computedStyle: rootStyle,
               topInset: topInset,
               bottomInset: bottomInset,
+              // Cross-page float pushing (TS VL fast path: single-column,
+              // footnote-free flows with a float / clear).
+              floatRelayout: flowHasFloatOrClear(sectionNodes)
+                  ? (pushed) {
+                      final restacked = stackSection(pushed);
+                      return sectionBoxOf(
+                          restacked.children, restacked.blockSize);
+                    }
+                  : null,
             );
             for (final p in paginated) {
               addSlice(p.children, null);
@@ -809,8 +836,9 @@ class VirtualLayoutTree {
     double inlineSize,
     ComputedStyle fallbackStyle,
     Map<String, double> fieldWidths,
-    Map<String, Set<String>> fieldKeysByNode,
-  ) {
+    Map<String, Set<String>> fieldKeysByNode, [
+    LineExclusions? exclusions,
+  ]) {
     final keys = fieldKeysByNode[node.key];
     final grown = fieldWidths.isEmpty || keys == null
         ? null
@@ -819,11 +847,29 @@ class VirtualLayoutTree {
               if (fieldWidths[key] != null) key: fieldWidths[key]!,
           };
     if (grown != null && grown.isNotEmpty) {
-      return _blockCache
-          .bypass(() => _layoutElement(node, inlineSize, fallbackStyle, grown));
+      return _blockCache.bypass(() =>
+          _layoutElement(node, inlineSize, fallbackStyle, grown, exclusions));
     }
+    // Reused against the same floats only (TS `floatEnvDirtyBlockOffset`).
     return _blockCache.layoutOrReuse(node, inlineSize,
-        () => _layoutElement(node, inlineSize, fallbackStyle));
+        () => _layoutElement(node, inlineSize, fallbackStyle, null, exclusions),
+        exclusions: floatExclusionKey(exclusions));
+  }
+
+  /// A floated top-level block laid out at the origin (TS `sizeFloat`).
+  LayoutBox _layoutFloatBlock(
+      ElementBox node, double inlineSize, ComputedStyle fallbackStyle) {
+    final config = driver.config;
+    return _blockCache.layoutOrReuse(
+        node,
+        inlineSize,
+        () => layoutFloatBox(
+              node: node,
+              containingInlineSize: inlineSize,
+              shaper: config.shaper,
+              fallbackStyle: fallbackStyle,
+              hyphenator: config.hyphenator,
+            ));
   }
 
   LayoutBox _layoutElement(
@@ -831,6 +877,7 @@ class VirtualLayoutTree {
     double inlineSize,
     ComputedStyle fallbackStyle, [
     Map<String, double>? fieldWidths,
+    LineExclusions? exclusions,
   ]) {
     final config = driver.config;
     final style = node.computedStyle ?? fallbackStyle;
@@ -890,6 +937,7 @@ class VirtualLayoutTree {
         direction: style.direction,
         computedStyle: style,
         ownerBlockId: BlockId(node.key),
+        metadata: meta,
       );
     }
 
@@ -913,6 +961,7 @@ class VirtualLayoutTree {
       inlineSize: inlineSize,
       hyphenator: config.hyphenator,
       fieldWidths: fieldWidths,
+      exclusions: exclusions,
     );
   }
 }
@@ -1017,6 +1066,7 @@ LayoutBox _shiftY(LayoutBox box, double y) {
       usedStyle: box.usedStyle,
       children: box.children,
       ownerBlockId: box.ownerBlockId,
+      metadata: box.metadata,
       relativeOffset: box.relativeOffset,
       absoluteChildren: box.absoluteChildren,
     );

@@ -7,6 +7,7 @@ library;
 import '../../state/block_id.dart';
 import '../../styles/writing_mode.dart';
 import '../layout/layout_box.dart';
+import '../layout/line_extent.dart';
 import '../layout/page_box.dart';
 import 'ancestor_clip.dart';
 
@@ -36,6 +37,11 @@ class BoundaryMarkEntry {
   final int pageIndex;
   final bool isSectionBreak;
 
+  /// The explicit layout [MarkerBox] this entry indexes (a tracked ¶ /
+  /// section-break label placed by the layout, TS `BoundaryMarkRect.box`);
+  /// `null` for a synthesized end-mark.
+  final MarkerBox? box;
+
   const BoundaryMarkEntry({
     required this.blockId,
     required this.x,
@@ -46,6 +52,7 @@ class BoundaryMarkEntry {
     required this.glyphY,
     required this.pageIndex,
     this.isSectionBreak = false,
+    this.box,
   });
 
   bool contains(double px, double py) =>
@@ -58,10 +65,14 @@ class BoundaryMarkIndex {
   final List<BoundaryMarkEntry> all;
   final Map<BlockId, List<BoundaryMarkEntry>> byBlock;
 
+  /// The explicit (layout-placed) marks by their [MarkerBox] (identity).
+  final Map<MarkerBox, BoundaryMarkEntry> byBox;
+
   const BoundaryMarkIndex({
     required this.pageIndex,
     required this.all,
     required this.byBlock,
+    this.byBox = const {},
   });
 
   bool get isEmpty => all.isEmpty;
@@ -173,6 +184,7 @@ BoundaryMarkIndex buildBoundaryMarkIndex(
         glyphY: y,
         pageIndex: page.pageIndex,
         isSectionBreak: box.isSectionBreak,
+        box: box,
       ));
       return;
     }
@@ -233,7 +245,11 @@ BoundaryMarkIndex buildBoundaryMarkIndex(
     final rec = entry.value;
     final line = rec.line;
     final isRtl = line.direction == Direction.rtl;
-    final glyphX = isRtl ? rec.x - glyphWidth : rec.x + line.width;
+    // The ¶ hangs after the CONTENT's inline end (the line spans its whole
+    // available band).
+    final content = lineContentExtent(line);
+    final glyphX =
+        isRtl ? rec.x + content.start - glyphWidth : rec.x + content.end;
     final glyphY = rec.y;
     final glyphH = line.height > 0 ? line.height : 1.0;
 
@@ -261,8 +277,14 @@ BoundaryMarkIndex buildBoundaryMarkIndex(
     (byBlock[m.blockId] ??= <BoundaryMarkEntry>[]).add(m);
   }
 
+  final byBox = Map<MarkerBox, BoundaryMarkEntry>.identity();
+  for (final m in all) {
+    if (m.box != null) byBox[m.box!] = m;
+  }
+
   return BoundaryMarkIndex(
     pageIndex: page.pageIndex,
+    byBox: byBox,
     all: List.unmodifiable(all),
     byBlock: Map.unmodifiable({
       for (final e in byBlock.entries)
@@ -270,3 +292,17 @@ BoundaryMarkIndex buildBoundaryMarkIndex(
     }),
   );
 }
+
+final Expando<BoundaryMarkIndex> _indexCache =
+    Expando<BoundaryMarkIndex>('boundaryMarkIndex');
+
+/// [buildBoundaryMarkIndex] of [page] (default glyph width), memoized by page
+/// identity.
+BoundaryMarkIndex boundaryMarkIndexOf(PageBox page) =>
+    _indexCache[page] ??= buildBoundaryMarkIndex(page);
+
+/// The indexed (visible, clipped) rect of the layout-placed mark [box] on
+/// [page] (TS `boundaryMarkRectOf`); `null` when it is clipped away entirely
+/// (or [box] is not a boundary mark of [page]). Page-local coordinates.
+BoundaryMarkEntry? boundaryMarkRectOf(PageBox page, MarkerBox box) =>
+    boundaryMarkIndexOf(page).byBox[box];

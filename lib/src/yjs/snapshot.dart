@@ -221,6 +221,11 @@ bool snapshotContainsUpdateV2(YSnapshot snapshot, List<int> update) =>
 /// are replayed through the same remote-materialization path used by updates,
 /// so the returned document is independent from [source].
 YDoc createDocFromSnapshot(YDoc source, YSnapshot snapshot, {int? clientId}) {
+  if (source.gc) {
+    // Yjs: a garbage-collected document cannot be restored, because some of
+    // the restored items might have their content deleted
+    throw StateError('Garbage-collection must be disabled in `originDoc`!');
+  }
   final target = YDoc(clientId: clientId);
   // Root type declarations are not represented by update structs. Recreate
   // them first so a nested ContentType whose parent is a root name is attached
@@ -233,6 +238,8 @@ YDoc createDocFromSnapshot(YDoc source, YSnapshot snapshot, {int? clientId}) {
       target.getArray(entry.key);
     } else if (type is YMap) {
       target.getMap(entry.key);
+    } else if (type is YXmlElement) {
+      target.getType(entry.key);
     }
   }
   // Like Yjs `createDocFromSnapshot`: replay every struct below the
@@ -287,6 +294,7 @@ dynamic _cloneJson(dynamic value) {
 }
 
 dynamic _cloneCrdtValue(dynamic value) {
+  if (value is YXmlElement) return value.clone();
   if (value is YMap) {
     final result = YMap();
     for (final entry in value.entries) {

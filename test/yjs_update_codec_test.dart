@@ -76,7 +76,7 @@ void main() {
   });
 
   test('snapshot cloning preserves materialized YText attributes', () {
-    final source = YDoc(clientId: 73);
+    final source = YDoc(clientId: 73, gc: false);
     final nested = YText();
     nested.insert(0, 'abc');
     nested.format(1, 1, {'code': true});

@@ -222,10 +222,6 @@ void main() {
       final bytes = ctrl.exportPdf();
       ctrl.dispose();
       expect(catalogBody(parsePdf(bytes)), contains('/Lang (de-DE)'));
-    },
-        skip: 'Dart PrintEditorController.exportPdf only threads an explicit '
-            '`lang:` argument; it does not derive the document language from '
-            'the first body text-run computedStyle.language (TS '
-            '`firstBodyLanguage`) — core change required.');
+    });
   });
 }

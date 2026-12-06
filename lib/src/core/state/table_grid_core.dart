@@ -44,10 +44,18 @@ class TableGrid {
   final int columnCount;
   final List<List<BlockId?>> occupancy;
 
+  /// The grid slots no real cell covers, read as IMPLICIT 1×1 cells (the
+  /// upstream grid model: a table is never ragged). Empty for the neutral
+  /// [assignTableGrid] output (layout keeps its holes); filled by the
+  /// state-side `buildTableGrid`, which also lists them in [cells] and
+  /// [occupancy] under their implicit ids.
+  final List<AssignedCell> implicitCells;
+
   const TableGrid({
     required this.cells,
     required this.columnCount,
     required this.occupancy,
+    this.implicitCells = const [],
   });
 }
 

@@ -12,6 +12,7 @@ import '../table_context.dart';
 import '../tw_doc.dart';
 import 'set_block_attrs.dart';
 import 'table_header_rows.dart';
+import 'table_implicit_cells.dart';
 
 enum RowPosition { above, below }
 
@@ -52,11 +53,13 @@ InsertTableRowResult insertTableRow(
   RowPosition position,
   IdAllocator allocator,
 ) {
-  final plan = planInsertTableRow(state, ctx, position, allocator);
-  final result = applyOperation(state, (doc) {
-    insertTableRowInTx(doc, plan);
-  });
-  return InsertTableRowResult(result, plan.rowId);
+  BlockId? newRowId;
+  final result = runTableContextOp<InsertTableRowPlan>(state, ctx, (s, c) {
+    final plan = planInsertTableRow(s, c, position, allocator);
+    newRowId = plan.rowId;
+    return plan;
+  }, insertTableRowInTx);
+  return InsertTableRowResult(result, newRowId!);
 }
 
 InsertTableRowPlan planInsertTableRow(

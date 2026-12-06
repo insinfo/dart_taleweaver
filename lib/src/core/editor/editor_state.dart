@@ -916,6 +916,36 @@ bool _pageSizeFitsMargins(
       margins['blockStart']! + margins['blockEnd']! < blockSize;
 }
 
+/// The selection an undo / redo restores (TS `handleUndo` / `handleRedo`):
+/// the entry's own, anchored in the reverted document; when that is
+/// unresolvable (its anchor character was deleted and not restored, or its
+/// block is gone), the current selection rebased through the revert. A
+/// restored span crossing selection contexts collapses to its focus.
+Selection _undoSelection(
+  EditorState editor,
+  State prev,
+  State next,
+  UndoRedoResult result,
+) {
+  final restored = result.selection;
+  if (restored == null) {
+    return rebaseSelectionForState(
+      prev,
+      editor.selection,
+      next,
+      recordChange(editor.lastChange, prev, result.dirtyIds),
+    );
+  }
+  if (restored.anchor.blockId != restored.focus.blockId) {
+    final a = selectionContextOf(next, restored.anchor.blockId);
+    final f = selectionContextOf(next, restored.focus.blockId);
+    if (a != null && f != null && a != f) {
+      return Selection(anchor: restored.focus, focus: restored.focus);
+    }
+  }
+  return restored;
+}
+
 EditorState reduceEditor(
   EditorState editor,
   EditorAction action, [
@@ -1159,24 +1189,20 @@ EditorState reduceEditor(
       lastChange: editor.lastChange,
     );
   }
-  if (action is UndoAction) {
+  if (action is UndoAction || action is RedoAction) {
     editor.history.breakCoalescing();
-    final result = editor.history.undo();
+    final prev = editor.state;
+    // The fallback rebase below maps the selection out of `prev`: keep its
+    // blocks readable after the revert mutates the shared store.
+    resolveBlock(prev, editor.selection.anchor.blockId);
+    resolveBlock(prev, editor.selection.focus.blockId);
+    final result =
+        action is UndoAction ? editor.history.undo() : editor.history.redo();
     if (result == null) return editor;
+    final next = freshState(prev);
     return EditorState(
-        state: freshState(editor.state),
-        selection: result.selection ?? editor.selection,
-        history: editor.history,
-        containerWidth: editor.containerWidth,
-        lastDirtyIds: result.dirtyIds);
-  }
-  if (action is RedoAction) {
-    editor.history.breakCoalescing();
-    final result = editor.history.redo();
-    if (result == null) return editor;
-    return EditorState(
-        state: freshState(editor.state),
-        selection: result.selection ?? editor.selection,
+        state: next,
+        selection: _undoSelection(editor, prev, next, result),
         history: editor.history,
         containerWidth: editor.containerWidth,
         lastDirtyIds: result.dirtyIds);
@@ -2040,11 +2066,18 @@ EditorState reduceEditor(
     if (action.matches.isEmpty) return editor;
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
-    final result =
-        replaceAllMatches(editor.state, action.matches, action.replacement);
+    final plan =
+        planReplaceMatches(editor.state, action.matches, action.replacement);
+    final result = applyReplaceAllPlan(editor.state, plan);
     if (identical(result.state, editor.state)) return editor;
+    // TS `handleReplaceAll`: the start of the FIRST affected block's first
+    // replacement — replacements are descending, so its LAST start — the
+    // seam (where a removed bookmark's start marker was).
+    final firstWrite = plan.blockWrites.firstOrNull;
     final first = action.matches.first;
-    final cursor = Position(blockId: first.blockId, offset: first.start);
+    final cursor = firstWrite == null || firstWrite.starts.isEmpty
+        ? Position(blockId: first.blockId, offset: first.start)
+        : Position(blockId: firstWrite.blockId, offset: firstWrite.starts.last);
     final nextSelection = Selection(anchor: cursor, focus: cursor);
     editor.history.commit(selectionAfter: nextSelection);
     return EditorState(
@@ -2992,9 +3025,12 @@ EditorState reduceEditor(
     } else {
       final seam = _expandedSpanCollapsePoint(editor.state, span);
       if (seam == null) return editor;
+      // Suggesting: the strike's seam — the span's text start, or where a
+      // removed bookmark's start marker just before it was.
       target = config.suggestingAuthor == null
           ? seam
-          : clipSpanToText(editor.state, span).anchor;
+          : suggestedReplacementSeam(
+              editor.state, span, config.suggestingAuthor!);
     }
     final typingAttrs =
         getTypingAttrsFor(editor.state, span, editor.storedAttrs);

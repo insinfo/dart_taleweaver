@@ -3,6 +3,9 @@
 //
 // Divergence: no implicit final section — the "final section" of a
 // section-less fixture is the root itself.
+import 'package:taleweaver/src/core/state/block.dart';
+import 'package:taleweaver/src/core/state/bookmarks.dart';
+import 'package:taleweaver/src/core/state/inline_content.dart';
 import 'package:taleweaver/src/core/state/ops/remove_block.dart';
 import 'package:taleweaver/src/core/state/state.dart';
 import 'package:test/test.dart';
@@ -283,6 +286,77 @@ void main() {
       expect(getEmbedContent(r.document, id('inner')), isNull);
       expect(r.dirtyIds.contains(id('outer')), isTrue);
       expect(r.dirtyIds.contains(id('inner')), isTrue);
+    });
+  });
+
+  // Bookmarks (Word): upstream `removeEntity` deletes a paragraph through
+  // `deleteUnits`, which keeps the markers of a bookmark it does not cover
+  // ALL of at the collapse point.
+  group('removeBlock — bookmark markers', () {
+    EmbedItem start(String b) =>
+        embed(bookmarkStartEmbedType, {'bookmarkId': b});
+    EmbedItem end(String b) => embed(bookmarkEndEmbedType, {'bookmarkId': b});
+    Block para(
+            String pid, String? prev, String? next, List<InlineItem> items) =>
+        buildBlock(
+            id: pid,
+            type: 'paragraph',
+            parentId: 'doc',
+            prevSiblingId: prev,
+            nextSiblingId: next,
+            inlineContent: inlineContent(items));
+    List<String> markers(State s, String pid) => [
+          for (final it in getBlock(s, id(pid))!.inlineContent!.items)
+            if (bookmarkIdOf(it) != null)
+              '${(it as EmbedItem).embedType}:${bookmarkIdOf(it)}'
+        ];
+
+    test("a surviving bookmark's start marker joins the next paragraph", () {
+      final d = buildDocument(rootId: 'doc', blocks: [
+        buildBlock(
+            id: 'doc', type: 'document', firstChildId: 'a', lastChildId: 'b'),
+        para('a', null, 'b', [text('x'), start('s'), text('y')]),
+        para('b', 'a', null, [text('z'), end('s')]),
+      ]);
+      final r = removeBlock(d, id('a'));
+      expect(getBlock(r.document, id('a')), isNull);
+      expect(markers(r.document, 'b'), ['bookmark-start:s', 'bookmark-end:s']);
+      expect(collectBookmarks(r.document)['s'], isNotNull);
+      expect(r.dirtyIds, contains(id('b')));
+    });
+
+    test('a bookmark wholly inside the paragraph goes with it', () {
+      final d = buildDocument(rootId: 'doc', blocks: [
+        buildBlock(
+            id: 'doc', type: 'document', firstChildId: 'a', lastChildId: 'b'),
+        para('a', null, 'b', [start('s'), text('y'), end('s')]),
+        para('b', 'a', null, [text('z')]),
+      ]);
+      final r = removeBlock(d, id('a'));
+      expect(getBlock(r.document, id('a')), isNull);
+      expect(markers(r.document, 'b'), isEmpty);
+    });
+
+    test(
+        'before an object (no next paragraph) the paragraph stays, holding '
+        'only the kept markers', () {
+      final d = buildDocument(rootId: 'doc', blocks: [
+        buildBlock(
+            id: 'doc', type: 'document', firstChildId: 'p', lastChildId: 'e'),
+        para('p', null, 'a', [text('q'), start('s')]),
+        para('a', 'p', 'img', [text('y'), end('s'), text('w')]),
+        buildBlock(
+            id: 'img',
+            type: 'image',
+            parentId: 'doc',
+            prevSiblingId: 'a',
+            nextSiblingId: 'e'),
+        para('e', 'img', null, const []),
+      ]);
+      final r = removeBlock(d, id('a'));
+      expect(getBlock(r.document, id('a'))!.inlineContent!.items, hasLength(1));
+      expect(markers(r.document, 'a'), ['bookmark-end:s']);
+      expect(collectBookmarks(r.document)['s'], isNotNull);
     });
   });
 

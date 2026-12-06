@@ -652,6 +652,16 @@ class YDeltaBuilder {
     return this;
   }
 
+  /// lib0 `modify(change, format?)`: a change of the nested type at the
+  /// current position (length 1), e.g. a deep type delta change.
+  YDeltaBuilder modify(Object change, [Map<String, dynamic>? formats]) {
+    _ops.add({
+      'modify': change,
+      if (formats != null && formats.isNotEmpty) 'attributes': formats,
+    });
+    return this;
+  }
+
   /// The ops as JSON (Yjs `delta.toJSON()`); trailing plain retains are
   /// dropped (they change nothing).
   List<Map<String, dynamic>> toJson() {

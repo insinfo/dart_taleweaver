@@ -113,6 +113,7 @@ class TestYInstance {
   YArray get array => doc.getArray('array');
   YMap get map => doc.getMap('map');
   YText get text => doc.getText('text');
+  YXmlElement get xml => doc.getType('xml');
 
   void _broadcast(_SyncMessage m) {
     if (!tc.onlineConns.contains(this)) return;
@@ -240,6 +241,10 @@ class TestInit {
   YText get text0 => text(0);
   YText get text1 => text(1);
   YText get text2 => text(2);
+  YXmlElement xml(int i) => users[i].xml;
+  YXmlElement get xml0 => xml(0);
+  YXmlElement get xml1 => xml(1);
+  YXmlElement get xml2 => xml(2);
 }
 
 /// Port of `init(tc, {users})`.
@@ -252,6 +257,7 @@ TestInit init({int users = 5, int seed = 42}) {
     y.array;
     y.map;
     y.text;
+    y.xml;
     result.add(y);
   }
   connector.syncAll();
@@ -286,12 +292,14 @@ void compare(List<TestYInstance> users) {
     ydoc.getArray('array');
     ydoc.getMap('map');
     ydoc.getText('text');
+    ydoc.getType('xml');
     applyUpdate(ydoc, mergeUpdates(u.updates));
     docs.add(ydoc);
   }
   final arrays = [for (final d in docs) d.getArray('array').toJson()];
   final maps = [for (final d in docs) d.getMap('map').toJson()];
   final texts = [for (final d in docs) deltaJson(d.getText('text'))];
+  final xmls = [for (final d in docs) d.getType('xml').toJson()];
   for (final d in docs) {
     expect(d.store.pendingDeletes.isEmpty, isTrue,
         reason: 'pending deletes left in ${d.clientId}');
@@ -308,6 +316,7 @@ void compare(List<TestYInstance> users) {
     expect(_deltaLength(texts[i]), docs[i].getText('text').length,
         reason: reason);
     expect(texts[i], texts[i + 1], reason: 'text $reason');
+    expect(xmls[i], xmls[i + 1], reason: 'xml $reason');
     expect(docs[i].store.stateVector, docs[i + 1].store.stateVector,
         reason: 'state vector $reason');
     expect(idSetToString(docs[i].store.deleteSet),

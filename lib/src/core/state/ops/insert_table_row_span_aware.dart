@@ -13,6 +13,7 @@ import '../tw_doc.dart';
 import 'insert_table_row.dart'; // for RowPosition
 import 'set_block_attrs.dart';
 import 'table_header_rows.dart';
+import 'table_implicit_cells.dart';
 
 class _InsertTableRowSpanAwareCell {
   final BlockId cellId;
@@ -52,11 +53,12 @@ OperationResult insertTableRowSpanAware(
   RowPosition position,
   IdAllocator allocator,
 ) {
-  final plan = planInsertTableRowSpanAware(state, ctx, position, allocator);
-  if (plan == null) return OperationResult(state: state, dirtyIds: {});
-  return applyOperation(state, (doc) {
-    insertTableRowSpanAwareInTx(doc, plan);
-  });
+  return runTableContextOp<InsertTableRowSpanAwarePlan>(
+    state,
+    ctx,
+    (s, c) => planInsertTableRowSpanAware(s, c, position, allocator),
+    insertTableRowSpanAwareInTx,
+  );
 }
 
 InsertTableRowSpanAwarePlan? planInsertTableRowSpanAware(

@@ -14,6 +14,7 @@ import 'dart:async';
 import 'block_id.dart';
 import 'break_tags.dart';
 import 'inline_content.dart';
+import 'undo/flow_step.dart';
 
 final Object _transactionOriginZoneKey = Object();
 
@@ -29,6 +30,35 @@ String? get ambientTransactionOrigin =>
 // ---------------------------------------------------------------------------
 // TwDoc — Document container
 // ---------------------------------------------------------------------------
+
+/// One logged document-changing transaction (see [TwDoc.transactionsSince]).
+class TwTransactionRecord {
+  /// The document revision this transaction produced.
+  final int revision;
+
+  /// The entry ids the transaction changed (blocks, embed / template
+  /// contents; the root id stands for a side-table or meta change).
+  final Set<String> dirtyIds;
+
+  /// The transaction origin, if any.
+  final String? origin;
+
+  /// How the transaction moved the characters of the inline-bearing blocks
+  /// it changed, per block tree (blocks, embed contents, template contents),
+  /// as steps applied in order; `null` for a tree whose characters did not
+  /// move.
+  final List<List<FlowStep>?> flows;
+
+  const TwTransactionRecord(
+    this.revision,
+    this.dirtyIds,
+    this.origin, [
+    this.flows = const [null, null, null],
+  ]);
+
+  /// This record as a `(revision, flows)` pair for [trackUnits].
+  (int, List<List<FlowStep>?>) get steps => (revision, flows);
+}
 
 /// Callback invoked after a transaction completes.
 typedef AfterTransactionCallback = void Function(
@@ -84,6 +114,29 @@ class TwDoc {
 
   int get revision => _revision;
 
+  /// Bounded log of the most recent document-changing transactions: their
+  /// revision and dirty entry ids. Lets an undo manager learn which entries
+  /// were touched by transactions it did not record (a peer's edit, an
+  /// untracked proposal) without registering a listener.
+  final List<TwTransactionRecord> _log = [];
+
+  /// Maximum number of [TwTransactionRecord]s kept by [transactionsSince].
+  static const int transactionLogCapacity = 4096;
+
+  /// The logged transactions with a revision greater than [revision], oldest
+  /// first, or `null` when the log no longer reaches back that far.
+  List<TwTransactionRecord>? transactionsSince(int revision) {
+    if (revision >= _revision) return const [];
+    if (_log.isEmpty || _log.first.revision > revision + 1) return null;
+    final out = <TwTransactionRecord>[];
+    for (var i = _log.length - 1; i >= 0; i--) {
+      final record = _log[i];
+      if (record.revision <= revision) break;
+      out.add(record);
+    }
+    return out.reversed.toList(growable: false);
+  }
+
   Map<String, Map<String, dynamic>>? _beforeBlocks;
   Map<String, Map<String, dynamic>>? _beforeEmbedContents;
   Map<String, Map<String, dynamic>>? _beforeTemplateContents;
@@ -127,6 +180,7 @@ class TwDoc {
     if (_transactionDepth == 1) {
       _transactionOrigin = origin ?? ambientTransactionOrigin;
       _transactionDirtyIds.clear();
+      _flowOverride = null;
       _beforeBlocks = snapshotBlocks();
       _beforeEmbedContents = snapshotEmbedContents();
       _beforeTemplateContents = snapshotTemplateContents();
@@ -146,9 +200,17 @@ class TwDoc {
         final dirtyIds =
             documentChanged ? Set<String>.of(_transactionDirtyIds) : <String>{};
         final txOrigin = _transactionOrigin;
-        if (documentChanged) _revision++;
+        if (documentChanged) {
+          _revision++;
+          _log.add(TwTransactionRecord(
+              _revision, dirtyIds, txOrigin, _flowSteps(dirtyIds)));
+          if (_log.length > transactionLogCapacity) {
+            _log.removeRange(0, _log.length - transactionLogCapacity);
+          }
+        }
         _transactionDirtyIds.clear();
         _transactionOrigin = null;
+        _flowOverride = null;
         _beforeBlocks = null;
         _beforeEmbedContents = null;
         _beforeTemplateContents = null;
@@ -165,6 +227,48 @@ class TwDoc {
         }
       }
     }
+  }
+
+  /// Explicit flow steps for the current transaction (see
+  /// [overrideFlowSteps]).
+  List<List<FlowStep>?>? _flowOverride;
+
+  /// Declare how the current transaction moves characters, per block tree,
+  /// instead of letting the document diff its before / after states (an undo
+  /// knows exactly which characters it removes and which it brings back; a
+  /// diff can only guess among identical neighbours). A `null` tree entry is
+  /// still diffed. Only valid inside [transact].
+  void overrideFlowSteps(List<List<FlowStep>?> flows) {
+    _flowOverride = flows;
+  }
+
+  /// The [FlowStep]s of the transaction ending now (before-state: the
+  /// transaction's start snapshots).
+  List<List<FlowStep>?> _flowSteps(Set<String> dirtyIds) {
+    final root = meta['rootId'];
+    final rootId = root is String ? root : null;
+    final override = _flowOverride;
+    List<FlowStep>? step(int tree, Map<String, Map<String, dynamic>>? before,
+        Map<String, Map<String, dynamic>> after) {
+      final explicit =
+          override != null && tree < override.length ? override[tree] : null;
+      if (explicit != null) return explicit;
+      if (before == null) return null;
+      final computed = computeFlowStep(
+        MapTableView(before),
+        MapTableView(after),
+        dirtyIds,
+        rootId,
+        _deepEqual,
+      );
+      return computed == null ? null : [computed];
+    }
+
+    return [
+      step(0, _beforeBlocks, blocks),
+      step(1, _beforeEmbedContents, embedContents),
+      step(2, _beforeTemplateContents, templateContents),
+    ];
   }
 
   /// Mark a block ID as dirty within the current transaction.
@@ -516,6 +620,13 @@ Map<String, Map<String, dynamic>> _decodeTable(dynamic raw) {
     );
   });
 }
+
+/// Deep copy of a document value (maps, lists, sets, [InlineContent]); other
+/// values are immutable and returned as is.
+dynamic twDeepClone(dynamic value) => _deepClone(value);
+
+/// Structural equality of two document values (see [twDeepClone]).
+bool twDeepEqual(dynamic a, dynamic b) => _deepEqual(a, b);
 
 Map<String, Map<String, dynamic>> _deepCopyTable(
   Map<String, Map<String, dynamic>> source,

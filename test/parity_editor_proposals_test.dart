@@ -36,19 +36,6 @@ import 'package:taleweaver/src/core/state/tw_doc.dart';
 
 import 'support/editor_core_helpers.dart' as h;
 
-/// Undo here is snapshot-based (`TwUndoManager`), not Y.UndoManager's
-/// per-item CRDT-selective undo: undoing the user's typing restores the whole
-/// pre-typing snapshot, so an untracked proposal applied after it is undone too.
-const _snapshotUndo = 'snapshot-based undo (TwUndoManager) restores the whole '
-    'document: an untracked proposal is not kept across the user\'s undo '
-    '(TS: Y.UndoManager selective per-item undo)';
-
-/// `ReplaceSuggestionInput` has no `order` / `noCoalesce` fields in Dart, so
-/// the replace's deletion record of a proposal is minted without an `order`.
-const _replaceOrder = 'ReplaceSuggestionInput lacks TS `order`: a proposal '
-    "replace's deletion record has no mint order (needs suggestion_ops "
-    'threading)';
-
 final EditorConfig _config = h.configWith(containerWidth: 800);
 
 EditorConfig _suggesting(String author) =>
@@ -205,8 +192,7 @@ void main() {
     for (final (label, edit) in undoCases) {
       test(
           "is NOT in the user's undo stack ($label): Ctrl+Z undoes the typing, "
-          'the proposal is kept; redo restores the typing',
-          skip: _snapshotUndo, () {
+          'the proposal is kept; redo restores the typing', () {
         final (:typed, :after, :p1, :p2, :proposal) = _typedThenProposed(edit);
         final proposedText = [_textOf(after, p1), _textOf(after, p2)];
         final runs2 = _runsOf(after, p2);
@@ -274,8 +260,7 @@ void main() {
 
     test(
         "a proposal whose every tagged char the user's undo removes is hidden, "
-        "and dropped by its group's resolve",
-        skip: _snapshotUndo, () {
+        "and dropped by its group's resolve", () {
       // Formats exactly the typed "!".
       final (:typed, :after, :p1, :p2, :proposal) = _typedThenProposed((_, p) =>
           ProposedFormatEdit(
@@ -646,7 +631,7 @@ void main() {
       expect(orders(back), orders(proposed.document));
     });
 
-    test('every proposal record carries a mint order', skip: _replaceOrder, () {
+    test('every proposal record carries a mint order', () {
       final (:s, :p1, :p2) = _twoParagraphs();
       final proposed = _run(s, _config, [ProposeAction(_proposalFor(p1, p2))]);
       expect(getSuggestions(proposed.document).every((x) => x.order != null),

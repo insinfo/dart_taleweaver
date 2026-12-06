@@ -357,7 +357,13 @@ void main() {
       // Start-aligned (initial style): every line starts at the edge, and
       // the last line measures its full 5 glyphs.
       expect(lines.map((l) => l.x), [0, 0, 0]);
-      expect(lines.last.width, 5 * _charWidth);
+      // The line spans the whole available band (TS); the content of the
+      // last line measures its full 5 glyphs.
+      expect(lines.last.width, 64);
+      expect(
+          lines.last.children.whereType<TextRunBox>().last.x +
+              lines.last.children.whereType<TextRunBox>().last.width,
+          5 * _charWidth);
 
       final centered = layoutInlineSpans(
         spans: [
@@ -371,11 +377,12 @@ void main() {
       );
       // Trailing spaces hang: "alpha" (40) and "beta" (32) are centered by
       // their visible glyphs, not their trailing space.
-      expect(centered.map((l) => l.x), [12, 16, 12]);
-      // Runs are line-relative (the offset lives on the line only), so the
-      // absolute first glyph = line.x + run.x is not shifted twice.
+      // The line spans the band (TS `buildLineWithFragments`); the alignment
+      // offset lives on the runs only, so the absolute first glyph = line.x +
+      // run.x is not shifted twice.
+      expect(centered.map((l) => l.x), [0, 0, 0]);
       expect(centered.map((l) => l.children.whereType<TextRunBox>().first.x),
-          [0, 0, 0]);
+          [12, 16, 12]);
       final right = layoutInlineSpans(
         spans: [
           StyledInlineSpan(text: 'alpha beta gamma', style: node.computedStyle!)
@@ -386,7 +393,8 @@ void main() {
         maxInlineSize: 64,
         textAlignOverride: 'right',
       );
-      expect(right.map((l) => l.x), [24, 32, 24]);
+      expect(right.map((l) => l.children.whereType<TextRunBox>().first.x),
+          [24, 32, 24]);
     });
 
     test('plain-text layout keeps the advance of the cluster after a break',

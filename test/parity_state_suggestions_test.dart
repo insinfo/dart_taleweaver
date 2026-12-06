@@ -404,10 +404,6 @@ void main() {
       expect(resolved.state.doc.suggestions.length, 1);
       expect(recJson(resolved.state.doc, 's-resolve'), rec.toJson());
       expect(history.canUndo, isFalse);
-    },
-        skip: 'TwUndoManager.undo restores whole before-snapshots, so it also '
-            'reverts writes made outside the captured entry (upstream Yjs undo '
-            'reverts only the undone transaction\'s own changes). Fixing this '
-            'needs a per-entry delta restore in tw_undo_manager.dart.');
+    });
   });
 }

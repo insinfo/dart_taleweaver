@@ -13,9 +13,11 @@ import '../styles/style.dart';
 import '../styles/tab_stops.dart';
 import '../styles/writing_mode.dart';
 import 'canvas_export.dart';
+import 'cursor/boundary_mark_index.dart';
 import 'cursor/hit_test.dart';
 import 'font_config.dart';
 import 'layout/layout_box.dart';
+import 'layout/line_extent.dart';
 import 'layout/page_box.dart';
 import 'layout/stacking_order.dart';
 import 'layout/transform_matrix.dart';
@@ -181,9 +183,15 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
         footnoteSeparatorColor,
       );
     }
-    for (final child in _pageChildren(page)) {
-      _paintBox(context, child, page.x, page.y,
-          imageCache: imageCache, document: document);
+    final priorMarkPage = _markPage;
+    _markPage = page;
+    try {
+      for (final child in _pageChildren(page)) {
+        _paintBox(context, child, page.x, page.y,
+            imageCache: imageCache, document: document);
+      }
+    } finally {
+      _markPage = priorMarkPage;
     }
     _paintDecorationUnderlines(context, decorations);
     if (caretPosition != null) {
@@ -377,9 +385,19 @@ void _paintBoxContent(
     context.fillStyle = style.backgroundColor.toJS;
     context.fillRect(x, y, box.width, box.height);
   }
+  if (box is MarkerBox && box.boundaryMark != null) {
+    _paintBoundaryMark(context, box, box.boundaryMark!, x, y);
+    return;
+  }
   if (style is ComputedStyle && box is! TextRunBox && box is! LineBox) {
     _paintBorders(context, x, y, box.width, box.height, style,
         resolveLogicalSides(_BoxSideContext(box.writingMode, box.direction)));
+  }
+  // Horizontal line (TS canvas-renderer `metadata.horizontalLine`): a thin
+  // #dadce0 rule, 8px inset each side, vertically centred.
+  if (box is BlockBox && box.metadata?.horizontalLine == true) {
+    context.fillStyle = '#dadce0'.toJS;
+    context.fillRect(x + 8, y + box.height / 2 - 0.5, box.width - 16, 1);
   }
   if (box is MarkerBox) {
     // TS marker arm: a generated glyph (footnote body number, list marker)
@@ -477,13 +495,83 @@ void _paintBoxContent(
         context.fillStyle = style.color.toJS;
         context.font = buildCssFontStringFromComputed(style);
       }
-      final hyphenAdvance = style is ComputedStyle
-          ? (style.fontSize is num ? (style.fontSize as num) * .5 : 8)
-          : 8;
+      // After the content's inline end (the line spans its available band).
+      final contentEnd = lineContentInlineEnd(box);
       _inInlineFrame(context, box, x, y, (ix, iy, inline, block) {
-        context.fillText('-', ix + inline - hyphenAdvance, iy + block);
+        context.fillText('-', ix + contentEnd, iy + block);
       });
     }
+  }
+}
+
+/// The page whose boundary-mark index clips the tracked ¶ marks being
+/// painted (TS `PaintState.markRoot`); set by [paintPage].
+PageBox? _markPage;
+
+/// A tracked ¶ (see [BoundaryMarkPlacement]), clipped to its visible rect
+/// from the boundary-mark index (cell border box, column gap, page box,
+/// float cap); a mark clipped away entirely is not painted (TS
+/// `paintBoundaryMark`):
+///
+///  - ¶: the glyph at the box origin, with its kind's underline / strike;
+///  - section kind: Word's double dotted rule across the box (caret → line
+///    end) with the label centred, underlined (insertion) / struck (join).
+///
+/// In the author colour. Glyph geometry follows this painter's text runs
+/// (alphabetic baseline at the box's block end).
+void _paintBoundaryMark(web.CanvasRenderingContext2D context, MarkerBox box,
+    BoundaryMarkPlacement placement, double x, double y) {
+  final page = _markPage;
+  final rect = page == null ? null : boundaryMarkRectOf(page, box);
+  if (page != null && rect == null) return;
+  final style = box.computedStyle;
+  if (style is! ComputedStyle) return;
+  final clipped =
+      rect != null && (rect.width < box.width || rect.height < box.height);
+  context.save();
+  try {
+    if (clipped) {
+      // The visible rect in this paint frame (the index frame differs by a
+      // constant).
+      context.beginPath();
+      context.rect(x + (rect.x - rect.glyphX), y + (rect.y - rect.glyphY),
+          rect.width, rect.height);
+      context.clip();
+    }
+    context.fillStyle = style.color.toJS;
+    context.font = buildCssFontStringFromComputed(style);
+    final label = placement.labelInlineSize;
+    _inInlineFrame(context, box, x, y, (ix, iy, inline, block) {
+      if (label == null) {
+        context.fillText(box.text, ix, iy + block);
+        if (style.underline) context.fillRect(ix, iy + block - 1, inline, 1);
+        if (style.lineThrough) {
+          context.fillRect(ix, iy + block * 0.5, inline, 1);
+        }
+        return;
+      }
+      final labelStart = math.max(0.0, (inline - label) / 2);
+      final mid = block / 2;
+      const gap = 6.0;
+      const dot = 2.0;
+      for (var p = 0.0; p + dot <= inline; p += 2 * dot) {
+        if (p + dot > labelStart - gap && p < labelStart + label + gap) {
+          continue;
+        }
+        for (final off in const [-1.5, 1.5]) {
+          context.fillRect(ix + p, iy + mid + off - 0.5, dot, 1);
+        }
+      }
+      context.fillText(box.text, ix + labelStart, iy + block);
+      if (style.underline) {
+        context.fillRect(ix + labelStart, iy + block - 1, label, 1);
+      }
+      if (style.lineThrough) {
+        context.fillRect(ix + labelStart, iy + block * 0.5, label, 1);
+      }
+    });
+  } finally {
+    context.restore();
   }
 }
 

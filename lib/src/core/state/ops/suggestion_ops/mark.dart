@@ -5,10 +5,12 @@ import '../../attrs.dart';
 
 import '../../block_id.dart';
 import '../../block_position.dart';
+import '../../bookmarks.dart';
 import '../../break_suggestions.dart';
 import '../../break_tags.dart';
 import '../../grapheme_snap.dart';
 import '../../inline_content.dart';
+import '../../span_iteration.dart' show clipSpanToText;
 import '../../state.dart';
 import '../../suggestions.dart';
 import '../../tw_doc.dart';
@@ -154,6 +156,16 @@ class MarkDeletionPlan {
   /// carries a live deletion): [markDeletion] is then an identity no-op.
   final bool changesAny;
 
+  /// The bookmarks the deletion's PHYSICAL removals (the deleter's own pending
+  /// insertions) remove — one [bookmarksRemovedBy] over all of them: their
+  /// markers go with the struck text.
+  final Set<String> removedBookmarks;
+
+  /// Where a suggested replacement goes: the start of the span's text
+  /// (`clipSpanToText`), or where a removed bookmark's start marker just
+  /// before it was (as `bookmarkDeletionSpan`). Post-strike coordinates.
+  final Position? seam;
+
   const MarkDeletionPlan({
     required this.writes,
     this.steps = const [],
@@ -162,7 +174,47 @@ class MarkDeletionPlan {
     required this.reusing,
     required this.kind,
     this.changesAny = true,
+    this.removedBookmarks = const {},
+    this.seam,
   });
+}
+
+/// The deleter's own pending-insertion runs of `items[rangeStart, rangeEnd)`
+/// (adjacent ones joined). Port of `ownInsertionRuns` (`suggestion-ops.ts`).
+List<({int from, int to})> ownInsertionRuns(
+  List<InlineItem> items,
+  int rangeStart,
+  int rangeEnd,
+  String author,
+  TwDoc doc,
+) {
+  final out = <({int from, int to})>[];
+  var pos = 0;
+  for (final item in items) {
+    if (pos >= rangeEnd) break;
+    final len = item is TextItem ? item.text.length : 1;
+    final lo = pos > rangeStart ? pos : rangeStart;
+    final hi = pos + len < rangeEnd ? pos + len : rangeEnd;
+    if (lo < hi && isOwnInsertion(item, author, doc)) {
+      if (out.isNotEmpty && out.last.to == lo) {
+        out[out.length - 1] = (from: out.last.from, to: hi);
+      } else {
+        out.add((from: lo, to: hi));
+      }
+    }
+    pos += len;
+  }
+  return out;
+}
+
+/// [items] without the markers of the [removed] bookmarks.
+List<InlineItem> _withoutRemovedBookmarkMarkers(
+    List<InlineItem> items, Set<String> removed) {
+  if (removed.isEmpty) return items;
+  return [
+    for (final it in items)
+      if (!removed.contains(bookmarkIdOf(it))) it,
+  ];
 }
 
 /// One ¶ a suggested deletion acts on: keyed with the deletion id, or — the
@@ -293,6 +345,7 @@ OperationResult markDeletion(State state, Span span, SuggestionMintInput input,
         input.author,
         customEquals,
         'markDeletion',
+        removedBookmarks: plan.removedBookmarks,
       );
     }
     // The ¶s inside the span (after the strikes).
@@ -349,6 +402,32 @@ MarkDeletionPlan? planMarkDeletion(
   var taggedAny = steps.any((m) => !m.remove);
   var changesAny = steps.isNotEmpty;
 
+  // The physical removals (the deleter's own pending insertions) are a
+  // deletion: the bookmark rule judges them together (kept content between
+  // them breaks the run).
+  final parts = <DeletedPart>[];
+  var gap = false;
+  for (final seg in plan.segments) {
+    final items = seg.block.inlineContent?.items;
+    if (items == null || seg.rangeStart >= seg.rangeEnd) continue;
+    final own = ownInsertionRuns(
+        items, seg.rangeStart, seg.rangeEnd, input.author, doc);
+    for (final o in own) {
+      parts.add(DeletedPart(
+        items: items,
+        from: o.from,
+        to: o.to,
+        id: seg.block.id.value,
+        afterGap: gap,
+      ));
+      gap = false;
+    }
+    if (own.isEmpty && hasContent(items, seg.rangeStart, seg.rangeEnd)) {
+      gap = true;
+    }
+  }
+  final removedBookmarks = bookmarksRemovedBy(parts);
+
   for (final seg in plan.segments) {
     if (seg.rangeStart >= seg.rangeEnd) continue;
     final content = seg.block.inlineContent;
@@ -361,6 +440,7 @@ MarkDeletionPlan? planMarkDeletion(
       decision.id,
       input.author,
       doc,
+      removedBookmarks: removedBookmarks,
     );
     if (result.tagged) taggedAny = true;
     if (result.changed) changesAny = true;
@@ -375,6 +455,15 @@ MarkDeletionPlan? planMarkDeletion(
     ));
   }
 
+  // The seam: where a suggested replacement goes — the start of the span's
+  // text, or where a removed bookmark's start marker just before it was.
+  final textStart = clipSpanToText(state, span).anchor;
+  final startItems =
+      resolveBlock(state, textStart.blockId)?.block.inlineContent?.items ??
+          const <InlineItem>[];
+  final seamOffset = widenOverBookmarkMarkers(
+      startItems, textStart.offset, 'backward', removedBookmarks);
+
   return MarkDeletionPlan(
     writes: writes,
     steps: steps,
@@ -383,7 +472,37 @@ MarkDeletionPlan? planMarkDeletion(
     reusing: decision.reusing,
     kind: plan.kind,
     changesAny: changesAny,
+    removedBookmarks: removedBookmarks,
+    seam: Position(
+      blockId: textStart.blockId,
+      offset: seamOffset -
+          _removedMarkersBefore(startItems, seamOffset, removedBookmarks),
+    ),
   );
+}
+
+/// The [removed] bookmarks' markers in `items[0, offset)` (units a strike
+/// deletes before [offset]).
+int _removedMarkersBefore(
+    List<InlineItem> items, int offset, Set<String> removed) {
+  if (removed.isEmpty) return 0;
+  var pos = 0;
+  var n = 0;
+  for (final it in items) {
+    if (pos >= offset) break;
+    if (removed.contains(bookmarkIdOf(it))) n++;
+    pos += it is TextItem ? it.text.length : 1;
+  }
+  return n;
+}
+
+/// Where a suggested replacement of [span] by [author] inserts its text (the
+/// post-strike seam of [planMarkDeletion]); the span's text start when
+/// nothing would be struck.
+Position suggestedReplacementSeam(State state, Span span, String author) {
+  final plan = planMarkDeletion(state, span,
+      SuggestionMintInput(id: SuggestionId(''), author: author, createdAt: 0));
+  return plan?.seam ?? clipSpanToText(state, span).anchor;
 }
 
 /// True iff [attrs] carry a deletion id whose record exists (a live deletion).
@@ -398,8 +517,9 @@ DeletionRebuild rebuildBlockForDeletion(
   int rangeEnd,
   SuggestionId id,
   String author,
-  TwDoc doc,
-) {
+  TwDoc doc, {
+  Set<String> removedBookmarks = const {},
+}) {
   final out = <InlineItem>[];
   var tagged = false;
   var changed = false;
@@ -457,7 +577,9 @@ DeletionRebuild rebuildBlockForDeletion(
       out.add(TextItem(text: after, attrs: item.attrs));
     }
   }
-  return DeletionRebuild(items: out, tagged: tagged, changed: changed);
+  final kept = _withoutRemovedBookmarkMarkers(out, removedBookmarks);
+  if (kept.length != out.length) changed = true;
+  return DeletionRebuild(items: kept, tagged: tagged, changed: changed);
 }
 
 bool isOwnInsertionAttrs(
@@ -486,8 +608,9 @@ bool applyDeletionStrikeInTx(
   SuggestionId id,
   String author,
   Map<String, AttrEqualsFn>? customEquals,
-  String opName,
-) {
+  String opName, {
+  Set<String> removedBookmarks = const {},
+}) {
   final yBlock = kind == ResolvedBlockKind.embed
       ? doc.getEmbedContentMap(blockId.value)
       : (kind == ResolvedBlockKind.template
@@ -502,9 +625,12 @@ bool applyDeletionStrikeInTx(
   // The range is snapped OUT to grapheme boundaries once (upstream).
   final (start, end) = snapRange(yItems, rangeStart, rangeEnd);
   final tagged = _strikeBlockRange(yItems, start, end, id, author, doc);
+  // The removed bookmarks' markers go with the struck text (upstream: one
+  // `deleteUnits` with the plan's `removedBookmarks`).
+  final kept = _withoutRemovedBookmarkMarkers(yItems, removedBookmarks);
 
   yBlock['inlineContent'] =
-      InlineContent(mergeAdjacentSameAttrsTextItems(yItems, customEquals));
+      InlineContent(mergeAdjacentSameAttrsTextItems(kept, customEquals));
   doc.markDirty(blockId.value);
   return tagged;
 }

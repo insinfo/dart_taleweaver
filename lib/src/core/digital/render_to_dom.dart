@@ -6,6 +6,7 @@ import 'package:web/web.dart' as web;
 
 import '../cascade/attr_registry.dart';
 import '../cascade/cascade_pass.dart';
+import '../cascade/compose.dart';
 import '../components/component_definition.dart';
 import '../components/component_registry.dart';
 import '../render/render.dart';
@@ -206,7 +207,7 @@ web.Node? _elementBoxToDom(
   // before the generated list marker.
   _decorate(element, box, decorations, document);
   if (display == 'list-item') {
-    _renderListMarker(element, box.computedStyle?.markerText, document);
+    _renderListMarker(element, box, document);
   }
   return element;
 }
@@ -1537,17 +1538,27 @@ void _appendChildren(
 
 void _renderListMarker(
   web.Element listItem,
-  String? markerText,
+  ElementBox item,
   web.Document document,
 ) {
+  final itemCs = item.computedStyle;
+  final markerText = itemCs?.markerText;
   if (markerText == null || markerText.isEmpty) return;
+  // The marker's character props: the ¶'s (`list.markerStyle`, Word formats
+  // the number with the ¶'s rPr), as print's marker box — only what differs
+  // from the item's.
+  final markerStyle = item.metadata?.list?.markerStyle;
+  final own = markerStyle == null || itemCs == null
+      ? ''
+      : _characterCss(composeComputed(markerStyle, itemCs), itemCs);
   final marker = document.createElement('span');
   marker.setAttribute('data-tw-marker', '');
   marker.setAttribute('contenteditable', 'false');
   marker.setAttribute(
     'style',
     'position: absolute; inset-inline-start: 0; inset-block-start: 0; '
-        'user-select: none; pointer-events: none; white-space: nowrap',
+        'user-select: none; pointer-events: none; white-space: nowrap'
+        '${own.isNotEmpty ? '; $own' : ''}',
   );
   marker.appendChild(document.createTextNode(markerText));
   // It is appended after text/filler, but pinned to the first line.  This keeps

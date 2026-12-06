@@ -72,6 +72,8 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
           options.onSave?.call(editorState);
           _setSaveState('Salvo');
         }, large: true),
+        _commandCallback('save-docx', 'Salvar como DOCX', _saveDocx,
+            large: true),
         _commandCallback('export', 'Exportar', () {
           // The lossless built-in transport is binary.  The host application
           // owns the download/storage UI and can choose another serializer in
@@ -83,7 +85,7 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
             large: true),
       ]))
       ..appendChild(_messageGroup('Integração',
-          'Use os callbacks de arquivo para conectar DOCX, Delta e o armazenamento do aplicativo.'));
+          'Abrir DOCX e Salvar como DOCX funcionam sem configuração; use os callbacks de arquivo para conectar outros conversores e o armazenamento do aplicativo.'));
     return panel;
   }
 
@@ -546,7 +548,7 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
         'zoom-out' ||
         'zoom-in' =>
           TaleweaverEditorIcon.line,
-        'save' => TaleweaverEditorIcon.save,
+        'save' || 'save-docx' => TaleweaverEditorIcon.save,
         'find' => TaleweaverEditorIcon.find,
         _ => TaleweaverEditorIcon.rectangle,
       };

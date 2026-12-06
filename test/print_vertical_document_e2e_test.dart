@@ -19,6 +19,7 @@ import 'package:taleweaver/src/core/editor/editor.dart';
 import 'package:taleweaver/src/core/editor/editor_action.dart';
 import 'package:taleweaver/src/core/editor/editor_state.dart';
 import 'package:taleweaver/src/core/print/cursor/line_flatten.dart';
+import 'package:taleweaver/src/core/print/layout/layout_box.dart';
 import 'package:taleweaver/src/core/print/layout/page_box.dart';
 import 'package:taleweaver/src/core/print/layout/page_config.dart';
 import 'package:taleweaver/src/core/print/page_slots.dart';
@@ -260,7 +261,9 @@ void main() {
       expect(slot.x + slot.width, _sheetW, reason: 'block-start = right edge');
       final line = getLineIndex(page).linesOf(bid('hp')).single;
       expect(line.line.writingMode, WritingMode.horizontalTb);
-      expect(line.line.width, headerText.length * 8);
+      // The line spans the slot's band; its runs measure the text.
+      final runs = line.line.children.whereType<TextRunBox>();
+      expect(runs.fold(0.0, (w, r) => w + r.width), headerText.length * 8);
       expect(line.line.height, 16);
     });
 
@@ -274,7 +277,8 @@ void main() {
       final line = getLineIndex(page).linesOf(bid('hp')).single;
       expect(line.line.writingMode, WritingMode.verticalRl);
       expect(line.line.width, 16);
-      expect(line.line.height, headerText.length * 8);
+      final runs = line.line.children.whereType<TextRunBox>();
+      expect(runs.fold(0.0, (w, r) => w + r.height), headerText.length * 8);
       expect(line.absoluteX, _sheetW - 16, reason: 'right edge, block 0');
       expect(line.absoluteY, 72, reason: 'inline-start margin');
     });

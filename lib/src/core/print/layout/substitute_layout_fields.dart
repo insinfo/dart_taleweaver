@@ -289,7 +289,8 @@ class _SubstContext {
             computedStyle: b.computedStyle,
             usedStyle: b.usedStyle,
             children: kids,
-            ownerBlockId: b.ownerBlockId);
+            ownerBlockId: b.ownerBlockId,
+            metadata: b.metadata);
       case TableBox():
         final kids = _children(b.children);
         if (kids == null) return b;
@@ -376,9 +377,9 @@ class _SubstContext {
 
   LineBox _line(LineBox line) {
     var children = line.children;
-    var lineWidth = line.width;
-    var lineX = line.x;
-    var lineInlineOffset = line.inlineOffset;
+    // The line spans its available band (TS): a grown atom shifts the RUNS
+    // by the alignment anchor shift; the line geometry stays.
+    var contentShift = 0.0;
     var changed = false;
     for (var i = 0; i < children.length; i++) {
       final run = children[i];
@@ -412,7 +413,6 @@ class _SubstContext {
             text: value,
             width: needed,
             inlineSize: needed,
-            // Runs are line-relative: the anchor shift moves the LINE only.
             x: run.x,
             inlineOffset: run.inlineOffset,
             clusters: _growClusters(run.clusters, delta),
@@ -428,20 +428,24 @@ class _SubstContext {
         }
       }
       children = next;
-      lineWidth += delta;
-      lineX += anchorShift;
-      lineInlineOffset += anchorShift;
+      contentShift += anchorShift;
     }
     if (!changed) return line;
+    if (contentShift != 0) {
+      children = [
+        for (final c in children)
+          c is MarkerBox ? c : translateLayoutBox(c, contentShift, 0),
+      ];
+    }
     return LineBox(
         key: line.key,
-        inlineOffset: lineInlineOffset,
+        inlineOffset: line.inlineOffset,
         blockOffset: line.blockOffset,
-        inlineSize: lineWidth,
+        inlineSize: line.inlineSize,
         blockSize: line.blockSize,
-        x: lineX,
+        x: line.x,
         y: line.y,
-        width: lineWidth,
+        width: line.width,
         height: line.height,
         writingMode: line.writingMode,
         direction: line.direction,

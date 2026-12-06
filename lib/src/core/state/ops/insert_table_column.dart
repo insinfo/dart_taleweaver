@@ -12,6 +12,7 @@ import '../table_column_widths.dart';
 import '../table_context.dart';
 import '../tw_doc.dart';
 import 'set_block_attrs.dart';
+import 'table_implicit_cells.dart';
 
 enum ColumnPosition { left, right }
 
@@ -51,10 +52,12 @@ OperationResult insertTableColumn(
   ColumnPosition position,
   IdAllocator allocator,
 ) {
-  final plan = planInsertTableColumn(state, ctx, position, allocator);
-  return applyOperation(state, (doc) {
-    insertTableColumnInTx(doc, plan);
-  });
+  return runTableContextOp<InsertTableColumnPlan>(
+    state,
+    ctx,
+    (s, c) => planInsertTableColumn(s, c, position, allocator),
+    insertTableColumnInTx,
+  );
 }
 
 InsertTableColumnPlan planInsertTableColumn(

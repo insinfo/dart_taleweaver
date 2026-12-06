@@ -11,6 +11,7 @@ import '../tw_doc.dart';
 import 'remove_block.dart';
 import 'set_block_attrs.dart';
 import 'table_header_rows.dart';
+import 'table_implicit_cells.dart';
 
 class _DeleteTableRowSpanAwareBump {
   final BlockId cellId;
@@ -55,11 +56,8 @@ class DeleteTableRowSpanAwarePlan {
 }
 
 OperationResult deleteTableRowSpanAware(State state, TableContext ctx) {
-  final plan = planDeleteTableRowSpanAware(state, ctx);
-  if (plan == null) return OperationResult(state: state, dirtyIds: {});
-  return applyOperation(state, (doc) {
-    deleteTableRowSpanAwareInTx(doc, plan);
-  });
+  return runTableContextOp<DeleteTableRowSpanAwarePlan>(
+      state, ctx, planDeleteTableRowSpanAware, deleteTableRowSpanAwareInTx);
 }
 
 DeleteTableRowSpanAwarePlan? planDeleteTableRowSpanAware(

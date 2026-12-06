@@ -229,6 +229,26 @@ O seletor no canto alterna o tipo de tabulação; clique na régua para criar um
 stop e use o menu de contexto do marcador para removê-lo. A guia **Layout**
 também oferece diálogos de margens e de tamanho do papel em centímetros.
 
+### Hifenização na impressão/PDF
+
+O modo digital (DOM) usa a hifenização nativa do navegador (`hyphens: auto`
+com o atributo `lang`). O layout de impressão em Canvas/PDF usa o hifenizador
+Liang em Dart, que — como no TS — vem desligado por padrão. Para hifenizar
+cada parágrafo pelos padrões da sua língua (`lang`: `pt`, `pt-BR`, `pt-PT`,
+`en`, `en-US`), passe o hifenizador multilíngue ao driver:
+
+```dart
+final driver = LayoutDriver(LayoutConfig(
+  shaper: shaper,
+  registry: registry,
+  hyphenator: multilingualHyphenator, // pt-BR (hyph-pt, BSD-3) + en-US
+));
+```
+
+Para uma única língua, use `ptBrHyphenator` ou
+`hyphenatorForLanguage('pt-BR')`. A quebra só ocorre em texto com
+`hyphens: auto`.
+
 ## Arquivo: Delta e DOCX
 
 A guia **Arquivo** contém **Abrir Delta**, **Exportar Delta** e **Abrir DOCX**.

@@ -13,11 +13,12 @@ import 'yjs_parity_helper.dart';
 
 void main() {
   test('the root named "" can be declared after content arrived', () {
-    final a = YDoc(clientId: 1);
+    // the deleted content is restored below: it must not be gc'd
+    final a = YDoc(clientId: 1, gc: false);
     a.getText('').insert(0, 'Hello World');
     a.getText('').delete(5, 6);
     a.getText('').format(0, 2, {'bold': true});
-    final b = YDoc(clientId: 2);
+    final b = YDoc(clientId: 2, gc: false);
     final events = <Object>[];
     b.onAfterTransaction(events.add);
     applyUpdate(b, encodeStateAsUpdate(a));
@@ -80,7 +81,8 @@ void main() {
   });
 
   test('content ids of V2 updates and V2 intersection', () {
-    final src = YDoc(clientId: 7);
+    // the deletion is dropped below: the deleted content must not be gc'd
+    final src = YDoc(clientId: 7, gc: false);
     src.getArray('a').insert(0, [1, 2, 3, 4]);
     src.getArray('a').delete(1, 1);
     final updateV2 = encodeStateAsUpdateV2(src);

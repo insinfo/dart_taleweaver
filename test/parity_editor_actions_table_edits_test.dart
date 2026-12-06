@@ -281,14 +281,6 @@ void _expectNoOp(Editor editor, EditorAction action) {
   expect(editor.selection, before.selection);
 }
 
-/// TS reads a missing grid slot as an implicit cell (the Yjs read-model
-/// grid), so these tables are never ragged; Dart's `resolveTableContext`
-/// flags them ragged and the table actions refuse them.
-const _raggedSkip = 'tw_doc grid has no implicit cells: '
-    'resolveTableContext reports the table ragged and the reducer no-ops '
-    '(state/table_context.dart + every table op would need implicit-cell '
-    'materialization)';
-
 void main() {
   group('handleInsertTableRow — INSERT_TABLE_ROW (P15a.S2)', () {
     test('no-ops when the caret is not inside a table', () {
@@ -306,7 +298,7 @@ void main() {
       final rows = getChildIds(editor.document, tableId);
       expect(rows, hasLength(3));
       expect(getChildIds(editor.document, rows[1]), hasLength(2));
-    }, skip: _raggedSkip);
+    });
 
     test("inserts a row below the caret's row; the table grows from 2 to 3",
         () {
@@ -414,7 +406,7 @@ void main() {
       editor.dispatch(const DeleteTableRowAction());
       expect(identical(editor.document, before.document), isFalse);
       expect(getChildIds(editor.document, tableId), hasLength(1));
-    }, skip: _raggedSkip);
+    });
 
     test(
         'routes a WELL-FORMED SPANNED table to the span-aware op: a covering rowSpan shrinks + caret lands',
@@ -526,7 +518,7 @@ void main() {
       for (final row in getChildIds(editor.document, tableId)) {
         expect(getChildIds(editor.document, row), hasLength(3));
       }
-    }, skip: _raggedSkip);
+    });
 
     test(
         'routes a WELL-FORMED SPANNED table to the span-aware op: a crossing colSpan grows',
@@ -586,7 +578,7 @@ void main() {
       for (final row in getChildIds(editor.document, tableId)) {
         expect(getChildIds(editor.document, row), hasLength(1));
       }
-    }, skip: _raggedSkip);
+    });
 
     test(
         'routes a WELL-FORMED SPANNED table to the span-aware op: covering colSpan shrinks, the 1×1 is removed, caret lands',
@@ -682,7 +674,7 @@ void main() {
       expect(identical(editor.document, before.document), isFalse);
       expect(getBlock(editor.document, _b('A'))!.attrs['colSpan'], isNull);
       expect(getChildIds(editor.document, _b('r0')), hasLength(3));
-    }, skip: _raggedSkip);
+    });
 
     test(
         'unmerges a colSpan-2 cell: row0 grows to 2 cells, the survivor drops its span, caret stays',
@@ -767,6 +759,72 @@ void main() {
       expect(identical(editor.document, before.document), isFalse);
       expect(getBlock(editor.document, _b('A'))!.attrs['colSpan'], 2);
       expect(getBlock(editor.document, _b('A'))!.attrs['rowSpan'], 2);
-    }, skip: _raggedSkip);
+    });
+  });
+
+  // Dart-side coverage of the grid model's implicit cells: the table ops
+  // materialize them inside their own transaction.
+  group('implicit cells (grid model)', () {
+    test('a no-op on a holed table stays a true no-op (nothing materialized)',
+        () {
+      final editor = _at(_colSpanDoc(withB: true), 'Cp');
+      final grid = buildTableGrid(editor.document, _b('table'))!;
+      final implicit = grid.implicitCells.single.cellId;
+      _expectNoOp(editor, const SplitCellAction());
+      expect(getBlock(editor.document, implicit), isNull);
+      expect(getChildIds(editor.document, _b('r1')), [_b('C'), _b('D')]);
+    });
+
+    test('the op materializes the implicit cell at its grid slot', () {
+      final editor = _editorWith(_raggedInit());
+      final tableId = _findTableId(editor.document);
+      final rows = getChildIds(editor.document, tableId);
+      final implicit = resolveTableContext(
+              editor.document, _firstCellParagraph(editor.document, tableId))!
+          .cellIdsByRow[1][1];
+      expect(implicit.value, '${rows[1].value}|${tableId.value}:c1');
+      expect(getBlock(editor.document, implicit), isNull);
+      _selectInto(editor, _firstCellParagraph(editor.document, tableId));
+      editor.dispatch(const InsertTableColumnAction('right'));
+      final row1 = getChildIds(editor.document, rows[1]);
+      expect(row1, hasLength(3));
+      // The implicit (1,1) slot is now a real cell holding one empty ¶,
+      // pushed right by the inserted column.
+      expect(row1[2], implicit);
+      final cell = getBlock(editor.document, implicit)!;
+      expect(cell.type, 'table-cell');
+      final para = getBlock(editor.document, cell.firstChildId!)!;
+      expect(para.type, 'paragraph');
+      expect(para.inlineContent!.items, isEmpty);
+      final grid = buildTableGrid(editor.document, tableId)!;
+      expect(grid.implicitCells, isEmpty);
+    });
+
+    test('one undo entry: UNDO restores the hole along with the edit', () {
+      final editor = _editorWith(_raggedInit());
+      final tableId = _findTableId(editor.document);
+      final rows = getChildIds(editor.document, tableId);
+      _selectInto(editor, _firstCellParagraph(editor.document, tableId));
+      editor.dispatch(const InsertTableColumnAction('right'));
+      expect(getChildIds(editor.document, rows[1]), hasLength(3));
+      editor.dispatch(const UndoAction());
+      expect(getChildIds(editor.document, rows[1]), hasLength(1));
+      expect(buildTableGrid(editor.document, tableId)!.implicitCells,
+          hasLength(1));
+    });
+
+    test('DELETE_TABLE_ROW lands the caret in the materialized implicit cell',
+        () {
+      final editor = _editorWith(_raggedInit());
+      final tableId = _findTableId(editor.document);
+      final rows = getChildIds(editor.document, tableId);
+      _selectInto(editor, _cellParagraph(editor.document, tableId, 0, 1));
+      editor.dispatch(const DeleteTableRowAction());
+      expect(getChildIds(editor.document, tableId), [rows[1]]);
+      final cells = getChildIds(editor.document, rows[1]);
+      expect(cells, hasLength(2));
+      expect(editor.selection.focus.blockId,
+          getBlock(editor.document, cells[1])!.firstChildId);
+    });
   });
 }

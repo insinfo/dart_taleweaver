@@ -310,7 +310,7 @@ void main() {
   });
 
   test('testGcIdSetBasic', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     final yarr = doc.getArray('array');
     yarr.insert(0, ['a', 'b', 'c', 'd']);
     yarr.delete(1, 2); // delete 'b' (clock 1) and 'c' (clock 2)
@@ -336,7 +336,7 @@ void main() {
   });
 
   test('testGcIdSetPartialRange', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     final yarr = doc.getArray('array');
     yarr.insert(0, ['a', 'b', 'c', 'd', 'e']);
     yarr.delete(1, 4); // clocks 1..4, retained because gc is off
@@ -356,7 +356,7 @@ void main() {
   });
 
   test('testGcIdSetSkipsLiveContent', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     final yarr = doc.getArray('array');
     yarr.insert(0, ['a', 'b', 'c']);
     yarr.delete(1, 1); // delete only 'b'
@@ -371,7 +371,7 @@ void main() {
   });
 
   test('testGcIdSetIdempotent', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     final yarr = doc.getArray('array');
     yarr.insert(0, ['a', 'b', 'c']);
     yarr.delete(0, 2);
@@ -384,7 +384,7 @@ void main() {
   });
 
   test('testGcIdSetRespectsKeep', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     final yarr = doc.getArray('array');
     yarr.insert(0, ['a', 'b', 'c']);
     yarr.delete(1, 1); // delete 'b' (clock 1)

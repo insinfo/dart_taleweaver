@@ -412,6 +412,8 @@ Edit applyProposal(
         insertionId: insId,
         author: proposal.author,
         createdAt: createdAt,
+        order: nextSuggestionOrder(),
+        noCoalesce: true,
       );
       final res = replaceWithSuggestedFragment(
         document,
@@ -448,6 +450,8 @@ Edit applyProposal(
         insertionId: insId,
         author: proposal.author,
         createdAt: createdAt,
+        order: nextSuggestionOrder(),
+        noCoalesce: true,
       );
       step(
         replaceWithSuggestion(document, span, replaceEdit.text, attrs, input),

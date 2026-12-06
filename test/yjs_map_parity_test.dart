@@ -431,7 +431,7 @@ void main() {
   });
 
   test('testAttributedContent', () {
-    final ydoc = YDoc(); // the Dart port never garbage-collects (gc: false)
+    final ydoc = YDoc(gc: false);
     final ymap = ydoc.getMap('');
     YAbstractRenderer? renderer;
     ydoc.onAfterTransaction((tr) {

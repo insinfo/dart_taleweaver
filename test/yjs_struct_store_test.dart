@@ -79,10 +79,13 @@ void main() {
     final doc = YDoc(clientId: 45);
     final text = doc.getText('body');
     text.insert(0, 'a');
-    final first = doc.store.get(const YId(45, 0));
     final snapshot = createSnapshot(doc);
     text.insert(1, 'b');
-    final second = doc.store.get(const YId(45, 1));
+    // the two insertions are merged into one struct (Yjs `tryMerge`), so
+    // the membership is checked on the individual items
+    final first = YItem(const YId(45, 0), 1, 'a', parent: 'body');
+    final second = YItem(const YId(45, 1), 1, 'b', parent: 'body');
+    expect(doc.store.get(const YId(45, 1)).length, 2);
     expect(snapshot.containsStruct(first), isTrue);
     expect(snapshot.containsStruct(second), isFalse);
   });
@@ -151,7 +154,7 @@ void main() {
   });
 
   test('snapshot materialization excludes updates after the boundary', () {
-    final source = YDoc(clientId: 46);
+    final source = YDoc(clientId: 46, gc: false);
     final text = source.getText('body');
     text.insert(0, 'before');
     final snapshot = createSnapshot(source);
@@ -163,7 +166,7 @@ void main() {
 
   test('snapshot materialization restores an item deleted after the boundary',
       () {
-    final source = YDoc(clientId: 47);
+    final source = YDoc(clientId: 47, gc: false);
     final array = source.getArray('items');
     array.push(['item1', 'item2']);
     final snapshot = createSnapshot(source);
@@ -175,7 +178,7 @@ void main() {
 
   test('snapshot materialization preserves nested attributes at its boundary',
       () {
-    final source = YDoc(clientId: 48);
+    final source = YDoc(clientId: 48, gc: false);
     final root = source.getMap('root');
     final nested = YMap()..set('value', 'before');
     root.set('nested', nested);

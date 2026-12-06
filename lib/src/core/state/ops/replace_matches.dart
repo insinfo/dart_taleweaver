@@ -5,21 +5,31 @@ library;
 
 import '../attrs.dart';
 import '../block_id.dart';
+import '../block_position.dart';
+import '../bookmarks.dart';
 import '../embed_content_cascade.dart';
 import '../find_matches.dart';
 import '../inline_content.dart';
 import '../mark_attrs.dart';
 import '../state.dart';
+import 'delete_range.dart' show bookmarkDeletionSpan;
 
 class BlockWrite {
   final BlockId blockId;
   final ResolvedBlockKind kind;
   final List<InlineItem> items;
 
+  /// Each replacement's start (descending, as applied): the span start widened
+  /// over a removed bookmark's start marker (`bookmarkDeletionSpan`) — the seam
+  /// the replacement text is written at. The block's first replacement is the
+  /// LAST entry.
+  final List<int> starts;
+
   const BlockWrite({
     required this.blockId,
     required this.kind,
     required this.items,
+    this.starts = const [],
   });
 }
 
@@ -33,26 +43,30 @@ class ReplaceAllPlan {
   });
 }
 
-List<InlineItem> _spliceRun(
+/// Replace units `[start, end)` of [items] with [text]: bookmark markers in the
+/// range whose bookmark is NOT in [removed] are kept (at the collapse point,
+/// after the replacement text); edge markers of [removed] bookmarks go
+/// (upstream `deleteUnits` + `writeReplacementText`).
+({List<InlineItem> items, List<InlineItem> deleted}) _spliceRun(
   List<InlineItem> items,
   int start,
   int end,
+  Set<String> removed,
   String text,
   ReadonlyAttrs attrs, [
   Map<String, AttrEqualsFn>? customEquals,
 ]) {
-  final content = InlineContent(items);
-  final split1 = splitInlineContentAtOffset(content, start);
-  final left = split1.$1;
-  final split2 = splitInlineContentAtOffset(content, end);
-  final right = split2.$2;
-
+  final res = deleteKeepingBookmarksItems(items, start, end, removed);
+  final split = splitInlineContentAtOffset(InlineContent(res.remaining), start);
   final mid = text.isEmpty
       ? <InlineItem>[]
       : <InlineItem>[TextItem(text: text, attrs: attrs)];
 
-  return mergeAdjacentTextItems([...left, ...mid, ...right],
-      customEquals: customEquals);
+  return (
+    items: mergeAdjacentTextItems([...split.$1, ...mid, ...split.$2],
+        customEquals: customEquals),
+    deleted: res.deleted,
+  );
 }
 
 ReplaceAllPlan planReplaceMatches(
@@ -96,6 +110,7 @@ ReplaceAllPlan planReplaceMatches(
     }
 
     var items = block.inlineContent!.items;
+    final starts = <int>[];
     // Upstream writes through `attrRegistryOf(doc)`: a registry-equal
     // neighbour's stored value wins (canonical storage).
     final equals = customEquals ??
@@ -107,22 +122,36 @@ ReplaceAllPlan planReplaceMatches(
       final m = blockMatches[i];
 
       final content = InlineContent(items);
-      final afterStart = splitInlineContentAtOffset(content, m.start).$2;
-      final removedSlice =
-          splitInlineContentAtOffset(InlineContent(afterStart), m.end - m.start)
-              .$1;
+      // attrs for the replacement = the run containing the match's FIRST char.
+      final attrs = attrsAtOffset(content, m.start);
+      // The span the deletion acts on: widened over the edge markers of the
+      // bookmarks the match covers ALL the content of (those are removed).
+      // Matches are applied descending, so [0, widened end) still reads as
+      // the original block.
+      final deletion = bookmarkDeletionSpan(
+        state,
+        Span(
+          anchor: Position(blockId: blockId, offset: m.start),
+          focus: Position(blockId: blockId, offset: m.end),
+        ),
+      );
+      final from = deletion.span.anchor.offset;
+      final to = deletion.span.focus.offset;
+      final spliced = _spliceRun(
+          items, from, to, deletion.removed, replacement, attrs, equals);
 
       collectEmbedContentSubtreeFromInlineContent(
         state,
-        InlineContent(removedSlice),
+        InlineContent(spliced.deleted),
         embedContentIdsToDelete,
       );
 
-      final attrs = attrsAtOffset(content, m.start);
-      items = _spliceRun(items, m.start, m.end, replacement, attrs, equals);
+      items = spliced.items;
+      starts.add(from);
     }
 
-    blockWrites.add(BlockWrite(blockId: blockId, kind: kind, items: items));
+    blockWrites.add(
+        BlockWrite(blockId: blockId, kind: kind, items: items, starts: starts));
   }
 
   return ReplaceAllPlan(

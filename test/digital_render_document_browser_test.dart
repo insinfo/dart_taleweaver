@@ -17,6 +17,7 @@ import 'package:taleweaver/src/core/state/block_id.dart';
 import 'package:taleweaver/src/core/state/block_position.dart';
 import 'package:taleweaver/src/core/state/build_document_from_tree.dart';
 import 'package:taleweaver/src/core/state/inline_content.dart';
+import 'package:taleweaver/src/core/state/list_defs.dart';
 import 'package:taleweaver/src/core/state/state.dart';
 import 'package:taleweaver/src/core/state/suggestions.dart';
 
@@ -113,14 +114,11 @@ void main() {
           '[data-block-id="${two.value}"] > br[data-tw-empty-line]');
       expect(br?.getAttribute('style'), contains('font-size: 40px'));
     },
-        skip: 'Needs changes outside the digital renderer: (1) the Dart '
-            'editor/state formatting path (SetFontSizeAction over an empty '
-            'paragraph\'s ¶, (E,0)–(C,0)) does not write the block\'s '
-            '`markAttrs`; (2) lib/src/core/render/render.dart emits no '
-            'empty-paragraph strut sentinel TextBox carrying `markAttrs` '
-            '(render-core.ts ~687). The DOM half (filler <br> takes the strut '
-            'run\'s character props) is ported in render_to_dom.dart and '
-            'covered by digital_render_to_dom_browser_test.dart.');
+        skip: 'Needs a Dart editor/state change (out of the renderers): '
+            'SetFontSizeAction over an empty paragraph\'s ¶, (E,0)–(C,0), '
+            'does not write the block\'s `markAttrs`. The DOM half (filler '
+            '<br> takes the strut run\'s character props) is covered by '
+            'digital_render_to_dom_browser_test.dart.');
 
     test(
         "a list marker takes its ¶ character props (`list.markerStyle` from "
@@ -148,14 +146,49 @@ void main() {
       expect(markers[0], isNot(contains('font-weight')));
       expect(markers[1], contains('font-weight'));
     },
-        skip: 'Needs changes outside the digital renderer: (1) Dart '
-            'ToggleListAction over a cross-block selection converts only the '
-            'focus block (one marker instead of two) and ToggleStyleAction at '
-            'a collapsed caret does not record the ¶\'s `markAttrs`; (2) '
-            'ListMetadata (lib/src/core/render/layout_metadata.dart) has no '
-            '`markerStyle` and render.dart does not stamp it from `markAttrs` '
-            '(render-core.ts withMarkerStyle). Once those exist, '
-            '_renderListMarker must append characterCss(composeComputed('
-            'markerStyle, itemCs), itemCs).');
+        skip: 'Needs a Dart editor/state change (out of the renderers): '
+            'ToggleStyleAction at a collapsed caret does not record the ¶\'s '
+            '`markAttrs` (TS stores the typing format on the paragraph mark). '
+            'The render/DOM half (render stamps `list.markerStyle`, the '
+            'marker appends its character CSS) is covered by the '
+            '`markAttrs` test below.');
+
+    test(
+        'a list marker takes its ¶ character props from `markAttrs` (render '
+        'stamps `list.markerStyle`; only what differs from the item)', () {
+      const def = ListDef(levels: [
+        ListLevelConfig(style: 'decimal', start: 1, restart: 'never'),
+      ]);
+      final state = buildDocumentFromTree(
+        const ContainerBlockNode(type: 'document', children: [
+          LeafBlockNode(
+            type: 'list-item',
+            attrs: {'listId': 'L1', 'listLevel': 0},
+            inlineContent: InlineContent([TextItem(text: 'one')]),
+          ),
+          LeafBlockNode(
+            type: 'list-item',
+            attrs: {'listId': 'L1', 'listLevel': 0},
+            markAttrs: {'bold': true, 'color': '#ff0000'},
+            inlineContent: InlineContent([TextItem(text: 'two')]),
+          ),
+        ]),
+        const {'L1': def},
+        productionAllocator,
+      );
+      final root =
+          renderDocumentToDom(state, _components, _attrs, web.document);
+      final markers = [
+        for (final m in _all(root, '[data-tw-marker]'))
+          m.getAttribute('style') ?? '',
+      ];
+      expect(markers, hasLength(2));
+      expect(markers[0], isNot(contains('font-weight')));
+      expect(markers[0], isNot(contains('color')));
+      expect(markers[1], contains('font-weight: bold'));
+      expect(markers[1], contains('color: #ff0000'));
+      // The positioning prefix is kept.
+      expect(markers[1], startsWith('position: absolute;'));
+    });
   });
 }

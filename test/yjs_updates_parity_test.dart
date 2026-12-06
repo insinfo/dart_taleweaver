@@ -358,9 +358,9 @@ void main() {
     final y1 = YDoc();
     applyUpdate(y1, v1);
     expect(ydoc.getMap('').get('k'), isNotNull);
-    // the intersected update only holds the first write of `k` (the Dart
-    // port keeps deleted content, like a `gc: false` doc)
-    expect(y1.getMap('').get('k'), 1);
+    // the intersected update only holds the first write of `k`, which was
+    // garbage collected when it was overwritten (gc is enabled by default)
+    expect(y1.getMap('').get('k'), isNull);
   });
 
   /// Selecting a sparse mid-stream range of content-ids must not drop the

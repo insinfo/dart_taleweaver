@@ -33,6 +33,7 @@ import '../state/inline_content.dart';
 import '../state/history.dart';
 import '../state/list_defs.dart';
 import '../state/page_config.dart';
+import '../state/serialize/docx_serializer.dart';
 import '../state/serialize/quill_delta_codec.dart';
 import '../state/state.dart';
 import '../state/suggestions.dart';
@@ -85,10 +86,11 @@ typedef TaleweaverZoomCallback = void Function(double zoom);
 
 /// File selected by the built-in **Arquivo** ribbon commands.
 ///
-/// Taleweaver deliberately keeps DOCX and Quill-Delta codecs as optional
-/// adapters: a host can choose its supported converter and then call
-/// [TaleweaverEditor.replaceDocument] with the imported editor state. This
-/// avoids silently accepting a DOCX and losing unsupported document data.
+/// Without a host callback the editor imports DOCX and Quill Delta with its
+/// built-in codecs (DOCX features outside the model are listed in the status
+/// bar instead of being dropped silently). A host can still supply its own
+/// converter and then call [TaleweaverEditor.replaceDocument] with the
+/// imported editor state.
 class TaleweaverEditorFileRequest {
   final TaleweaverEditor editor;
   final web.File file;
@@ -189,6 +191,8 @@ class TaleweaverEditorOptions {
   final void Function(Selection selection)? onSelectionChanged;
   final TaleweaverSaveCallback? onSave;
   final TaleweaverExportCallback? onExport;
+
+  /// Replaces the built-in DOCX import of **Abrir DOCX** when supplied.
   final TaleweaverEditorOpenFileCallback? onOpenDocx;
   final TaleweaverEditorOpenFileCallback? onOpenDelta;
   final TaleweaverEditorDeltaExportCallback? onExportDelta;
@@ -330,6 +334,10 @@ class TaleweaverEditor {
   Selection? _lastRibbonSelection;
   bool _destroyed = false;
   bool _dirty = false;
+
+  /// Warnings left by the last built-in file import, shown in the status
+  /// bar once the replacement document is mounted.
+  List<String> _fileImportWarnings = const [];
 
   TaleweaverEditor._(this.host, this.options)
       : _mode = options.mode,
@@ -1535,10 +1543,20 @@ class TaleweaverEditor {
     button.setAttribute('aria-pressed', '$value');
   }
 
-  void _setSaveState(String state) {
+  void _setSaveState(String state, {List<String> warnings = const []}) {
     final save = root.querySelector('.tw-editor__save-state span:last-child');
     save?.textContent = state;
     _statusState.textContent = state;
+    if (warnings.isEmpty) {
+      _statusState.removeAttribute('title');
+      _statusState.removeAttribute('data-warnings');
+    } else {
+      // The full list stays available as a tooltip and to assistive
+      // technology without growing the status bar.
+      _statusState
+        ..setAttribute('title', warnings.join('\n'))
+        ..setAttribute('data-warnings', '${warnings.length}');
+    }
   }
 
   int _wordCount(EditorState state) {

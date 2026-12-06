@@ -10,6 +10,7 @@ import '../table_cell_range.dart';
 import '../table_context.dart';
 import '../tw_doc.dart';
 import 'set_block_attrs.dart';
+import 'table_implicit_cells.dart';
 
 class _RowChain {
   final BlockId rowId;
@@ -39,13 +40,14 @@ class MergeCellsPlan {
 }
 
 OperationResult mergeCells(State state, CellRange range) {
-  final plan = planMergeCells(state, range);
-  if (plan == null) {
-    return OperationResult(state: state, dirtyIds: {});
-  }
-  return applyOperation(state, (doc) {
-    mergeCellsInTx(doc, plan);
-  });
+  // Implicit cells keep their grid slots when materialized, so the range's
+  // grid coordinates hold across the materialization.
+  return runTableOpWithImplicitCells<MergeCellsPlan>(
+    state,
+    range.tableId,
+    (s) => planMergeCells(s, range),
+    mergeCellsInTx,
+  );
 }
 
 MergeCellsPlan? planMergeCells(State state, CellRange range) {

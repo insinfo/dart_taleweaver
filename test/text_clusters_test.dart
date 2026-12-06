@@ -22,10 +22,16 @@ void main() {
     test('a ZWJ emoji sequence is a single cluster (UAX #29 GB11)', () {
       const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}';
       expect(segmentClusters(family), [family]);
-    },
-        skip: 'core/cursor/grapheme_utils.dart nextGraphemeBoundary has no '
-            'GB11 (Extended_Pictographic ZWJ) rule; owned by the core cursor '
-            'port.');
+    });
+
+    test('a ZWJ between non-pictographs does not join them (GB11 context)', () {
+      expect(segmentClusters('a\u200Db'), ['a\u200D', 'b']);
+      expect(segmentClusters('\u{1F468}\u200D\u200D\u{1F469}'),
+          ['\u{1F468}\u200D\u200D', '\u{1F469}']);
+      // ExtPict Extend* ZWJ × ExtPict (an emoji modifier is Extend).
+      const pair = '\u{1F469}\u{1F3FD}\u200D\u{1F4BB}';
+      expect(segmentClusters(pair), [pair]);
+    });
   });
 
   group('clusterAdvance', () {

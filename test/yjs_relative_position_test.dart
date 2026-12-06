@@ -97,7 +97,7 @@ void main() {
   });
 
   test('snapshot reconstruction preserves nested shared type topology', () {
-    final source = YDoc(clientId: 915);
+    final source = YDoc(clientId: 915, gc: false);
     final items = source.getArray('items');
     final nestedMap = YMap()..set('value', 'map');
     final nestedText = YText()..insert(0, 'text');

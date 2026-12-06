@@ -183,7 +183,8 @@ void main() {
     // The line box was laid out with the grown atom: "See page " + VIII.
     final line =
         (pages.first.children.first as BlockBox).children.single as LineBox;
-    expect(line.width, (9 + 4) * _charWidth);
+    final runs = line.children.whereType<TextRunBox>();
+    expect(runs.last.x + runs.last.width - runs.first.x, (9 + 4) * _charWidth);
   });
 
   test('TOC page atoms are bound to the heading pages', () {

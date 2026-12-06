@@ -1,11 +1,17 @@
 library;
 
+import 'dart:collection';
+import 'dart:convert';
+
+import 'diff_renderer.dart';
 import 'doc.dart';
 import 'events.dart';
 import 'id.dart';
 import 'ids.dart';
 import 'renderer.dart';
 import 'structs.dart';
+
+part 'xml.dart';
 
 class _YataNode<T> {
   YId id;
@@ -209,6 +215,11 @@ abstract class YType {
   YDoc? _doc;
   YType? _parent;
   String? _parentKey;
+
+  /// The unified type ([YXmlElement]) whose child list or attributes this
+  /// internal container holds. Containers delegate their parent, item,
+  /// deletion state and events to the host.
+  YXmlElement? _host;
   final List<YObserver> _observers = [];
   final List<YDeepObserver> _deepObservers = [];
   int _localClock = 0;
@@ -219,13 +230,26 @@ abstract class YType {
   /// Whether the item holding this type was deleted (Yjs
   /// `type._item.deleted`). A deleted type is emptied (its children are
   /// deleted with it) and emits no further events.
-  bool get isDeleted => _deleted;
+  bool get isDeleted => _host?.isDeleted ?? _deleted;
 
   /// Marks this type as deleted together with its item. Internal to the
   /// Yjs port: called by [YDoc] when the item holding the type is deleted.
   void markDeleted() => _deleted = true;
-  YType? get parent => _parent;
-  String? get parentKey => _parentKey;
+  YType? get parent {
+    final p = _parent;
+    return p == null ? null : (p._host ?? p);
+  }
+
+  String? get parentKey => _host != null ? _host!.parentKey : _parentKey;
+
+  /// The public type this type belongs to: the [YXmlElement] for its
+  /// internal child-list / attribute containers, otherwise this type.
+  YType get hostType => _host ?? this;
+
+  /// The internal container holding the items of this type: for a
+  /// [YXmlElement] its attribute map ([attribute], items with a
+  /// `parentSub`) or its child list; otherwise this type itself.
+  YType containerFor({required bool attribute}) => this;
 
   YId _nextLocalId(int length) {
     final id = YId(-1, _localClock);
@@ -241,6 +265,9 @@ abstract class YType {
   /// item like Yjs `ContentType.delete`.
   List<(YId, int)> childRanges() {
     final self = this;
+    if (self is YXmlElement) {
+      return [...self._children.childRanges(), ...self._attrs.childRanges()];
+    }
     final Iterable<_YataNode<dynamic>> nodes = switch (self) {
       YMap() => self._keyNodes.values.expand((nodes) => nodes),
       YArray() => self._nodes,
@@ -253,7 +280,30 @@ abstract class YType {
     ];
   }
 
+  /// Whether the item starting at [rightId] directly follows the item
+  /// ending at [leftLastId] in this type's item list (the list of [key] for
+  /// map entries), deleted items included (Yjs `left.right === right`).
+  bool itemFollows(YId leftLastId, YId rightId, String? key) {
+    final self = this;
+    final List<_YataNode<dynamic>>? nodes = switch (self) {
+      YMap() => key == null ? null : self._keyNodes[key],
+      YArray() => self._nodes,
+      YText() => self._nodes,
+      _ => null,
+    };
+    if (nodes == null) return false;
+    final idx = _findNodeIndexContaining(nodes, leftLastId);
+    if (idx < 0) return false;
+    final node = nodes[idx];
+    if (leftLastId.clock < node.lastId.clock) {
+      return rightId == YId(leftLastId.client, leftLastId.clock + 1);
+    }
+    return idx + 1 < nodes.length && nodes[idx + 1].id == rightId;
+  }
+
   YId? get _parentItemId {
+    final host = _host;
+    if (host != null) return host._parentItemId;
     final owner = _parent;
     if (owner is YMap && _parentKey != null) {
       return owner._itemIdForKey(_parentKey!);
@@ -304,6 +354,12 @@ abstract class YType {
   void emitInitialStructs(YId parentId) {
     final currentDoc = _doc;
     if (currentDoc == null) return;
+    final self = this;
+    if (self is YXmlElement) {
+      self._children.emitInitialStructs(parentId);
+      self._attrs.emitInitialStructs(parentId);
+      return;
+    }
     if (this is YText) {
       final ytext = this as YText;
       final liveNodes = ytext._nodes.where((n) => !n.deleted).toList();
@@ -347,6 +403,22 @@ abstract class YType {
             embed.integrate(currentDoc, ytext, null);
             embed.emitInitialStructs(id);
           }
+          prevId = nextNode.lastId;
+        } else if (payload is _ValuesPayload) {
+          final values = List<dynamic>.of(payload.values);
+          final id = currentDoc.recordStruct(
+            length: values.length,
+            content: values,
+            parent: parentId,
+            origin: prevId,
+          );
+          final nextNode = _YataNode<_YTextNodePayload>(
+            id: id,
+            length: values.length,
+            payload: _ValuesPayload(values),
+            origin: prevId,
+          );
+          ytext._nodes.add(nextNode);
           prevId = nextNode.lastId;
         } else if (payload is _FormatPayload) {
           final id = currentDoc.recordStruct(
@@ -464,6 +536,18 @@ abstract class YType {
   void unobserveDeep(YDeepObserver observer) => _deepObservers.remove(observer);
 
   void _emitEvent(YEvent event) {
+    final host = _host;
+    if (host != null) {
+      host._emitEvent(YEvent(
+        target: host,
+        keysChanged: event.keysChanged,
+        delta: event.delta,
+        keys: event.keys,
+        added: event.added,
+        deleted: event.deleted,
+      ));
+      return;
+    }
     final currentDoc = _doc;
     if (currentDoc == null) return;
     currentDoc.recordChange(event);
@@ -727,6 +811,7 @@ class YMap extends YType {
     for (final entry in _keyNodes.entries) {
       if (entry.value.isEmpty) continue;
       final node = entry.value.last;
+      if (identical(node.payload, _gcMapValue)) continue;
       yield MapEntry(
           entry.key,
           YRenderItem(
@@ -828,11 +913,11 @@ class YMap extends YType {
     YId? origin;
     if (nodes.isNotEmpty) {
       final prevNode = nodes.last;
-      origin = prevNode.id;
+      origin = prevNode.lastId;
       if (!prevNode.deleted) {
         prevNode.deleted = true;
         if (doc != null && prevNode.id.client >= 0) {
-          doc!.store.deleteRange(prevNode.id, 1);
+          doc!.store.deleteRange(prevNode.id, prevNode.length);
         }
       }
     }
@@ -880,6 +965,13 @@ class YMap extends YType {
   }
 
   static YTypeContent _typeContent(YType value, {String? key}) {
+    if (value is YXmlElement) {
+      final ref = value.legacyTypeRef;
+      return YTypeContent(ref,
+          key: ref == _yXmlElementRef || ref == _yXmlHookRef
+              ? (value.name ?? '')
+              : null);
+    }
     if (value is YArray) return const YTypeContent(0);
     if (value is YMap) return const YTypeContent(1);
     // Yjs YTextRefID (2). Ref 3 is YXmlElement and carries a node name.
@@ -908,7 +1000,7 @@ class YMap extends YType {
       if (!last.deleted) {
         last.deleted = true;
         if (doc != null && last.id.client >= 0) {
-          doc!.store.deleteRange(last.id, 1);
+          doc!.store.deleteRange(last.id, last.length);
         }
       }
     }
@@ -922,17 +1014,33 @@ class YMap extends YType {
   }
 
   /// Applies a remote map item without creating a local struct.
+  /// Integrates a remote garbage-collected entry item (Yjs
+  /// `ContentDeleted`) as a deleted node of [key].
+  void applyRemoteGc(String key, int length,
+          {required YId id, YId? origin, YId? rightOrigin}) =>
+      applyRemote(key, _gcMapValue,
+          id: id,
+          origin: origin,
+          rightOrigin: rightOrigin,
+          length: length,
+          deleted: true);
+
   void applyRemote(String key, dynamic value,
-      {YId? id, YId? origin, YId? rightOrigin}) {
+      {YId? id,
+      YId? origin,
+      YId? rightOrigin,
+      int length = 1,
+      bool deleted = false}) {
     final nodes = _keyNodes.putIfAbsent(key, () => []);
-    final nodeId = id ?? _nextLocalId(1);
-    final preDeleted = (_preTombstones[key]?.remove(nodeId) ?? false) ||
-        _unknownKeyTombstones.remove(nodeId);
+    final nodeId = id ?? _nextLocalId(length);
+    final lastId = YId(nodeId.client, nodeId.clock + length - 1);
+    final preDeleted = (_preTombstones[key]?.remove(lastId) ?? false) ||
+        _unknownKeyTombstones.remove(lastId);
     final node = _YataNode<dynamic>(
       id: nodeId,
-      length: 1,
+      length: length,
       payload: value,
-      deleted: preDeleted,
+      deleted: preDeleted || deleted,
       origin: origin,
       rightOrigin: rightOrigin,
     );
@@ -949,7 +1057,8 @@ class YMap extends YType {
     _reconcileKey(key);
   }
 
-  void applyRemoteDelete(YId id, {String? key}) {
+  void applyRemoteDelete(YId id, {String? key, int count = 1}) {
+    final lastId = YId(id.client, id.clock + count - 1);
     if (key == null) {
       for (final entry in _keyNodes.entries) {
         if (_findNodeIndexContaining(entry.value, id) >= 0) {
@@ -959,19 +1068,19 @@ class YMap extends YType {
       }
     }
     if (key == null) {
-      _unknownKeyTombstones.add(id);
+      _unknownKeyTombstones.add(lastId);
       return;
     }
     final nodes = _keyNodes[key];
     if (nodes == null || _findNodeIndexContaining(nodes, id) < 0) {
-      _preTombstones.putIfAbsent(key, () => <YId>{}).add(id);
+      _preTombstones.putIfAbsent(key, () => <YId>{}).add(lastId);
       return;
     }
     final changed = _deleteYataRange<dynamic>(
       nodes,
       id,
       0,
-      1,
+      count,
       (payload, start, end) => payload,
     );
     if (changed) _reconcileKey(key);
@@ -1033,7 +1142,7 @@ class YMap extends YType {
       if (!last.deleted) {
         last.deleted = true;
         if (doc != null && last.id.client >= 0) {
-          doc!.store.deleteRange(last.id, 1);
+          doc!.store.deleteRange(last.id, last.length);
         }
       }
     }
@@ -1390,6 +1499,28 @@ class YArray extends YType {
     }
   }
 
+  /// Integrates a remote garbage-collected item (Yjs `ContentDeleted`) as a
+  /// deleted node at its causal position, so later items can find their
+  /// origins. It changes no visible content.
+  void applyRemoteGc(int length,
+      {required YId id, YId? origin, YId? rightOrigin}) {
+    if (_isRangeCovered(_nodes, id, length)) return;
+    _integrateYata(
+        _nodes,
+        _YataNode<List<dynamic>>(
+          id: id,
+          length: length,
+          payload: _DeletedValues(length),
+          deleted: true,
+          origin: origin,
+          rightOrigin: rightOrigin,
+        ),
+        _sliceList);
+    for (var i = 0; i < length; i++) {
+      _preTombstones.remove(YId(id.client, id.clock + i));
+    }
+  }
+
   void delete(int index, [int count = 1]) {
     if (doc != null && !doc!.inTransaction) {
       doc!.transact(() => delete(index, count));
@@ -1496,8 +1627,14 @@ class YArray extends YType {
   /// seen by a [YAbstractRenderer].
   Iterable<YRenderItem> renderItems() sync* {
     for (final node in _nodes) {
-      yield YRenderItem(node.id, node.length, node.deleted,
-          YRenderAny(List<dynamic>.of(node.payload)));
+      final payload = node.payload;
+      yield YRenderItem(
+          node.id,
+          node.length,
+          node.deleted,
+          payload is _DeletedValues
+              ? YRenderDeleted(node.length)
+              : YRenderAny(List<dynamic>.of(payload)));
     }
   }
 
@@ -1602,6 +1739,45 @@ final class _FormatPayload extends _YTextNodePayload {
   const _FormatPayload(this.key, this.value);
 }
 
+/// Plain values (Yjs `ContentAny`) in the child list of a unified type
+/// ([YXmlElement]): one child per value.
+final class _ValuesPayload extends _YTextNodePayload {
+  final List<dynamic> values;
+  const _ValuesPayload(this.values);
+}
+
+/// Payload of a garbage-collected item (Yjs `ContentDeleted`): only its
+/// length (the node's length) is known.
+final class _DeletedPayload extends _YTextNodePayload {
+  const _DeletedPayload();
+}
+
+/// Values of a garbage-collected array item (Yjs `ContentDeleted`): a list
+/// of `null`s that renders as deleted content.
+class _DeletedValues extends ListBase<dynamic> {
+  @override
+  int length;
+  _DeletedValues(this.length);
+
+  @override
+  dynamic operator [](int index) => null;
+
+  @override
+  void operator []=(int index, dynamic value) =>
+      throw UnsupportedError('ContentDeleted is immutable');
+
+  @override
+  List<dynamic> sublist(int start, [int? end]) =>
+      _DeletedValues(RangeError.checkValidRange(start, end, length) - start);
+}
+
+/// Value of a garbage-collected map entry (Yjs `ContentDeleted`).
+const Object _gcMapValue = _GcMapValue();
+
+final class _GcMapValue {
+  const _GcMapValue();
+}
+
 class YText extends YType {
   String _text = '';
   final List<Map<String, dynamic>> _attributes = [];
@@ -1611,10 +1787,17 @@ class YText extends YType {
   int get length => _text.length;
   String get text => _text;
 
+  /// Splits a run like Yjs `ContentString.splice`: the struct store splits
+  /// the item too and its halves are UTF-8 encoded on the wire, so a cut
+  /// surrogate pair becomes U+FFFD on every peer.
   static _YTextNodePayload _sliceTextPayload(
       _YTextNodePayload payload, int start, int end) {
     if (payload is _TextRunPayload) {
-      return _TextRunPayload(payload.text.substring(start, end));
+      return _TextRunPayload(
+          sliceStringSplittingSurrogates(payload.text, start, end));
+    }
+    if (payload is _ValuesPayload) {
+      return _ValuesPayload(payload.values.sublist(start, end));
     }
     return payload;
   }
@@ -1628,6 +1811,9 @@ class YText extends YType {
       return _TextRunPayload(
           sliceStringSplittingSurrogates(payload.text, start, end));
     }
+    if (payload is _ValuesPayload) {
+      return _ValuesPayload(payload.values.sublist(start, end));
+    }
     return payload;
   }
 
@@ -1637,6 +1823,7 @@ class YText extends YType {
     if (payload is _FormatPayload) return 0;
     if (payload is _EmbedPayload) return 1;
     if (payload is _TextRunPayload) return payload.text.length;
+    if (payload is _ValuesPayload) return payload.values.length;
     return 0;
   }
 
@@ -1702,6 +1889,8 @@ class YText extends YType {
         _TextRunPayload(:final text) => YRenderString(text),
         _EmbedPayload(:final embed) => YRenderEmbed(embed),
         _FormatPayload(:final key, :final value) => YRenderFormat(key, value),
+        _ValuesPayload(:final values) => YRenderAny(values),
+        _DeletedPayload() => YRenderDeleted(node.length),
       };
       yield YRenderItem(node.id, node.length, node.deleted, content);
     }
@@ -1809,6 +1998,8 @@ class YText extends YType {
         _TextRunPayload(:final text) => YRenderString(text),
         _EmbedPayload(:final embed) => YRenderEmbed(embed),
         _FormatPayload(:final key, :final value) => YRenderFormat(key, value),
+        _ValuesPayload(:final values) => YRenderAny(values),
+        _DeletedPayload() => YRenderDeleted(node.length),
       });
 
   /// Rendered length of [node] under [renderer] (Yjs
@@ -2465,7 +2656,9 @@ class YText extends YType {
 
     final payload = (content is YEmbedContent || content is YTypeContent)
         ? _EmbedPayload(embed)
-        : _TextRunPayload(value);
+        : content is List
+            ? _ValuesPayload(content)
+            : _TextRunPayload(value);
 
     _nodes.insert(
       cursor,
@@ -2513,7 +2706,11 @@ class YText extends YType {
 
     final insertAttrs = _visibleAttributesAt(index);
     final insertOp = <String, dynamic>{
-      'insert': payload is _EmbedPayload ? payload.embed : value,
+      'insert': switch (payload) {
+        _EmbedPayload(:final embed) => embed,
+        _ValuesPayload(:final values) => List<dynamic>.of(values),
+        _ => value,
+      },
       if (insertAttrs.isNotEmpty) 'attributes': insertAttrs,
     };
     _emitEvent(YEvent(
@@ -2533,7 +2730,9 @@ class YText extends YType {
       YId? origin,
       YId? rightOrigin,
       bool isEmbed = false,
-      Object? embed}) {
+      Object? embed,
+      List<dynamic>? values}) {
+    if (values != null) value = _embedChar * values.length;
     if (value.isEmpty) return;
     final nodeId = id ?? _nextLocalId(value.length);
     if (_nodes.any((n) => n.id == nodeId) ||
@@ -2542,7 +2741,11 @@ class YText extends YType {
       return;
     }
 
-    final payload = isEmbed ? _EmbedPayload(embed) : _TextRunPayload(value);
+    final payload = values != null
+        ? _ValuesPayload(values)
+        : isEmbed
+            ? _EmbedPayload(embed)
+            : _TextRunPayload(value);
     final node = _YataNode<_YTextNodePayload>(
       id: nodeId,
       length: value.length,
@@ -2571,12 +2774,14 @@ class YText extends YType {
       final visStart = _visibleOffsetOf(nodeId);
       final insertAttrs = _visibleAttributesAt(visStart);
       final insertOp = <String, dynamic>{
-        'insert': isEmbed
-            ? embed
-            : _text.substring(
-                visStart.clamp(0, _text.length),
-                (visStart + addedLen).clamp(0, _text.length),
-              ),
+        'insert': values != null
+            ? List<dynamic>.of(values)
+            : isEmbed
+                ? embed
+                : _text.substring(
+                    visStart.clamp(0, _text.length),
+                    (visStart + addedLen).clamp(0, _text.length),
+                  ),
         if (insertAttrs.isNotEmpty) 'attributes': insertAttrs,
       };
       _emitEvent(YEvent(
@@ -2587,6 +2792,28 @@ class YText extends YType {
           insertOp,
         ],
       ));
+    }
+  }
+
+  /// Integrates a remote garbage-collected item (Yjs `ContentDeleted`) as a
+  /// deleted node at its causal position, so later items can find their
+  /// origins. It changes no visible content.
+  void applyRemoteGc(int length,
+      {required YId id, YId? origin, YId? rightOrigin}) {
+    if (_isRangeCovered(_nodes, id, length)) return;
+    _integrateYata(
+        _nodes,
+        _YataNode<_YTextNodePayload>(
+          id: id,
+          length: length,
+          payload: const _DeletedPayload(),
+          deleted: true,
+          origin: origin,
+          rightOrigin: rightOrigin,
+        ),
+        _sliceTextPayload);
+    for (var i = 0; i < length; i++) {
+      _preTombstones.remove(YId(id.client, id.clock + i));
     }
   }
 
@@ -2731,6 +2958,11 @@ class YText extends YType {
           ...active,
           _embedKey: payload.embed,
         });
+      } else if (payload is _ValuesPayload) {
+        for (final value in payload.values) {
+          buffer.write(_embedChar);
+          _attributes.add({...active, _embedKey: value});
+        }
       }
     }
     _text = buffer.toString();
@@ -2778,7 +3010,8 @@ class YText extends YType {
         if (struct.content is String ||
             struct.content is YEmbedContent ||
             struct.content is YFormatContent ||
-            struct.content is YTypeContent) {
+            struct.content is YTypeContent ||
+            struct.content is List) {
           items.add(struct);
         }
       }
@@ -2793,6 +3026,8 @@ class YText extends YType {
         payload = _EmbedPayload(content.value);
       } else if (content is YFormatContent) {
         payload = _FormatPayload(content.key, content.value);
+      } else if (content is List) {
+        payload = _ValuesPayload(content);
       } else {
         continue;
       }

@@ -1,5 +1,33 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-06 (j):
+- **Undo seletivo**: `TwUndoManager` por item com log de transações do
+  `TwDoc` e merge em 3 vias; desfazer/refazer preservam edições externas
+  (pares, proposals, resolve); 14 testes reativados + estresse aleatório.
+- **Floats na impressão**: `float_context`/`float_flow`, linhas estreitadas
+  na IFC, `clear`, BFC própria, floats entre páginas; `LineBox` ocupa a
+  faixa disponível (alinhamento nos runs, como no TS).
+- **Tabelas**: células implícitas na grade (TS); ops as materializam na
+  mesma transação.
+- **Bookmarks**: removidos em accept, replace_matches, delete entre blocos e
+  `removeBlock` (marcadores sobreviventes no ponto de colapso).
+- **PDF/canvas**: `BlockBox.metadata` (régua, link do sumário), marcas de ¶ e
+  quebra de seção, `lang` do documento; `markerStyle` dos marcadores; GB11.
+- **Yjs**: `gc` real + merge de structs, `YXmlElement` v14, `toDeltaDeep`,
+  `diffDocsToDelta`.
+- **Hifenização pt-BR**: padrões `hyph-pt` (BSD-3), `hyphenatorForLanguage`,
+  `multilingualHyphenator`; IFC aceita letras Unicode.
+- **DOCX**: leitura/gravação completas do que o modelo representa (estilos,
+  listas, tabelas mescladas, imagens/flutuantes, cabeçalho/rodapé, notas,
+  comentários, alterações controladas, campos, links); "Abrir DOCX" sem
+  configuração e "Salvar como DOCX" no editor.
+- **Pendente**: `Y.Type` unificado (views) e cache de delta profundo;
+  `markAttrs` do ¶ em ToggleStyle/SetFontSize com caret recolhido;
+  sobrescrito/subscrito, versalete, notas de fim e cabeçalhos de 1ª página
+  no modelo; floats em multicoluna/com notas de rodapé.
+- **Validação**: format, analyze (0), `dart test` (5880 passed, 96 skipped),
+  Chrome (361 passed, 8 skipped), `dart compile js -O2` verdes.
+
 Checkpoint 2026-12-05 (i):
 - **Paridade de testes TS** (auditoria por arquivo): pacote `pdf` (35/35
   arquivos), `digital` (16/16), `editor/*.test.ts` (25/25), editor actions,

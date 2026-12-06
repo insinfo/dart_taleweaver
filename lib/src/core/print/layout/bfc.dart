@@ -2,6 +2,7 @@ library;
 
 import 'dart:math' as math;
 
+import '../../cascade/compose.dart';
 import '../../layout/hyphenator.dart';
 import '../../layout/text_shaper.dart';
 import '../../render/render_node.dart';
@@ -13,9 +14,13 @@ import '../../styles/writing_mode.dart';
 import '../../styles/position.dart';
 import 'abs_pos_context.dart';
 import 'block_margins.dart';
+import 'boundary_marks.dart';
 import '../../layout/text_intrinsic.dart' show IntrinsicSizesCache;
 import '../../state/inline_content.dart' show hardBreakEmbedType;
 import 'collect_page_fields.dart' show isCrossRefPageAtom, isPageFieldAtom;
+import 'bfc_establishment.dart';
+import 'float_context.dart';
+import 'float_flow.dart';
 import 'intrinsic_sizes_pass.dart' show computeBlockContainerIntrinsicSizes;
 import 'ifc.dart';
 import 'layout_box.dart';
@@ -70,6 +75,11 @@ BlockBox layoutBlockText(
 /// render key (the TS `patchFieldWidths` / `patchRootFieldWidths` seam: the
 /// field-convergence loop grows a page-mode cross-reference's reservation so
 /// the host block re-wraps against the widest resolved value).
+///
+/// [exclusions] are the float exclusions of the enclosing block formatting
+/// context, in this box's frame (TS `ctx.floatEnv` + `paraFlowStart`): the
+/// lines beside a float are narrowed (and pushed below it when not even one
+/// unit fits), so the block size is the lines' extent.
 BlockBox layoutBlockInline({
   required ElementBox node,
   required String key,
@@ -80,6 +90,7 @@ BlockBox layoutBlockInline({
   double blockOffset = 0,
   Hyphenator? hyphenator,
   Map<String, double>? fieldWidths,
+  LineExclusions? exclusions,
 }) {
   final spans = _collectInlineSpans(node, style, shaper,
       fieldWidths: fieldWidths,
@@ -92,8 +103,9 @@ BlockBox layoutBlockInline({
     blockStyle: style,
     maxInlineSize: inlineSize,
     hyphenator: hyphenator,
+    exclusions: exclusions,
   );
-  final blockSize = lines.fold<double>(0, (sum, line) => sum + line.blockSize);
+  final blockSize = linesBlockExtent(lines);
   return BlockBox(
       key: key,
       inlineOffset: 0,
@@ -135,6 +147,10 @@ const double listMarkerGap = 4;
 ///   attached to the FIRST line (line-relative, the line's block size), so
 ///   it is painted with that line and travels with it through
 ///   fragmentation — a continuation fragment never repeats it.
+///
+/// [exclusions] carry the enclosing BFC's floats with their `flowOffset` at
+/// this box's border-box top; the lines wrap beside them (TS `bfc.ts` /
+/// `ifc.ts` float narrowing).
 BlockBox layoutLeafBlock({
   required ElementBox node,
   required String key,
@@ -145,6 +161,7 @@ BlockBox layoutLeafBlock({
   double blockOffset = 0,
   Hyphenator? hyphenator,
   Map<String, double>? fieldWidths,
+  LineExclusions? exclusions,
 }) {
   double len(ComputedLength l) => _resolveComputedLength(l, inlineSize);
   double border(BorderStyle s, double w) => s == BorderStyle.none ? 0.0 : w;
@@ -169,10 +186,15 @@ BlockBox layoutLeafBlock({
   final markerText = style.markerText;
   final hasMarker = markerText != null && markerText.isNotEmpty;
   final inside = style.listStylePosition == ListStylePosition.inside;
+  // The number is formatted with the ¶'s character props (Word; render
+  // stamps them as `list.markerStyle` from the paragraph's `markAttrs`).
+  final markerStyle = node.metadata?.list?.markerStyle;
+  final markerCs =
+      markerStyle == null ? style : composeComputed(markerStyle, style);
   var markerWidth = 0.0;
   if (hasMarker) {
     markerWidth = shaper
-        .shape(markerText, style, style.direction)
+        .shape(markerText, markerCs, style.direction)
         .unbreakableRunInlineSize;
     if (!inside && markerWidth + listMarkerGap > paddingInlineStart) {
       paddingInlineStart = markerWidth + listMarkerGap;
@@ -206,6 +228,10 @@ BlockBox layoutLeafBlock({
     inlineSize: contentInlineSize,
     hyphenator: hyphenator,
     fieldWidths: fieldWidths,
+    // The IFC frame starts at the content top (TS `paraFlowStart`).
+    exclusions: exclusions == null
+        ? null
+        : LineExclusions(exclusions.env, exclusions.flowOffset + contentY),
   );
   final lines = <LayoutBox>[];
   for (var i = 0; i < inner.children.length; i++) {
@@ -233,7 +259,7 @@ BlockBox layoutLeafBlock({
           height: line.blockSize,
           writingMode: style.writingMode,
           direction: style.direction,
-          computedStyle: style,
+          computedStyle: markerCs,
           text: markerText,
           ownerBlockId: ownerBlockId,
         ),
@@ -241,6 +267,10 @@ BlockBox layoutLeafBlock({
     }
     lines.add(line);
   }
+  // The suggested paragraph-break ¶ (change tracking) at this block's last
+  // line's caret position — no line space, no offset (TS `bfc.ts`
+  // `boundaryMarkBoxes`).
+  final markedLines = withBoundaryMarks(lines, node.metadata, shaper);
   final blockSize = borderBlockStart +
       paddingBlockStart +
       inner.blockSize +
@@ -272,8 +302,9 @@ BlockBox layoutLeafBlock({
       'borderInlineEnd': borderInlineEnd,
     },
     relativeOffset: inner.relativeOffset,
-    children: lines,
+    children: markedLines,
     ownerBlockId: ownerBlockId,
+    metadata: node.metadata,
   );
 }
 
@@ -368,8 +399,17 @@ BlockBox _layoutBlockTree({
   Hyphenator? hyphenator,
   double? containingBlockSize,
   double? borderBoxBlockSizeOverride,
+  FloatContext? floatEnv,
+  double floatOrigin = 0,
 }) {
   final style = root.computedStyle ?? fallbackStyle;
+  // TS `makeChildContext`: a BFC root (this call without [floatEnv]) gets a
+  // fresh float environment in its own frame (its border-box top = 0) and
+  // encloses its floats; any other block shares its ancestor BFC's, with
+  // [floatOrigin] = its border-box top in that environment's frame.
+  final ownsFloats = floatEnv == null;
+  final env = floatEnv ?? FloatContext(direction: style.direction);
+  final envOrigin = ownsFloats ? 0.0 : floatOrigin;
 
   final marginBlockStart =
       _resolveComputedLengthOrAuto(style.marginBlockStart, inlineSize);
@@ -444,6 +484,36 @@ BlockBox _layoutBlockTree({
     for (final child in root.children) {
       if (child is ElementBox && _displayOf(child) != Display.none) {
         final childStyle = child.computedStyle ?? style;
+        // FLOAT BRANCH (TS `bfc.ts`): out of flow — no cursor advance, no
+        // margin collapse. Its own BFC, placed into the shared float
+        // environment at the flow cursor (TS `childBlockOffset`).
+        final floatSide = FloatSide.fromFloat(childStyle.float);
+        if (floatSide != null) {
+          final box = layoutFloatBox(
+            node: child,
+            containingInlineSize: contentInlineSize,
+            shaper: shaper,
+            fallbackStyle: style,
+            hyphenator: hyphenator,
+          );
+          final landing = env.placeFloat(
+            side: floatSide,
+            requestedBlockOffset: envOrigin + cursorY,
+            inlineSize: box.inlineSize,
+            blockSize: box.blockSize,
+            containingInlineSize: contentInlineSize,
+          );
+          children.add(translateLayoutBox(
+              positionFloatBox(
+                  box,
+                  FloatPlacement(
+                      blockOffset: landing.blockOffset - envOrigin,
+                      inlineOffset: landing.inlineOffset),
+                  contentInlineSize),
+              contentOriginX,
+              0));
+          continue;
+        }
         // ABS-POS BRANCH (TS `bfc.ts`): out of flow — no cursor advance, no
         // margin collapse. Register the STATIC position (where the in-flow
         // algorithm would place its margin box), expressed in the abc's
@@ -458,7 +528,19 @@ BlockBox _layoutBlockTree({
           continue;
         }
         final m = usedBlockMargins(childStyle, contentInlineSize);
-        final at = margins.offsetBefore(cursorY, m.start);
+        // CLEAR BRANCH (TS `bfc.ts`): clearance moves the child below the
+        // matching floats and interrupts margin collapsing.
+        var cleared = false;
+        if (childStyle.clear != Clear.none) {
+          final to = env.clear(
+                  ClearSide.fromClear(childStyle.clear), envOrigin + cursorY) -
+              envOrigin;
+          if (to > cursorY) {
+            cursorY = to;
+            cleared = true;
+          }
+        }
+        final at = margins.offsetBefore(cursorY, m.start, clearance: cleared);
         final childMarginInlineStart = _resolveComputedLengthOrAuto(
             childStyle.marginInlineStart, contentInlineSize);
         final laid = _layoutBlockTree(
@@ -472,6 +554,8 @@ BlockBox _layoutBlockTree({
           abc: abc.forChild(childStyle,
               childInline: contentOriginX + childMarginInlineStart,
               childBlock: at),
+          floatEnv: establishesNewBFC(childStyle) ? null : env,
+          floatOrigin: envOrigin + at,
         );
         cursorY = margins.place(at, laid.blockSize, m.start, m.end);
         final y = laid.blockSize == 0 ? margins.emptyChildOffset : at;
@@ -494,12 +578,18 @@ BlockBox _layoutBlockTree({
           absoluteChildren: laid.absoluteChildren,
           children: laid.children,
           ownerBlockId: laid.ownerBlockId,
+          metadata: laid.metadata,
         );
         children.add(placed);
       }
     }
     cursorY += margins.trailing();
     contentHeight = cursorY - contentOriginY;
+    // FLOAT ENCLOSURE (TS `bfc.ts`): only a BFC root encloses its floats.
+    if (ownsFloats && !env.isEmpty) {
+      contentHeight =
+          math.max(contentHeight, env.lowestFloatBlockEdge() - contentOriginY);
+    }
   } else {
     final spans = _collectInlineSpans(root, style, shaper,
         hyphenator: hyphenator, containingInlineSize: contentInlineSize);
@@ -511,6 +601,10 @@ BlockBox _layoutBlockTree({
       maxInlineSize: contentInlineSize,
       blockOffset: contentOriginY,
       hyphenator: hyphenator,
+      // The lines wrap beside the ancestor BFC's floats (TS `ifc.ts`
+      // `effectiveLineDims`, `paraFlowStart` = the content top).
+      exclusions:
+          env.isEmpty ? null : LineExclusions(env, envOrigin + contentOriginY),
     );
     for (final line in lines) {
       children.add(LineBox(
@@ -534,8 +628,8 @@ BlockBox _layoutBlockTree({
         endsWithHyphen: line.endsWithHyphen,
         isBlockBoundaryLine: line.isBlockBoundaryLine,
       ));
-      contentHeight += line.blockSize;
     }
+    contentHeight = linesBlockExtent(lines, contentOriginY);
   }
 
   if (explicitBlockSize != null) contentHeight = explicitBlockSize;

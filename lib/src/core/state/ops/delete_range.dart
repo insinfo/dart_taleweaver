@@ -118,6 +118,45 @@ OperationResult deleteRange(
   });
 }
 
+/// THE span a deletion — and a copy (`extractFragment`) — of [span] acts on
+/// (Word): [span] normalized, widened over the markers just outside it of the
+/// bookmarks it covers ALL the content of ([bookmarksRemovedBy], one
+/// computation over every block of the span), with that removed set. So the
+/// seam (and the caret) is where a removed start marker was, and a cut of
+/// exactly a bookmark's text carries the pair. A collapsed span is returned
+/// normalized with nothing removed. O(span).
+///
+/// Port of `bookmarkDeletionSpan` (`delete-range.ts`).
+({Span span, Set<String> removed}) bookmarkDeletionSpan(
+    State state, Span span) {
+  final n = normalizeSpan(state, span);
+  if (positionsEqual(n.anchor, n.focus)) {
+    return (span: n, removed: <String>{});
+  }
+  final removed = bookmarksRemovedBy([
+    for (final r in iterateSpan(state, n))
+      DeletedPart(
+        items: r.block.inlineContent?.items ?? const [],
+        from: r.rangeStart,
+        to: r.rangeEnd,
+      ),
+  ]);
+  if (removed.isEmpty) return (span: n, removed: removed);
+  List<InlineItem> itemsOf(BlockId id) =>
+      resolveBlock(state, id)?.block.inlineContent?.items ?? const [];
+  final from = widenOverBookmarkMarkers(
+      itemsOf(n.anchor.blockId), n.anchor.offset, 'backward', removed);
+  final to = widenOverBookmarkMarkers(
+      itemsOf(n.focus.blockId), n.focus.offset, 'forward', removed);
+  return (
+    span: Span(
+      anchor: Position(blockId: n.anchor.blockId, offset: from),
+      focus: Position(blockId: n.focus.blockId, offset: to),
+    ),
+    removed: removed,
+  );
+}
+
 /// Where a direct [deleteRange] of [span] leaves the caret — the seam, where
 /// the surviving text joins: within one block the span start; cross-block
 /// (end block, start offset) — the end block survives; an OBJECT endpoint
@@ -355,6 +394,39 @@ void _collectSubtreeIds(
   }
 }
 
+/// The bookmark markers a cross-block delete KEEPS from a block it removes
+/// whole ([root]): every marker whose bookmark is not in [removed], document
+/// order (upstream `deleteUnits` keeps them in the flow, so they land at the
+/// span's collapse point). An object's own flows (a table's cells) go with it,
+/// as upstream's container entry does.
+List<InlineItem> _keptMarkersOfSubtree(
+  State state,
+  Block root,
+  Set<String> removed,
+) {
+  final out = <InlineItem>[];
+  void walk(Block block) {
+    final content = block.inlineContent;
+    if (content != null) {
+      for (final it in content.items) {
+        final id = bookmarkIdOf(it);
+        if (id != null && !removed.contains(id)) out.add(it);
+      }
+    }
+    if (isObjectBlock(block)) return;
+    var childId = block.firstChildId;
+    while (childId != null) {
+      final child = resolveBlock(state, childId)?.block;
+      if (child == null) break;
+      walk(child);
+      childId = child.nextSiblingId;
+    }
+  }
+
+  walk(root);
+  return out;
+}
+
 void _collectDeletedPartsFromSubtree(
   State state,
   Block root,
@@ -527,6 +599,18 @@ DeleteRangePlan? planDeleteRange(
   }
   final removedBookmarks = bookmarksRemovedBy(deletedParts);
 
+  // ONE removed set for the whole span: a marker of a surviving bookmark in a
+  // block removed whole (an object endpoint, a crossed block) is kept at the
+  // collapse point, as upstream `deleteUnits` keeps it in the flow.
+  final keptMarkers = <InlineItem>[
+    if (anchorBlock.inlineContent == null)
+      ..._keptMarkersOfSubtree(state, anchorBlock, removedBookmarks),
+    for (final mid in interveningBlocks)
+      ..._keptMarkersOfSubtree(state, mid, removedBookmarks),
+    if (focusBlock.inlineContent == null)
+      ..._keptMarkersOfSubtree(state, focusBlock, removedBookmarks),
+  ];
+
   final deleteIds = <BlockId>[];
   final embedContentIds = <BlockId>{};
 
@@ -562,7 +646,7 @@ DeleteRangePlan? planDeleteRange(
     deleteIds.add(anchorBlock.id);
 
     final mergedItems = mergeAdjacentTextItems(
-      [...aRes.remaining, ...fRes.remaining],
+      [...aRes.remaining, ...keptMarkers, ...fRes.remaining],
       customEquals: customEquals,
     );
     return CrossBlockDeletePlan(
@@ -592,8 +676,9 @@ DeleteRangePlan? planDeleteRange(
     collectEmbedContentSubtreeFromInlineContent(
         state, InlineContent(aRes.deleted), embedContentIds);
     _collectSubtreeIds(state, focusBlock, deleteIds, embedContentIds);
-    final mergedItems =
-        mergeAdjacentTextItems(aRes.remaining, customEquals: customEquals);
+    final mergedItems = mergeAdjacentTextItems(
+        [...aRes.remaining, ...keptMarkers],
+        customEquals: customEquals);
     return CrossBlockDeletePlan(
       kind: anchorResolved.kind,
       survivorId: anchorBlock.id,
@@ -618,8 +703,9 @@ DeleteRangePlan? planDeleteRange(
     );
     collectEmbedContentSubtreeFromInlineContent(
         state, InlineContent(fRes.deleted), embedContentIds);
-    final mergedItems =
-        mergeAdjacentTextItems(fRes.remaining, customEquals: customEquals);
+    final mergedItems = mergeAdjacentTextItems(
+        [...keptMarkers, ...fRes.remaining],
+        customEquals: customEquals);
     return CrossBlockDeletePlan(
       kind: anchorResolved.kind,
       survivorId: focusBlock.id,

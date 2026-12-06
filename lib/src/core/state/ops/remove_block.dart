@@ -3,8 +3,10 @@
 /// Port of `ops/remove-block.ts`.
 library;
 
+import '../block.dart';
 import '../block_id.dart';
 import '../block_schema.dart';
+import '../bookmarks.dart';
 import '../embed_content_cascade.dart';
 import '../inline_content.dart';
 import '../state.dart';
@@ -29,6 +31,16 @@ class RemoveBlockPlan {
   /// stays in place.
   final bool keepsParagraph;
 
+  /// Bookmark markers of a removed paragraph whose bookmark survives (the
+  /// removal does not cover ALL its content): kept at the collapse point, as
+  /// upstream `deleteUnits` keeps them in the flow — prepended to
+  /// [markerTargetId] when set, else left in the kept (emptied) paragraph.
+  final List<InlineItem> keptMarkers;
+
+  /// The next paragraph of the flow the [keptMarkers] join (null: the
+  /// paragraph stays, holding only them).
+  final BlockId? markerTargetId;
+
   const RemoveBlockPlan({
     required this.blockId,
     required this.parentId,
@@ -39,6 +51,8 @@ class RemoveBlockPlan {
     required this.subtreeIds,
     required this.embedContentIds,
     this.keepsParagraph = false,
+    this.keptMarkers = const [],
+    this.markerTargetId,
   });
 }
 
@@ -59,15 +73,30 @@ void removeBlockInTx(TwDoc doc, RemoveBlockPlan plan) {
     doc.deleteEmbedContent(id.value);
   }
 
-  // The flow's last paragraph keeps its ¶: only its content goes.
+  // The flow's last paragraph keeps its ¶: only its content goes (a
+  // surviving bookmark's markers stay in it).
   if (plan.keepsParagraph) {
     final map = doc.getBlockMap(plan.blockId.value);
     final content = map?[BlockFields.inlineContent];
-    if (map != null && content is InlineContent && content.items.isNotEmpty) {
-      map[BlockFields.inlineContent] = const InlineContent([]);
+    if (map != null &&
+        content is InlineContent &&
+        content.items.length != plan.keptMarkers.length) {
+      map[BlockFields.inlineContent] = InlineContent(List.of(plan.keptMarkers));
       doc.markDirty(plan.blockId.value);
     }
     return;
+  }
+
+  // A surviving bookmark's markers join the next paragraph at its start (the
+  // collapse point once this ¶ is gone).
+  if (plan.keptMarkers.isNotEmpty && plan.markerTargetId != null) {
+    final target = doc.getBlockMap(plan.markerTargetId!.value);
+    final content = target?[BlockFields.inlineContent];
+    if (target != null && content is InlineContent) {
+      target[BlockFields.inlineContent] =
+          InlineContent([...plan.keptMarkers, ...content.items]);
+      doc.markDirty(plan.markerTargetId!.value);
+    }
   }
 
   // Rewire prev sibling
@@ -147,6 +176,42 @@ RemoveBlockPlan planRemoveBlock(State state, BlockId blockId) {
     }
   }
 
+  var keepsParagraph =
+      block.inlineContent != null && _isFlowLastParagraph(state, blockId);
+
+  // Bookmarks (Word): removing a paragraph removes a bookmark's markers only
+  // when it holds ALL the content between them; any other marker is kept at
+  // the collapse point — the start of the next paragraph of the flow. Before
+  // an object (no next paragraph) the paragraph stays, holding only them
+  // (upstream invariant I1: its ¶ still terminates units).
+  var keptMarkers = const <InlineItem>[];
+  BlockId? markerTargetId;
+  final content = block.inlineContent;
+  if (content != null && block.firstChildId == null) {
+    final removed = bookmarksRemovedBy([
+      DeletedPart(
+        items: content.items,
+        from: 0,
+        to: inlineContentLength(content),
+        id: blockId.value,
+      ),
+    ]);
+    keptMarkers = [
+      for (final it in content.items)
+        if (bookmarkIdOf(it) case final id? when !removed.contains(id)) it,
+    ];
+    if (keptMarkers.isNotEmpty && !keepsParagraph) {
+      final next = _nextFlowBlock(state, block);
+      if (next != null &&
+          next.inlineContent != null &&
+          next.firstChildId == null) {
+        markerTargetId = next.id;
+      } else {
+        keepsParagraph = true;
+      }
+    }
+  }
+
   return RemoveBlockPlan(
     blockId: blockId,
     parentId: parentId,
@@ -156,9 +221,33 @@ RemoveBlockPlan planRemoveBlock(State state, BlockId blockId) {
     removingLastChild: parent.lastChildId == blockId,
     subtreeIds: subtreeIds,
     embedContentIds: embedContentIds,
-    keepsParagraph:
-        block.inlineContent != null && _isFlowLastParagraph(state, blockId),
+    keepsParagraph: keepsParagraph,
+    keptMarkers: keptMarkers,
+    markerTargetId: markerTargetId,
   );
+}
+
+/// The next block of [block]'s flow: its next sibling, or — at a section's
+/// end — the next section's first child (a section's content is part of the
+/// root's flow).
+Block? _nextFlowBlock(State state, Block block) {
+  var cur = block;
+  while (true) {
+    final nextId = cur.nextSiblingId;
+    if (nextId != null) {
+      var next = getBlock(state, nextId);
+      while (
+          next != null && next.type == 'section' && next.firstChildId != null) {
+        next = getBlock(state, next.firstChildId!);
+      }
+      return next;
+    }
+    final parentId = cur.parentId;
+    if (parentId == null) return null;
+    final parent = getBlock(state, parentId);
+    if (parent == null || parent.type != 'section') return null;
+    cur = parent;
+  }
 }
 
 /// Whether [blockId] ends its holder's flow: no next sibling up through its

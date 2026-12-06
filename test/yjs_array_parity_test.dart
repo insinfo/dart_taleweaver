@@ -382,7 +382,7 @@ void main() {
   });
 
   test('testAttributedContent', () {
-    final ydoc = YDoc(); // the Dart port never garbage-collects (gc: false)
+    final ydoc = YDoc(gc: false);
     final yarray = ydoc.getArray('');
     yarray.insert(0, [1, 2]);
     YAbstractRenderer? renderer;

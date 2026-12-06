@@ -19,8 +19,9 @@ import '../../styles/computed_style.dart';
 import '../../styles/property_meta.dart';
 import '../../styles/style.dart';
 import 'bfc.dart';
-import 'block_margins.dart';
 import 'collect_page_fields.dart';
+import 'float_context.dart';
+import 'float_flow.dart';
 import 'layout_field_convergence.dart';
 import 'layout_box.dart';
 import 'layout_reuse.dart';
@@ -243,9 +244,10 @@ class LayoutDriver {
             measureMarker: fieldMeasurerFromShaper(config.shaper),
           );
 
+    final hasFloats = flowHasFloatOrClear(flowNodes);
+
     List<PageBox> layoutAndPaginate(Map<String, double> fieldWidths) {
-      final bodyChildren = <LayoutBox>[];
-      for (final node in flowNodes) {
+      LayoutBox layoutFlowNode(ElementBox node, LineExclusions? exclusions) {
         final keys = fieldKeysByNode[node.key];
         final grown = fieldWidths.isEmpty || keys == null
             ? null
@@ -256,51 +258,58 @@ class LayoutDriver {
         if (grown != null && grown.isNotEmpty) {
           // A grown field reservation re-wraps the host block; the cached
           // (reservation-free) geometry stays valid for the next layout.
-          bodyChildren.add(_blockCache
-              .bypass(() => _layoutBlockNode(node, contentWidth, grown)));
-          continue;
+          return _blockCache.bypass(
+              () => _layoutBlockNode(node, contentWidth, grown, exclusions));
         }
         // Unchanged blocks keep their box by reference (TS subtree reuse,
-        // `layout-reuse.ts`).
-        bodyChildren.add(_blockCache.layoutOrReuse(
-            node, contentWidth, () => _layoutBlockNode(node, contentWidth)));
+        // `layout-reuse.ts`) — against the same floats only.
+        return _blockCache.layoutOrReuse(node, contentWidth,
+            () => _layoutBlockNode(node, contentWidth, null, exclusions),
+            exclusions: floatExclusionKey(exclusions));
       }
 
       // Stack flow children vertically into a single document BlockBox,
       // collapsing adjacent block margins (TS `bfc.ts`: the root has no
       // block boundary, so the first child's start margin and the last
-      // child's end margin are suppressed). Pagination maps each page's
-      // first box to the content top, which truncates the margin before a
-      // page break (CSS Fragmentation §5.4).
-      var cursorY = 0.0;
-      final positioned = <LayoutBox>[];
-      final margins =
-          BlockMarginCollapser(noTopBoundary: true, noBottomBoundary: true);
-      for (var i = 0; i < bodyChildren.length; i++) {
-        final child = bodyChildren[i];
-        final m = usedBlockMargins(flowNodes[i].computedStyle, contentWidth);
-        final y = margins.offsetBefore(cursorY, m.start);
-        cursorY = margins.place(y, child.blockSize, m.start, m.end);
-        positioned.add(_shiftBlockOffset(
-            child, child.blockSize == 0 ? margins.emptyChildOffset : y));
+      // child's end margin are suppressed), placing floats and applying
+      // `clear` (the document root is a BFC root that encloses its floats).
+      // Pagination maps each page's first box to the content top, which
+      // truncates the margin before a page break (CSS Fragmentation §5.4).
+      BlockBox stackDocument(Map<String, double> pushedFloats) {
+        final stack = stackFlowBlocks(
+          nodes: flowNodes,
+          inlineSize: contentWidth,
+          direction: rootStyle.direction,
+          pushedFloats: pushedFloats,
+          layoutInFlow: (i, exclusions) =>
+              layoutFlowNode(flowNodes[i], exclusions),
+          layoutFloat: (i) => _blockCache.layoutOrReuse(flowNodes[i],
+              contentWidth, () => _layoutFloatNode(flowNodes[i], contentWidth)),
+          placeInFlow: _shiftBlockOffset,
+        );
+        return BlockBox(
+          key: state.rootId.value,
+          inlineOffset: 0,
+          blockOffset: 0,
+          inlineSize: contentWidth,
+          blockSize: stack.blockSize,
+          x: 0,
+          y: 0,
+          width: contentWidth,
+          height: stack.blockSize,
+          writingMode: rootStyle.writingMode,
+          direction: rootStyle.direction,
+          computedStyle: rootStyle,
+          children: stack.children,
+          ownerBlockId: state.rootId,
+        );
       }
 
-      final documentBox = BlockBox(
-        key: state.rootId.value,
-        inlineOffset: 0,
-        blockOffset: 0,
-        inlineSize: contentWidth,
-        blockSize: cursorY,
-        x: 0,
-        y: 0,
-        width: contentWidth,
-        height: cursorY,
-        writingMode: rootStyle.writingMode,
-        direction: rootStyle.direction,
-        computedStyle: rootStyle,
-        children: positioned,
-        ownerBlockId: state.rootId,
-      );
+      final documentBox = stackDocument(const {});
+      // Cross-page float pushing (TS VL fast path: single-column,
+      // footnote-free documents with a float / clear).
+      final floatRelayout =
+          hasFloats && footnotes == null ? stackDocument : null;
 
       if (headerBodyId != null || footerBodyId != null) {
         return paginateBlockWithStateTemplateSlots(
@@ -315,6 +324,7 @@ class LayoutDriver {
           hyphenator: config.hyphenator,
           computedStyle: rootStyle,
           footnotes: footnotes,
+          floatRelayout: floatRelayout,
         );
       }
       return paginateBlock(
@@ -322,6 +332,7 @@ class LayoutDriver {
         config: config.pageConfig,
         computedStyle: rootStyle,
         footnotes: footnotes,
+        floatRelayout: floatRelayout,
       );
     }
 
@@ -366,8 +377,19 @@ class LayoutDriver {
     return _pages;
   }
 
+  /// A floated top-level block laid out at the origin (its own BFC; TS
+  /// `sizeFloat`).
+  LayoutBox _layoutFloatNode(ElementBox node, double inlineSize) =>
+      layoutFloatBox(
+        node: node,
+        containingInlineSize: inlineSize,
+        shaper: config.shaper,
+        fallbackStyle: config.fallbackStyle,
+        hyphenator: config.hyphenator,
+      );
+
   LayoutBox _layoutBlockNode(ElementBox node, double inlineSize,
-      [Map<String, double>? fieldWidths]) {
+      [Map<String, double>? fieldWidths, LineExclusions? exclusions]) {
     final style = node.computedStyle ?? config.fallbackStyle;
     final meta = node.metadata;
 
@@ -429,6 +451,7 @@ class LayoutDriver {
         direction: style.direction,
         computedStyle: style,
         ownerBlockId: BlockId(node.key),
+        metadata: meta,
       );
     }
 
@@ -454,6 +477,7 @@ class LayoutDriver {
       inlineSize: inlineSize,
       hyphenator: config.hyphenator,
       fieldWidths: fieldWidths,
+      exclusions: exclusions,
     );
   }
 }
@@ -488,6 +512,7 @@ LayoutBox _shiftBlockOffset(LayoutBox box, double y) {
       usedStyle: box.usedStyle,
       children: box.children,
       ownerBlockId: box.ownerBlockId,
+      metadata: box.metadata,
       relativeOffset: box.relativeOffset,
       absoluteChildren: box.absoluteChildren,
     );

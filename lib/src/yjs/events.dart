@@ -69,9 +69,16 @@ class YEvent {
   Object getDelta({YAbstractRenderer? renderer}) {
     final r = renderer ?? target.renderer;
     final tr = transaction;
-    if (tr == null || (r == null && target is! YMap)) return delta;
+    if (tr == null ||
+        (r == null && target is! YMap && target is! YXmlElement)) {
+      return delta;
+    }
     return target.renderTransactionChange(tr, r) ??
-        (target is YMap ? const <String, Map<String, dynamic>>{} : const []);
+        switch (target) {
+          YMap() => const <String, Map<String, dynamic>>{},
+          final YXmlElement x => YTypeDelta(x.name),
+          _ => const <Map<String, dynamic>>[],
+        };
   }
 
   YEventChanges get changes => YEventChanges(

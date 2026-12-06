@@ -300,7 +300,7 @@ void main() {
     });
 
     test('snapshots capture and reconstruct formatted text with embeds', () {
-      final doc = YDoc(clientId: 83);
+      final doc = YDoc(clientId: 83, gc: false);
       final text = doc.getText('t');
       text.applyDelta([
         {'insert': 'v1 '},

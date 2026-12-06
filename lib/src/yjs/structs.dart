@@ -185,17 +185,48 @@ class YItem extends YStruct {
 
   void delete() => isDeleted = true;
 
+  /// Yjs `Item.mergeWith` preconditions that only depend on the two items:
+  /// contiguous ids of one client, [right] inserted directly after this item
+  /// (`right.origin == lastId`) towards the same right origin, the same
+  /// deleted state and mergeable content of the same kind (string, any,
+  /// JSON or deleted content). The list adjacency (`left.right === right`)
+  /// is verified by the [YStructStore] that owns both items.
+  bool canMergeWith(YItem right) =>
+      id.client == right.id.client &&
+      id.clock + length == right.id.clock &&
+      right.origin == lastId &&
+      rightOrigin == right.rightOrigin &&
+      isDeleted == right.isDeleted &&
+      _mergedContent(content, right.content, dryRun: true) != null;
+
+  /// Content of a merged item, `null` when [a] and [b] cannot be merged
+  /// (Yjs `content.mergeWith`). Lists are never mutated in place: the
+  /// materialized shared types may hold the same list instances.
+  static Object? _mergedContent(Object? a, Object? b, {bool dryRun = false}) {
+    if (a is String && b is String) return dryRun ? a : '$a$b';
+    if (a is YDeletedContent && b is YDeletedContent) {
+      return dryRun ? a : YDeletedContent(a.length + b.length);
+    }
+    if (a is YJsonContent && b is YJsonContent) {
+      return dryRun
+          ? a
+          : YJsonContent.fromEncoded([...a.encoded, ...b.encoded]);
+    }
+    if (a is List && b is List && a is! YJsonContent && b is! YJsonContent) {
+      return dryRun ? a : <dynamic>[...a, ...b];
+    }
+    return null;
+  }
+
+  /// Yjs `Item.mergeWith`: appends [right] to this item when
+  /// [canMergeWith] holds. The caller is responsible for the list adjacency
+  /// check and for removing [right] from the store.
   @override
   bool mergeWith(YStruct right) {
-    if (right is! YItem ||
-        id.clock + length != right.id.clock ||
-        isDeleted != right.isDeleted ||
-        content is! String ||
-        right.content is! String) {
-      return false;
-    }
-    content = '$content${right.content}';
+    if (right is! YItem || !canMergeWith(right)) return false;
+    content = _mergedContent(content, right.content);
     length += right.length;
+    if (right.keep) keep = true;
     return true;
   }
 
@@ -300,6 +331,8 @@ class YStructStore {
       if (incomingEnd <= existingEnd) {
         if (struct.id == value.id &&
             incomingEnd == existingEnd &&
+            value is! YGC &&
+            struct is! YGC &&
             !_equivalent(value, struct)) {
           if (value is YItem &&
               struct is YItem &&
@@ -341,9 +374,47 @@ class YStructStore {
       throw StateError('Overlapping struct at ${struct.id}');
     }
     final added = <YStruct>[struct];
+    if (struct is YItem) splitAtOrigins(struct);
     add(struct);
+    _trackGc(struct);
     added.addAll(_drainPending());
     return added;
+  }
+
+  /// Yjs `getItemCleanEnd(origin)` / `getItemCleanStart(rightOrigin)` on
+  /// integration: the structs holding the origins of [item] are split so that
+  /// the left origin ends and the right origin starts a struct. The right
+  /// halves are remembered in [mergeStructs]; they are merged back at the end
+  /// of the transaction unless an item ends up between them.
+  void splitAtOrigins(YItem item) {
+    final origin = item.origin;
+    if (origin != null) _splitForIntegration(origin.client, origin.clock + 1);
+    final rightOrigin = item.rightOrigin;
+    if (rightOrigin != null) {
+      _splitForIntegration(rightOrigin.client, rightOrigin.clock);
+    }
+  }
+
+  void _splitForIntegration(int client, int clock) {
+    final structs = clients[client];
+    if (structs == null) return;
+    final index = _findIndex(structs, clock);
+    if (index < 0) return;
+    final struct = structs[index];
+    final offset = clock - struct.id.clock;
+    if (offset <= 0 || struct is! YItem) return;
+    final right = _sliceStruct(struct, offset, struct.length - offset);
+    structs.replaceRange(
+        index, index + 1, [_sliceStruct(struct, 0, offset), right]);
+    mergeStructs.add(right);
+  }
+
+  /// Like Yjs `GC.integrate`: an integrated GC struct is part of the
+  /// transaction's delete set.
+  void _trackGc(YStruct struct) {
+    if (struct is YGC) {
+      transactionDeletes?.add(struct.id.client, struct.id.clock, struct.length);
+    }
   }
 
   /// First causal reference of [struct] that is not yet in this store.
@@ -385,7 +456,9 @@ class YStructStore {
           final integrated = next.id.clock < clock
               ? _sliceStruct(next, clock - next.id.clock, nextEnd - clock)
               : next;
+          if (integrated is YItem) splitAtOrigins(integrated);
           add(integrated);
+          _trackGc(integrated);
           added.add(integrated);
           progressed = true;
         }
@@ -582,7 +655,7 @@ class YStructStore {
   }
 
   /// Splits the struct of [client] that contains [clock] so that a struct
-  /// starts exactly at [clock] (Yjs `getItemCleanStart`).
+  /// starts exactly at [clock] (Yjs `getItemCleanStart` / `splitStruct`).
   void _splitAt(int client, int clock) {
     final structs = clients[client];
     if (structs == null) return;
@@ -590,46 +663,222 @@ class YStructStore {
     if (index < 0) return;
     final struct = structs[index];
     final offset = clock - struct.id.clock;
-    if (offset <= 0 || struct is! YItem) return;
+    if (offset <= 0) return;
+    if (struct is! YItem && struct is! YGC) return;
     structs.replaceRange(index, index + 1, [
       _sliceStruct(struct, 0, offset),
       _sliceStruct(struct, offset, struct.length - offset),
     ]);
   }
 
-  /// Yjs `gcIdSet` (store part): splits structs at the boundaries of [ids]
-  /// and replaces the content of every deleted, non-[YItem.keep] item inside
-  /// [ids] accepted by [gcFilter] with [YDeletedContent].
-  ///
-  /// Items holding a shared type or a subdocument are not collected (the
-  /// Dart port keeps the type's materialized children separately).
-  void gcIdSet(YIdSet ids, bool Function(YItem item) gcFilter) {
-    for (final entry in ids.clients.entries) {
-      final client = entry.key;
-      for (final range in entry.value) {
-        _splitAt(client, range.clock);
-        _splitAt(client, range.end);
+  // -------------------------------------------------------------------------
+  // Garbage collection and struct merging (Yjs `transaction-helpers.js`).
+
+  /// Yjs `left.right === right`: whether [right] directly follows [left] in
+  /// the item list of their parent type. Set by the owning [YDoc]; without
+  /// it items are never merged (GC structs still are).
+  bool Function(YItem left, YItem right)? itemsAdjacent;
+
+  /// Yjs `ContentType.gc`: the structs of every child item of the shared
+  /// type held by the (deleted) item [typeItem]. Set by the owning [YDoc].
+  Iterable<(YId, int)> Function(YItem typeItem)? typeChildRanges;
+
+  /// Yjs `transaction._mergeStructs`: structs replaced during the current
+  /// transaction (e.g. by a [YGC]) that should be merged with their
+  /// neighbours when the transaction is cleaned up.
+  final List<YStruct> mergeStructs = [];
+
+  bool _isRedone(YStruct struct) {
+    if (redone.isEmpty) return false;
+    for (var i = 0; i < struct.length; i++) {
+      if (redone.containsKey(YId(struct.id.client, struct.id.clock + i))) {
+        return true;
       }
-      final structs = clients[client];
+    }
+    return false;
+  }
+
+  bool _tryMergePair(YStruct left, YStruct right) {
+    if (left.deleted != right.deleted ||
+        left.runtimeType != right.runtimeType ||
+        left.id.client != right.id.client ||
+        left.id.clock + left.length != right.id.clock) {
+      return false;
+    }
+    if (left is YItem && right is YItem) {
+      if (!left.canMergeWith(right) || _isRedone(left) || _isRedone(right)) {
+        return false;
+      }
+      final adjacent = itemsAdjacent;
+      if (adjacent == null || !adjacent(left, right)) return false;
+    }
+    return left.mergeWith(right);
+  }
+
+  /// Yjs `tryToMergeWithLefts`: merges `structs[pos]` into its left
+  /// neighbours as far as possible and returns the number of merged structs
+  /// (removed from [structs]).
+  int tryToMergeWithLefts(List<YStruct> structs, int pos) {
+    var i = pos;
+    while (i > 0 && _tryMergePair(structs[i - 1], structs[i])) {
+      i--;
+    }
+    final merged = pos - i;
+    if (merged > 0) structs.removeRange(pos + 1 - merged, pos + 1);
+    return merged;
+  }
+
+  /// Index of the last struct of [structs] that starts at or before [clock]
+  /// (`-1` when [clock] precedes every struct).
+  static int _lastIndexAtOrBefore(List<YStruct> structs, int clock) {
+    var low = 0;
+    var high = structs.length - 1;
+    var result = -1;
+    while (low <= high) {
+      final mid = (low + high) ~/ 2;
+      if (structs[mid].id.clock <= clock) {
+        result = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return result;
+  }
+
+  /// Yjs `tryMerge(ds, store)`: tries to merge the (deleted / collected)
+  /// structs referenced by [ds] with their left neighbours.
+  void tryMerge(YIdSet ds) {
+    for (final entry in ds.clients.entries) {
+      final structs = clients[entry.key];
+      if (structs == null || structs.isEmpty) continue;
+      final ranges = entry.value;
+      for (var di = ranges.length - 1; di >= 0; di--) {
+        final range = ranges[di];
+        final lastIndex = _lastIndexAtOrBefore(structs, range.end - 1);
+        if (lastIndex < 0) continue;
+        var si = lastIndex + 1 < structs.length ? lastIndex + 1 : lastIndex;
+        while (si > 0 && structs[si].id.clock >= range.clock) {
+          si -= 1 + tryToMergeWithLefts(structs, si);
+        }
+      }
+    }
+  }
+
+  /// Yjs `tryToMergeWithLefts` over every struct of [client] from the one
+  /// containing [fromClock] to the end (structs inserted by a transaction).
+  void mergeInsertedStructs(int client, int fromClock) {
+    final structs = clients[client];
+    if (structs == null || structs.length < 2) return;
+    final first = _lastIndexAtOrBefore(structs, fromClock);
+    final firstChangePos = first < 1 ? 1 : first;
+    for (var i = structs.length - 1; i >= firstChangePos;) {
+      i -= 1 + tryToMergeWithLefts(structs, i);
+    }
+  }
+
+  /// Merges the structs collected in [mergeStructs] with their neighbours
+  /// and clears the list (Yjs `cleanupTransactions`).
+  void mergeReplacedStructs() {
+    for (var i = mergeStructs.length - 1; i >= 0; i--) {
+      final id = mergeStructs[i].id;
+      final structs = clients[id.client];
       if (structs == null) continue;
-      for (final range in entry.value) {
-        var index = _findIndex(structs, range.clock);
-        if (index < 0) continue;
-        for (; index < structs.length; index++) {
-          final struct = structs[index];
+      final pos = _findIndex(structs, id.clock);
+      if (pos < 0) continue;
+      if (pos + 1 < structs.length &&
+          tryToMergeWithLefts(structs, pos + 1) > 1) {
+        continue;
+      }
+      if (pos > 0) tryToMergeWithLefts(structs, pos);
+    }
+    mergeStructs.clear();
+  }
+
+  /// Yjs `replaceStruct`: replaces [struct] by [replacement] (same id and
+  /// length) and remembers it for merging.
+  void replaceStruct(YStruct struct, YStruct replacement) {
+    final structs = clients[struct.id.client];
+    if (structs == null) return;
+    final index = _findIndex(structs, struct.id.clock);
+    if (index < 0) return;
+    structs[index] = replacement;
+    mergeStructs.add(replacement);
+  }
+
+  /// Yjs `Item.gc(tr, parentGCd)`: drops the content of the deleted [item]
+  /// (children of a shared type are replaced by [YGC] structs). With
+  /// [parentGCd] the item itself becomes a [YGC] struct.
+  void gcItem(YItem item, bool parentGCd) {
+    if (item.content is YTypeContent) {
+      final ranges = typeChildRanges?.call(item) ?? const <(YId, int)>[];
+      for (final (start, length) in ranges) {
+        _gcChildRange(start, length);
+      }
+    }
+    if (parentGCd) {
+      if (!item.deleted) _trackDeletion(item, 0, item.length);
+      replaceStruct(item, YGC(item.id, item.length));
+    } else if (item.content is! YDeletedContent) {
+      item.content = YDeletedContent(item.length);
+    }
+  }
+
+  void _gcChildRange(YId start, int length) {
+    final structs = clients[start.client];
+    if (structs == null) return;
+    final end = start.clock + length;
+    var index = _findIndex(structs, start.clock);
+    if (index < 0) return;
+    for (; index < structs.length; index++) {
+      final struct = structs[index];
+      if (struct.id.clock >= end) break;
+      if (struct is YItem) gcItem(struct, true);
+    }
+  }
+
+  /// Yjs `tryGcDeleteSet`: collects every deleted, non-[YItem.keep] item
+  /// referenced by [ds] that [gcFilter] accepts.
+  void tryGcDeleteSet(YIdSet ds, bool Function(YItem item) gcFilter) {
+    for (final entry in ds.clients.entries) {
+      final structs = clients[entry.key];
+      if (structs == null || structs.isEmpty) continue;
+      final ranges = entry.value;
+      for (var di = ranges.length - 1; di >= 0; di--) {
+        final range = ranges[di];
+        var si = _lastIndexAtOrBefore(structs, range.clock);
+        if (si < 0) si = 0;
+        for (; si < structs.length; si++) {
+          final struct = structs[si];
           if (struct.id.clock >= range.end) break;
+          if (struct.id.clock + struct.length <= range.clock) continue;
           if (struct is YItem &&
               struct.deleted &&
               !struct.keep &&
-              struct.content is! YTypeContent &&
-              struct.content is! YDocContent &&
-              struct.content is! YDeletedContent &&
               gcFilter(struct)) {
-            struct.content = YDeletedContent(struct.length);
+            gcItem(struct, false);
           }
         }
       }
     }
+  }
+
+  /// Yjs `tryGc(tr, idset, gcFilter)`.
+  void tryGc(YIdSet ids, bool Function(YItem item) gcFilter) {
+    tryGcDeleteSet(ids, gcFilter);
+    tryMerge(ids);
+  }
+
+  /// Yjs `gcIdSet` (store part): splits structs exactly at the boundaries of
+  /// [ids] and collects the deleted content they reference ([tryGc]).
+  void gcIdSet(YIdSet ids, bool Function(YItem item) gcFilter) {
+    for (final entry in ids.clients.entries) {
+      for (final range in entry.value) {
+        _splitAt(entry.key, range.clock);
+        _splitAt(entry.key, range.end);
+      }
+    }
+    tryGc(ids, gcFilter);
   }
 
   int _findIndex(List<YStruct> structs, int clock) {

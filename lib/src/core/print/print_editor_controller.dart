@@ -22,11 +22,13 @@ import '../state/find_matches.dart';
 import '../state/position_mapping.dart';
 import '../state/state.dart';
 import '../state/suggestions.dart';
+import '../styles/computed_style.dart';
 import '../styles/writing_mode.dart';
 import 'cursor/cursor_position.dart';
 import 'cursor/hit_test.dart';
 import 'cursor/position_from_pixel.dart';
 import 'decoration_overlay_model.dart';
+import 'layout/layout_box.dart';
 import 'layout/layout_driver.dart';
 import 'layout/page_box.dart';
 import 'layout/pdf_outline.dart' as print_outline;
@@ -513,6 +515,12 @@ class PrintEditorController {
           )
         : null;
 
+    // Document /Lang ← an explicit [lang], else the first body text-run's
+    // content language (TS `firstBodyLanguage`, #527). Empty ⇒ omit.
+    final docLang = lang ??
+        (exportPages.isEmpty ? null : _firstBodyLanguage(exportPages.first)) ??
+        '';
+
     return pdf.emitPdf(
       pdf.EmitPdfInput(
         pageCount: exportPages.length,
@@ -522,7 +530,7 @@ class PrintEditorController {
         resolveInternalDestination: resolveDest,
         outline: pdfOutline.isEmpty ? null : pdfOutline,
         structureTree: structureTree,
-        lang: lang != null && lang.isNotEmpty ? lang : null,
+        lang: docLang.isNotEmpty ? docLang : null,
       ),
     );
   }
@@ -552,4 +560,30 @@ List<pdf.PdfOutlineNode> _convertOutlineNodes(
         children: _convertOutlineNodes(node.children),
       ),
   ];
+}
+
+/// The content language of the first body text run of [box] in document
+/// order (TS `firstBodyLanguage`); `null` when no run carries one. A page's
+/// header / footer / footnote slots are not body content and are skipped.
+String? _firstBodyLanguage(LayoutBox box) {
+  if (box is TextRunBox) {
+    final cs = box.computedStyle;
+    if (cs is ComputedStyle && cs.language.isNotEmpty) return cs.language;
+    return null;
+  }
+  final children = switch (box) {
+    PageBox(:final children) => children,
+    BlockBox(:final children) => children,
+    LineBox(:final children) => children,
+    TableBox(:final children) => children,
+    TableRowBox(:final children) => children,
+    TableCellBox(:final children) => children,
+    MultiColumnBox(:final columns) => columns,
+    _ => const <LayoutBox>[],
+  };
+  for (final child in children) {
+    final lang = _firstBodyLanguage(child);
+    if (lang != null) return lang;
+  }
+  return null;
 }

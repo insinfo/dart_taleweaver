@@ -11,6 +11,7 @@ import '../table_context.dart';
 import '../tw_doc.dart';
 import 'remove_block.dart';
 import 'set_block_attrs.dart';
+import 'table_implicit_cells.dart';
 
 class _DeleteTableColumnSpanAwareBump {
   final BlockId cellId;
@@ -56,11 +57,8 @@ class DeleteTableColumnSpanAwarePlan {
 }
 
 OperationResult deleteTableColumnSpanAware(State state, TableContext ctx) {
-  final plan = planDeleteTableColumnSpanAware(state, ctx);
-  if (plan == null) return OperationResult(state: state, dirtyIds: {});
-  return applyOperation(state, (doc) {
-    deleteTableColumnSpanAwareInTx(doc, plan);
-  });
+  return runTableContextOp<DeleteTableColumnSpanAwarePlan>(state, ctx,
+      planDeleteTableColumnSpanAware, deleteTableColumnSpanAwareInTx);
 }
 
 DeleteTableColumnSpanAwarePlan? planDeleteTableColumnSpanAware(

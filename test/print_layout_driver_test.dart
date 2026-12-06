@@ -162,7 +162,8 @@ void main() {
     final shaper = createMockShaper(8, 16);
     final baseStyle = initialComputedStyle;
 
-    // 1. Center alignment shifts line x > 0.
+    // 1. Center alignment shifts the runs (the line spans the whole band,
+    // TS `buildLineWithFragments`).
     final centered = layoutInlineSpans(
       spans: [StyledInlineSpan(text: 'Hi', style: baseStyle)],
       ownerBlockId: const BlockId('p1'),
@@ -172,7 +173,10 @@ void main() {
       textAlignOverride: 'center',
     );
     expect(centered, hasLength(1));
-    expect(centered.single.x, greaterThan(0));
+    expect(centered.single.x, 0);
+    expect(centered.single.width, 200);
+    expect(centered.single.children.whereType<TextRunBox>().first.x,
+        greaterThan(0));
 
     // 2. Soft hyphen is zero-width when not broken.
     final plain = layoutInlineSpans(
@@ -189,7 +193,10 @@ void main() {
       blockStyle: baseStyle,
       maxInlineSize: 400,
     );
-    expect(withShy.single.width, closeTo(plain.single.width, 0.01));
+    double contentWidth(LineBox l) =>
+        l.children.whereType<TextRunBox>().fold(0.0, (w, r) => w + r.width);
+    expect(contentWidth(withShy.single),
+        closeTo(contentWidth(plain.single), 0.01));
 
     // 3. Tab stop with dot leader advances to stop position.
     final tabbed = layoutInlineSpans(

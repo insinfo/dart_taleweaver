@@ -15,6 +15,7 @@ import '../../styles/computed_style.dart';
 import '../../styles/style.dart';
 import '../../styles/tab_stops.dart';
 import '../../styles/writing_mode.dart';
+import 'float_context.dart';
 import 'ifc_align.dart';
 import 'layout_box.dart';
 
@@ -45,7 +46,8 @@ List<LineBox> layoutInlineText(
   if (hyphenator != null &&
       style.hyphens == Hyphens.auto &&
       style.language.isNotEmpty) {
-    for (final match in RegExp(r'[A-Za-z]+').allMatches(text)) {
+    for (final match
+        in RegExp(r'[\p{L}\p{M}]+', unicode: true).allMatches(text)) {
       final word = match.group(0)!;
       for (final point in hyphenator.hyphenate(word, style.language)) {
         final offset = match.start + point;
@@ -500,8 +502,21 @@ class _RawLine {
   final int end;
   final bool hardEnded;
   final ComputedStyle? hyphenStyle;
+
+  /// IFC-frame block offset of the line's top (lines pushed below a float
+  /// leave a gap — TS `lineBlockOffset`).
+  final double y;
+
+  /// Logical inline-start cursor and available inline size of the line (TS
+  /// `effectiveLineDims`).
+  final double bandStart;
+  final double bandSize;
   const _RawLine(this.start, this.end,
-      {required this.hardEnded, this.hyphenStyle});
+      {required this.hardEnded,
+      this.hyphenStyle,
+      required this.y,
+      required this.bandStart,
+      required this.bandSize});
   bool get endsWithHyphen => hyphenStyle != null;
 }
 
@@ -557,8 +572,27 @@ List<LineBox> layoutInlineSpans({
   Hyphenator? hyphenator,
   List<TabStop>? tabStops,
   String? textAlignOverride,
+  LineExclusions? exclusions,
 }) {
   final effectiveTabStops = tabStops ?? blockStyle.tabStops;
+  final rtl = blockStyle.direction == Direction.rtl;
+
+  // TS `effectiveLineDims`: the line's logical inline-start cursor and
+  // available inline size at IFC-frame block offset [y], narrowed by the
+  // float exclusions active there (the full content box without floats).
+  ({double start, double size}) bandAt(double y) {
+    final insets = exclusions?.insetsAt(y) ?? FloatInsets.none;
+    if (insets.isEmpty) return (start: 0.0, size: maxInlineSize);
+    return (
+      start: insets.inlineStartSize,
+      size: maxInlineSize - insets.inlineStartSize - insets.inlineEndSize,
+    );
+  }
+
+  // The PHYSICAL left edge of a band (LTR: the logical start; RTL: mirrored
+  // inside the content box — TS `logicalToPhysical`).
+  double bandX(({double start, double size}) band) =>
+      rtl ? maxInlineSize - band.start - band.size : band.start;
   final defaultTabStop =
       blockStyle.defaultTabStop > 0 ? blockStyle.defaultTabStop : 36.0;
   final blockMetrics = shaper.measureFontMetrics(blockStyle);
@@ -597,16 +631,20 @@ List<LineBox> layoutInlineSpans({
   final lbText = lbBuf.toString();
   if (fullText.isEmpty) {
     final h = blockMetrics.ascent + blockMetrics.descent + blockMetrics.lineGap;
+    // TS strut line: it spans the line's available inline size (the band
+    // beside any float).
+    final band = bandAt(0);
+    final x = bandX(band);
     return [
       LineBox(
         key: '${ownerBlockId.value}-line-0',
-        inlineOffset: 0,
+        inlineOffset: x,
         blockOffset: blockOffset,
-        inlineSize: 0,
+        inlineSize: band.size,
         blockSize: h,
-        x: 0,
+        x: x,
         y: blockOffset,
-        width: 0,
+        width: band.size,
         height: h,
         writingMode: blockStyle.writingMode,
         direction: blockStyle.direction,
@@ -830,6 +868,12 @@ List<LineBox> layoutInlineSpans({
     ti = tj;
   }
 
+  // ── 5. Greedy wrap over units (TS layoutInlineContent wrap loop). ───────
+  // The current line's block offset and band (TS `lineBlockOffset` /
+  // `effectiveLineDims`): a line beside a float is narrowed.
+  var lineY = 0.0;
+  var band = bandAt(0);
+
   double resolveTabAdvance(int atomIdx, double currentX) {
     final stop = _nextTabStop(effectiveTabStops, currentX, maxInlineSize);
     if (stop == null) {
@@ -861,7 +905,6 @@ List<LineBox> layoutInlineSpans({
   final resolvedTabAdvances = <int, double>{};
   final resolvedTabLeaders = <int, LeaderStyle?>{};
 
-  // ── 5. Greedy wrap over units (TS layoutInlineContent wrap loop). ───────
   final rawLines = <_RawLine>[];
   var lineStart = 0;
   var lineEnd = 0;
@@ -871,7 +914,14 @@ List<LineBox> layoutInlineSpans({
 
   void flush({bool hard = false, ComputedStyle? hyphenStyle}) {
     rawLines.add(_RawLine(lineStart, lineEnd,
-        hardEnded: hard, hyphenStyle: hyphenStyle));
+        hardEnded: hard,
+        hyphenStyle: hyphenStyle,
+        y: lineY,
+        bandStart: band.start,
+        bandSize: band.size));
+    // Advance to the next line's top and re-query its band.
+    lineY += _lineHeightOf(atoms, lineStart, lineEnd, blockMetrics);
+    if (exclusions != null) band = bandAt(lineY);
     lineStart = lineEnd;
     hasUnits = false;
     currentWidth = 0;
@@ -962,7 +1012,7 @@ List<LineBox> layoutInlineSpans({
       // TS: `min` guards a stop beyond the line edge, `max(0, …)` a full
       // line — a tab never overflows the line.
       resolvedTabAdvances[idx] =
-          math.max(0.0, math.min(raw, maxInlineSize - currentWidth));
+          math.max(0.0, math.min(raw, band.size - currentWidth));
       resolvedTabLeaders[idx] = atoms[idx].tabLeader ?? stop?.leader;
     }
     final w = widthOf(unit.start, unit.end);
@@ -971,8 +1021,8 @@ List<LineBox> layoutInlineSpans({
     if (canWrap &&
         !unit.isSpaceUnit &&
         hasUnits &&
-        currentWidth + w > maxInlineSize) {
-      final available = maxInlineSize - currentWidth;
+        currentWidth + w > band.size) {
+      final available = band.size - currentWidth;
       final soft = trySoft(unit, available);
       if (soft >= 0) {
         splitAt(unit, soft);
@@ -994,10 +1044,28 @@ List<LineBox> layoutInlineSpans({
       }
     }
 
+    // Even an empty line can't fit the unit while floats squeeze it: move
+    // the line below the next float bottom and retry (CSS 9.5 below-min-
+    // content line push, TS ifc.ts), until it fits or no float narrows it.
+    if (canWrap &&
+        !hasUnits &&
+        exclusions != null &&
+        currentWidth + w > band.size &&
+        band.size < maxInlineSize) {
+      while (true) {
+        final next = exclusions.nextFloatBottomBelow(lineY);
+        if (next <= lineY) break;
+        lineY = next;
+        band = bandAt(lineY);
+        if (band.size >= w) break;
+        if (band.size >= maxInlineSize) break;
+      }
+    }
+
     // Alone on the line and still too wide: interior split, else
     // emergency break (break-word), else overflow.
-    if (canWrap && !hasUnits && currentWidth + w > maxInlineSize) {
-      final available = maxInlineSize - currentWidth;
+    if (canWrap && !hasUnits && currentWidth + w > band.size) {
+      final available = band.size - currentWidth;
       final soft = trySoft(unit, available);
       if (soft >= 0) {
         splitAt(unit, soft);
@@ -1030,25 +1098,22 @@ List<LineBox> layoutInlineSpans({
 
   // ── 6. Line boxes: bidi reordering, alignment, justify, clamp. ──────────
   final lines = <LineBox>[];
-  var currentY = blockOffset;
 
   for (var lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
     final raw = rawLines[lineIdx];
     final lineAtoms = atoms.sublist(raw.start, raw.end);
     final isLastLine = lineIdx == rawLines.length - 1 || raw.hardEnded;
+    // The line's available inline size (TS `lineInlineSize`): the content
+    // box, narrowed beside floats. Alignment, justification and the hung-
+    // space clamp distribute within it.
+    final lineInlineSize = raw.bandSize;
+    final currentY = blockOffset + raw.y;
 
     var maxAscent = blockMetrics.ascent;
-    var maxDescent = blockMetrics.descent;
-    var maxGap = blockMetrics.lineGap;
-    var atomicExtent = 0.0;
     for (final a in lineAtoms) {
       if (a.metrics.ascent > maxAscent) maxAscent = a.metrics.ascent;
-      if (a.metrics.descent > maxDescent) maxDescent = a.metrics.descent;
-      if (a.metrics.lineGap > maxGap) maxGap = a.metrics.lineGap;
-      final ib = a.atomicBlockSize;
-      if (ib != null && ib > atomicExtent) atomicExtent = ib;
     }
-    final lineHeight = math.max(maxAscent + maxDescent + maxGap, atomicExtent);
+    final lineHeight = _lineHeightOf(atoms, raw.start, raw.end, blockMetrics);
 
     // Natural advances (tabs resolved at wrap time).
     final adv = <double>[
@@ -1101,7 +1166,7 @@ List<LineBox> layoutInlineSpans({
         for (var k = first + 1; k < last; k++)
           if (lineAtoms[k].isSpace) k,
       ];
-      final gap = maxInlineSize - contentWidth;
+      final gap = lineInlineSize - contentWidth;
       if (first >= 0 && interior.isNotEmpty && gap > 0) {
         final expansions = computeJustifyExpansions(gap, interior.length);
         for (var m = 0; m < interior.length; m++) {
@@ -1114,7 +1179,7 @@ List<LineBox> layoutInlineSpans({
     final logicalOffset = justified
         ? 0.0
         : computeAlignmentOffset(
-            maxInlineSize,
+            lineInlineSize,
             contentWidth,
             _logicalTextAlign(alignMode, blockStyle.direction),
             blockStyle.direction,
@@ -1133,7 +1198,7 @@ List<LineBox> layoutInlineSpans({
       if (justified && k >= trailingFrom) {
         e = 0;
       } else if (inSpaceUnit[raw.start + k]) {
-        e = math.max(0.0, math.min(natural, maxInlineSize - logicalX));
+        e = math.max(0.0, math.min(natural, lineInlineSize - logicalX));
       }
       eff[k] = e;
       logicalX += natural;
@@ -1142,7 +1207,7 @@ List<LineBox> layoutInlineSpans({
     for (final v in eff) {
       totalWidth += v;
     }
-    if (justified) totalWidth = math.max(totalWidth, maxInlineSize);
+    if (justified) totalWidth = math.max(totalWidth, lineInlineSize);
 
     // UAX #9 L1 rule iv is a LINE rule: the whitespace (and segment /
     // paragraph separators) ending THIS line resets to the paragraph level,
@@ -1199,13 +1264,17 @@ List<LineBox> layoutInlineSpans({
     // UAX #9 L2 visual reordering.
     final visualRuns = reorderVisualRuns(logicalRuns, (r) => r.bidiLevel);
 
-    // Line-relative placement. LTR: the logical alignment offset IS the
-    // physical start. RTL: logical inline-start is the right edge, so the
-    // content's right edge lands at `maxInlineSize - logicalOffset` and the
-    // (clamped) hung spaces sit visually to its left.
+    // Line-relative placement (TS `buildLineWithFragments`): the LINE spans
+    // its available band (physical x = the band's left edge, inline size =
+    // the band size) and the alignment offset shifts its RUNS. LTR: the
+    // logical alignment offset IS the physical start. RTL: logical
+    // inline-start is the right edge, so the content's right edge lands at
+    // `lineInlineSize - logicalOffset` and the (clamped) hung spaces sit
+    // visually to its left.
     final startX = blockStyle.direction == Direction.rtl
-        ? maxInlineSize - logicalOffset - totalWidth
+        ? lineInlineSize - logicalOffset - totalWidth
         : logicalOffset;
+    final lineX = bandX((start: raw.bandStart, size: lineInlineSize));
 
     var cursorX = startX;
     final lineChildren = <LayoutBox>[];
@@ -1257,11 +1326,11 @@ List<LineBox> layoutInlineSpans({
       // `vertical-align: super`/`sub` shift relative to the PARENT's
       // font-size (TS `applyVerticalAlign`).
       final shift = _verticalAlignShift(r.style, parentFontSize);
-      final runX = cursorX - startX;
+      final runX = cursorX;
       lineChildren.add(TextRunBox(
         key: '${ownerBlockId.value}-line-$lineIdx-run-$rIdx',
-        // Run geometry is LINE-RELATIVE: the alignment offset lives on the
-        // LineBox (`x: startX`) only.
+        // Run geometry is LINE-RELATIVE: the alignment offset is part of
+        // the run's x (the LineBox spans the whole available band).
         inlineOffset: runX,
         blockOffset: shift,
         inlineSize: r.width,
@@ -1300,13 +1369,13 @@ List<LineBox> layoutInlineSpans({
 
     lines.add(LineBox(
       key: '${ownerBlockId.value}-line-$lineIdx',
-      inlineOffset: startX,
+      inlineOffset: lineX,
       blockOffset: currentY,
-      inlineSize: totalWidth,
+      inlineSize: lineInlineSize,
       blockSize: lineHeight,
-      x: startX,
+      x: lineX,
       y: currentY,
-      width: totalWidth,
+      width: lineInlineSize,
       height: lineHeight,
       writingMode: blockStyle.writingMode,
       direction: blockStyle.direction,
@@ -1318,11 +1387,40 @@ List<LineBox> layoutInlineSpans({
       endsWithHyphen: raw.endsWithHyphen,
       isBlockBoundaryLine: lineIdx == rawLines.length - 1,
     ));
-
-    currentY += lineHeight;
   }
 
   return lines;
+}
+
+/// Block size of the line over atoms `[start, end)`: the tallest font
+/// metrics (block font included) or atomic inline extent.
+double _lineHeightOf(
+    List<_InlineAtom> atoms, int start, int end, FontMetrics blockMetrics) {
+  var maxAscent = blockMetrics.ascent;
+  var maxDescent = blockMetrics.descent;
+  var maxGap = blockMetrics.lineGap;
+  var atomicExtent = 0.0;
+  for (var k = start; k < end; k++) {
+    final a = atoms[k];
+    if (a.metrics.ascent > maxAscent) maxAscent = a.metrics.ascent;
+    if (a.metrics.descent > maxDescent) maxDescent = a.metrics.descent;
+    if (a.metrics.lineGap > maxGap) maxGap = a.metrics.lineGap;
+    final ib = a.atomicBlockSize;
+    if (ib != null && ib > atomicExtent) atomicExtent = ib;
+  }
+  return math.max(maxAscent + maxDescent + maxGap, atomicExtent);
+}
+
+/// The block extent of [lines] from [origin]: the bottom of the lowest line
+/// (lines pushed below a float leave gaps, so this can exceed the sum of
+/// their block sizes).
+double linesBlockExtent(List<LayoutBox> lines, [double origin = 0]) {
+  var bottom = origin;
+  for (final l in lines) {
+    final b = l.blockOffset + l.blockSize;
+    if (b > bottom) bottom = b;
+  }
+  return bottom - origin;
 }
 
 /// Tokenizes one text span per its `white-space` (TS `tokenize` +
@@ -1367,7 +1465,8 @@ void _tokenizeTextSpan({
     final minWord = limits.isNotEmpty ? limits[0] : 0;
     final minBefore = limits.length > 1 ? limits[1] : 0;
     final minAfter = limits.length > 2 ? limits[2] : 0;
-    for (final match in RegExp(r'[A-Za-z]+').allMatches(text)) {
+    for (final match
+        in RegExp(r'[\p{L}\p{M}]+', unicode: true).allMatches(text)) {
       final word = match.group(0)!;
       if (word.length < minWord) continue;
       for (final pt in hyphenator.hyphenate(word, style.language)) {

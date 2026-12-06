@@ -7,7 +7,9 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../core/layout/mat2d.dart';
+import '../core/print/cursor/boundary_mark_index.dart';
 import '../core/print/layout/layout_box.dart';
+import '../core/print/layout/line_extent.dart';
 import '../core/print/layout/page_box.dart';
 import '../core/print/layout/stacking_order.dart';
 import '../core/print/layout/transform_matrix.dart';
@@ -145,12 +147,17 @@ class _Frame {
   /// same style.
   final ComputedStyle? hostStyle;
 
+  /// Inside a TOC entry container (`metadata.navTarget`): its whole-line
+  /// `/GoTo` link wins, so a nested cross-reference atom adds none.
+  final bool insideTocEntry;
+
   const _Frame({
     required this.region,
     required this.ownerBlockId,
     required this.ctm,
     required this.alpha,
     required this.hostStyle,
+    this.insideTocEntry = false,
   });
 
   _Frame copyWith({
@@ -159,6 +166,7 @@ class _Frame {
     double? alpha,
     ComputedStyle? hostStyle,
     bool clearHostStyle = false,
+    bool? insideTocEntry,
   }) =>
       _Frame(
         region: region,
@@ -166,6 +174,7 @@ class _Frame {
         ctm: ctm ?? this.ctm,
         alpha: alpha ?? this.alpha,
         hostStyle: clearHostStyle ? hostStyle : (hostStyle ?? this.hostStyle),
+        insideTocEntry: insideTocEntry ?? this.insideTocEntry,
       );
 }
 
@@ -224,12 +233,16 @@ bool _isVertical(WritingMode mode) =>
 bool _isFragment(LayoutBox box) =>
     box is LineBox || box is TextRunBox || box is MarkerBox;
 
-/// The built-in internal `/GoTo` link source (TS page-emitter's
-/// `InlineBlockBox.targetId` rule): a cross-reference field atom — laid out
-/// as one atomic [TextRunBox] carrying the atom's render metadata — links to
-/// its `metadata.targetId` (every mode: number, text, page, and the TOC page
-/// atoms). A broken reference (no `targetId`) yields no link.
+/// The built-in internal `/GoTo` link sources (TS page-emitter): a TOC entry
+/// container ([BlockBox] with `metadata.navTarget`, a whole-line click)
+/// links to its heading; a cross-reference field atom — laid out as one
+/// atomic [TextRunBox] carrying the atom's render metadata (TS
+/// `InlineBlockBox.targetId`) — links to its `metadata.targetId` (every
+/// mode: number, text, page, and the TOC page atoms). A broken reference (no
+/// `targetId`) yields no link. An atom INSIDE a TOC entry is redundant with
+/// the entry's link and is suppressed by the walk.
 String? defaultInternalTargetOf(LayoutBox box) {
+  if (box is BlockBox) return box.metadata?.navTarget?.value;
   if (box is! TextRunBox) return null;
   final md = box.metadata;
   if (md == null || md.embedType != 'cross-reference') return null;
@@ -270,6 +283,7 @@ List<double> _clusterAdvances(LayoutBox box, String text, int clusters) {
 
 class _PageEmitter {
   final PageEmitDeps deps;
+  final PageBox page;
   final double pageHeightPx;
   ContentStreamBuilder builder = ContentStreamBuilder();
   final Map<String, PdfFontHandle> usedHandleByKey = {};
@@ -281,7 +295,7 @@ class _PageEmitter {
   final List<PdfStructRef> structRefs = [];
   int _nextMcid = 0;
 
-  _PageEmitter(this.deps, this.pageHeightPx);
+  _PageEmitter(this.deps, this.page) : pageHeightPx = page.height;
 
   // ── Shared geometry helpers ────────────────────────────────────────────
 
@@ -363,7 +377,10 @@ class _PageEmitter {
     if (ids == null) {
       tagged = 'none';
     } else if (frame.region == _EmitRegion.header ||
-        frame.region == _EmitRegion.footer) {
+        frame.region == _EmitRegion.footer ||
+        (box is MarkerBox && box.boundaryMark != null)) {
+      // A suggested-boundary ¶ (change tracking) is an editing annotation,
+      // not document content: an artifact, like header/footer content.
       tagged = 'artifact';
     } else if (owner != null && ids.contains(owner)) {
       tagged = 'span';
@@ -399,14 +416,18 @@ class _PageEmitter {
       }
     }
 
-    final decoFill = fill ?? pdfBlack;
-    if (cs.underline) {
-      _fillEngineRect(
-          decoFill, absX, absY + halfLeading + fontSize + 1, box.width, 1);
-    }
-    if (cs.lineThrough) {
-      _fillEngineRect(
-          decoFill, absX, absY + halfLeading + fontSize * 0.5, box.width, 1);
+    // Text decorations — text runs and suggested-boundary ¶ glyphs (list /
+    // footnote markers carry none).
+    if (box is TextRunBox || (box is MarkerBox && box.boundaryMark != null)) {
+      final decoFill = fill ?? pdfBlack;
+      if (cs.underline) {
+        _fillEngineRect(
+            decoFill, absX, absY + halfLeading + fontSize + 1, box.width, 1);
+      }
+      if (cs.lineThrough) {
+        _fillEngineRect(
+            decoFill, absX, absY + halfLeading + fontSize * 0.5, box.width, 1);
+      }
     }
 
     if (tagged == 'artifact') {
@@ -578,6 +599,103 @@ class _PageEmitter {
     }
   }
 
+  /// A horizontal-rule fill for a block flagged `metadata.horizontalLine`
+  /// (an `<hr>`): a thin `#dadce0` rect, 8px inset each side, vertically
+  /// centred — mirroring the canvas renderer's HR paint (TS
+  /// `emitHorizontalRule`).
+  void _emitHorizontalRule(LayoutBox box, double absX, double absY) {
+    if (box is! BlockBox || box.metadata?.horizontalLine != true) return;
+    final fill = parseCssColor('#dadce0') ?? pdfBlack;
+    _fillEngineRect(
+        fill, absX + 8, absY + box.height / 2 - 0.5, box.width - 16, 1);
+  }
+
+  /// A tracked ¶ / section-break label (see [BoundaryMarkPlacement]),
+  /// clipped to its visible rect from the boundary-mark index (cell border
+  /// box, column gap, page box, float cap); a mark clipped away entirely is
+  /// not emitted (TS `emitBoundaryMark`):
+  ///
+  ///  - ¶: the glyph (+ its underline / strike);
+  ///  - section kind: a double dotted rule across the box (caret → line
+  ///    end) with the label centred, underlined (insertion) / struck (join),
+  ///    in the author colour. In vertical writing mode the rule runs along
+  ///    the strip; the label is omitted (the PDF text path draws horizontal
+  ///    runs only).
+  ///
+  /// Both are artifacts ([_emitTextLeaf] wraps a boundary-mark leaf in
+  /// `/Artifact` when tagging is active; the rule is wrapped here). The PDF
+  /// paints untransformed, so every clip applies in one flat frame.
+  void _emitBoundaryMark(MarkerBox box, BoundaryMarkPlacement placement,
+      double absX, double absY, _Frame frame) {
+    final rect = boundaryMarkRectOf(page, box);
+    if (rect == null) return;
+    final clipped = rect.width < box.width || rect.height < box.height;
+    if (clipped) {
+      builder.saveState();
+      final (x, y, w, h) = rectYUp(absX + (rect.x - rect.glyphX),
+          absY + (rect.y - rect.glyphY), rect.width, rect.height, pageHeightPx);
+      builder.clipRect(x, y, w, h);
+    }
+    final label = placement.labelInlineSize;
+    if (label == null) {
+      _emitTextLeaf(box, box.text, true, absX, absY, frame);
+    } else {
+      final cs = box.computedStyle;
+      final color = cs is ComputedStyle ? cs.color : '#000000';
+      final fill = parseCssColor(color) ?? pdfBlack;
+      final vertical = _isVertical(box.writingMode);
+      final inlineSize = vertical ? box.height : box.width;
+      final mid = (vertical ? box.width : box.height) / 2;
+      final labelStart = math.max(0.0, (inlineSize - label) / 2);
+      const gap = 6.0;
+      const dot = 2.0;
+      final tagged = deps.structureBlockIds != null;
+      if (tagged) builder.beginArtifact();
+      for (var p = 0.0; p + dot <= inlineSize; p += 2 * dot) {
+        if (!vertical &&
+            p + dot > labelStart - gap &&
+            p < labelStart + label + gap) {
+          continue;
+        }
+        for (final off in const [-1.5, 1.5]) {
+          if (vertical) {
+            _fillEngineRect(fill, absX + mid + off - 0.5, absY + p, 1, dot);
+          } else {
+            _fillEngineRect(fill, absX + p, absY + mid + off - 0.5, dot, 1);
+          }
+        }
+      }
+      if (tagged) builder.endArtifact();
+      if (!vertical) {
+        // The label as its own leaf (its measured width), so the glyphs are
+        // spaced and the decorations drawn under the label only.
+        final labelBox = MarkerBox(
+          key: box.key,
+          inlineOffset: 0,
+          blockOffset: 0,
+          inlineSize: label,
+          blockSize: box.height,
+          x: 0,
+          y: 0,
+          width: label,
+          height: box.height,
+          writingMode: box.writingMode,
+          direction: box.direction,
+          computedStyle: box.computedStyle,
+          usedStyle: box.usedStyle,
+          text: box.text,
+          ownerBlockId: box.ownerBlockId,
+          isBoundaryMark: true,
+          isSectionBreak: box.isSectionBreak,
+          boundaryMark: placement,
+        );
+        _emitTextLeaf(
+            labelBox, labelBox.text, true, absX + labelStart, absY, frame);
+      }
+    }
+    if (clipped) builder.restoreState();
+  }
+
   // ── Walk ───────────────────────────────────────────────────────────────
 
   /// Emit [box] (origin = parent origin + its offset + `position: relative`
@@ -669,19 +787,34 @@ class _PageEmitter {
       if (owner != null) childFrame = childFrame.copyWith(ownerBlockId: owner);
     }
 
+    // Internal /GoTo links are collected FOREGROUND-only (walk runs twice).
+    // Two sources: a TOC entry container (`metadata.navTarget`, whole-line
+    // click) and a cross-ref atom. A cross-ref atom INSIDE a TOC entry is
+    // redundant with the container's whole-line link → suppressed.
+    final tocEntry = box is BlockBox && box.metadata?.navTarget != null;
     if (phase == _EmitPhase.foreground) {
       final targetId = (deps.internalTargetOf ?? defaultInternalTargetOf)(box);
-      if (targetId != null) {
+      if (targetId != null && (tocEntry || !frame.insideTocEntry)) {
         internalLinkRects.add(PdfInternalLinkRect(
           targetId: targetId,
           rect: _annotRect(absX, absY, box.width, box.height, frame.ctm),
         ));
       }
     }
+    if (tocEntry) childFrame = childFrame.copyWith(insideTocEntry: true);
+
+    if (box is MarkerBox && box.boundaryMark != null) {
+      // A tracked ¶ / section-break label (change tracking): an editing
+      // annotation, emitted foreground-only inside `/Artifact` marked content.
+      if (phase == _EmitPhase.foreground) {
+        _emitBoundaryMark(box, box.boundaryMark!, absX, absY, frame);
+      }
+      return;
+    }
 
     if (box is MarkerBox) {
       // TS `TextLeafBox` includes markers: a generated glyph (footnote body
-      // number, list marker) is emitted as text. Boundary marks are not.
+      // number, list marker) is emitted as text.
       if (phase == _EmitPhase.foreground &&
           !box.isBoundaryMark &&
           box.text.isNotEmpty) {
@@ -739,6 +872,7 @@ class _PageEmitter {
       }
       _emitBoxBackgroundGraphics(box, absX, absY);
       _emitBoxBorders(box, absX, absY);
+      _emitHorizontalRule(box, absX, absY);
     }
 
     if (partition == null) {
@@ -777,13 +911,15 @@ class _PageEmitter {
     final cs = line.computedStyle;
     if (cs is! ComputedStyle) return;
     final advance = _fontSizeOf(cs) * 0.5;
+    // After the content's inline end (the line spans its available band).
+    final hyphenX = lineContentInlineEnd(line);
     final hyphen = TextRunBox(
       key: '${line.key}/hyphen',
-      inlineOffset: line.width - advance,
+      inlineOffset: hyphenX,
       blockOffset: 0,
       inlineSize: advance,
       blockSize: line.height,
-      x: line.width - advance,
+      x: hyphenX,
       y: 0,
       width: advance,
       height: line.height,
@@ -801,7 +937,7 @@ class _PageEmitter {
 /// then foreground text glyphs, decorations and tab leaders. Boxes carrying a
 /// CSS `transform` / `opacity < 1` emit under `q cm … gs … Q`.
 PageEmitResult emitPageContent(PageBox page, PageEmitDeps deps) {
-  final emitter = _PageEmitter(deps, page.height);
+  final emitter = _PageEmitter(deps, page);
 
   // Body children carry the body region (taggable → MCID); each PRESENT slot
   // is walked with its own region. Emission ORDER is body → header → footer

@@ -190,6 +190,7 @@ List<PageBox> paginateBlockWithStateTemplateSlots({
   dynamic computedStyle,
   dynamic usedStyle,
   FootnoteFlow? footnotes,
+  FloatRelayout? floatRelayout,
 }) {
   BlockBox? Function(int, int)? factory(BlockId? id) => id == null
       ? null
@@ -208,6 +209,7 @@ List<PageBox> paginateBlockWithStateTemplateSlots({
     headerFor: factory(headerBodyId),
     footerFor: factory(footerBodyId),
     footnotes: footnotes,
+    floatRelayout: floatRelayout,
   );
 }
 
@@ -224,6 +226,7 @@ List<PageBox> _paginateWithPerPageSlots({
   dynamic computedStyle,
   dynamic usedStyle,
   FootnoteFlow? footnotes,
+  FloatRelayout? floatRelayout,
 }) {
   var top = config.margins.top;
   var bottom = config.margins.bottom;
@@ -236,7 +239,8 @@ List<PageBox> _paginateWithPerPageSlots({
         usedStyle: usedStyle,
         topInset: top,
         bottomInset: bottom,
-        footnotes: footnotes);
+        footnotes: footnotes,
+        floatRelayout: floatRelayout);
     final pageCount = bodyPages.length;
     var maxHeader = 0.0;
     var maxFooter = 0.0;
@@ -365,6 +369,16 @@ ConvergedBlockPagination paginateBlockWithFieldConvergence({
 /// ([sweepFootnotePages]): each page reserves a [PageBox.footnoteSlot] for
 /// the footnotes anchored in the blocks starting on it, numbered per
 /// [FootnoteFlow.policy].
+///
+/// Floats (`float != none` children) are out of flow: never fragmented, a
+/// float taller than what is left of its page overflows it (TS legacy
+/// `paginateRoot`). With [floatRelayout] (and no footnotes — TS gates float
+/// pushing on the single-column, footnote-free virtualized fast path) a
+/// float that does not fit the rest of its page is PUSHED to the top of the
+/// next page (TS `enableFloatPushing`): the flow is re-stacked with the
+/// float deferred to that page's document offset ([stackFlowBlocks]
+/// `pushedFloats`) until the page assignment is stable. A float at the top of
+/// its page is never pushed (it overflows instead — the TS empty-page bound).
 List<PageBox> paginateBlock(
     {required BlockBox block,
     required PrintLayoutConfig config,
@@ -374,7 +388,8 @@ List<PageBox> paginateBlock(
     BlockBox? footerSlot,
     double? topInset,
     double? bottomInset,
-    FootnoteFlow? footnotes}) {
+    FootnoteFlow? footnotes,
+    FloatRelayout? floatRelayout}) {
   final effectiveTop =
       math.max(topInset ?? config.margins.top, headerSlot?.blockSize ?? 0.0);
   final effectiveBottom = math.max(
@@ -432,15 +447,69 @@ List<PageBox> paginateBlock(
 
   final pageHeight =
       math.max(0.0, config.pageSize.height - effectiveTop - effectiveBottom);
-  final pages = <PageBox>[];
-  var at = const FlowBreak(0);
-  do {
-    final fit =
-        _fitPage(block, at, pageHeight, config.margins.left, effectiveTop);
-    pages.add(makePage(pages.length, fit.children));
-    at = fit.next;
-  } while (at.childIndex < block.children.length);
-  return pages;
+  List<_PageFit> fitAll(BlockBox source) {
+    final fits = <_PageFit>[];
+    var at = const FlowBreak(0);
+    do {
+      final fit =
+          _fitPage(source, at, pageHeight, config.margins.left, effectiveTop);
+      fits.add(fit);
+      at = fit.next;
+    } while (at.childIndex < source.children.length);
+    return fits;
+  }
+
+  var fits = fitAll(block);
+  if (floatRelayout != null) {
+    // Float pushing fixpoint (TS `enableFloatPushing`).
+    final pushes = <String, double>{};
+    final floatCount = block.children.where(_isFloatBox).length;
+    for (var iter = 0; iter < 4 * floatCount + 2; iter++) {
+      final push = _nextFloatPush(fits, pageHeight, pushes);
+      if (push == null) break;
+      pushes[push.key] = push.at;
+      fits = fitAll(floatRelayout(Map.unmodifiable(pushes)));
+    }
+  }
+  return [
+    for (var i = 0; i < fits.length; i++) makePage(i, fits[i].children),
+  ];
+}
+
+/// Re-stacks the paginated flow with floats deferred to document offsets
+/// (float key → landing offset; [stackFlowBlocks] `pushedFloats`).
+typedef FloatRelayout = BlockBox Function(Map<String, double> pushedFloats);
+
+/// Whether [box] is a top-level float of a paginated flow.
+bool _isFloatBox(LayoutBox box) {
+  final style = _styleOf(box);
+  return style != null && style.float != Float.none;
+}
+
+/// The first float of [fits] that must move (TS `bfc.ts` float pushing):
+/// one below its page's top that does not fit the rest of the page goes to
+/// the next page's document offset (or the page end on the last page); one
+/// above its page's top (a stale landing) goes to the page's own start.
+/// Landings already recorded in [pushes] are not retried (no progress).
+({String key, double at})? _nextFloatPush(
+    List<_PageFit> fits, double pageHeight, Map<String, double> pushes) {
+  const eps = 1e-6;
+  for (var p = 0; p < fits.length; p++) {
+    final fit = fits[p];
+    for (final f in fit.floats) {
+      double? at;
+      if (f.top < -eps) {
+        at = fit.origin;
+      } else if (f.top > eps && f.top + f.size > pageHeight + eps) {
+        at = p + 1 < fits.length ? fits[p + 1].origin : fit.origin + pageHeight;
+        // A landing at or above the current one makes no progress.
+        if (at <= fit.origin + f.top + eps) at = null;
+      }
+      if (at == null || pushes[f.key] == at) continue;
+      return (key: f.key, at: at);
+    }
+  }
+  return null;
 }
 
 /// A resumable position in a paginated document flow (the Dart slice of TS
@@ -478,7 +547,15 @@ class _PageFit {
   /// Top-level child indexes whose FIRST fragment is placed on this page.
   final List<int> started;
 
-  const _PageFit(this.children, this.next, this.started);
+  /// Document-flow block offset mapped to the content top of this page.
+  final double origin;
+
+  /// The floats placed on this page: key, page-relative top (from the
+  /// content top) and block size.
+  final List<({String key, double top, double size})> floats;
+
+  const _PageFit(this.children, this.next, this.started,
+      [this.origin = 0, this.floats = const []]);
 }
 
 /// Fit one page of [block]'s children starting at [at] into [pageHeight]
@@ -513,6 +590,7 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
     {int? stopBefore}) {
   final out = <LayoutBox>[];
   final started = <int>[];
+  final floats = <({String key, double top, double size})>[];
   // Document-flow block offset mapped to the content top of this page.
   var pageOrigin = 0.0;
 
@@ -530,6 +608,37 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
   final kids = block.children;
   var ci = at.childIndex;
   var sub = at.fragmentStart;
+
+  // A float pushed to a landing INSIDE an in-flow child follows that child
+  // in child order ([stackFlowBlocks]): it goes on the page holding the part
+  // of the child it lands beside, placed with that part ([putAttached]).
+  const eps = 1e-6;
+  bool attached(int k) {
+    var j = k - 1;
+    while (j >= 0 && _isFloatBox(kids[j])) {
+      j--;
+    }
+    if (j < 0) return false;
+    final host = kids[j];
+    final y = kids[k].y;
+    return y >= host.y - eps && y < host.y + host.blockSize - eps;
+  }
+
+  void putFloat(int k) {
+    final f = kids[k];
+    put(f);
+    floats.add((key: f.key, top: f.y - pageOrigin, size: f.blockSize));
+    started.add(k);
+  }
+
+  // Places the floats attached to child [j] landing in [from, to).
+  void putAttached(int j, double from, double to) {
+    for (var k = j + 1; k < kids.length && _isFloatBox(kids[k]); k++) {
+      final y = kids[k].y;
+      if (attached(k) && y >= from - eps && y < to - eps) putFloat(k);
+    }
+  }
+
   // `true` when a forced `break-after: page` ends the page.
   bool breakAfter(LayoutBox child) =>
       _styleOf(child)?.breakAfter == BreakAfter.page && ci < kids.length;
@@ -539,6 +648,20 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
     }
     final child = kids[ci];
     final style = _styleOf(child);
+    if (sub == 0 && _isFloatBox(child)) {
+      // FLOAT (TS `bfc.ts`): out of flow — never fragmented and never
+      // breaking the page by its size (a float taller than what is left
+      // overflows). Placed tentatively: floats trailing the page that land
+      // at or below where the next page starts move there (below).
+      if (attached(ci)) {
+        // Already placed with the part of its host it lands beside.
+        ci++;
+        continue;
+      }
+      putFloat(ci);
+      ci++;
+      continue;
+    }
     if (sub == 0 && out.isNotEmpty) {
       // break-before: page — a forced break cannot precede the first piece
       // of content on a page.
@@ -602,9 +725,12 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
               translateLayoutBox(lines[i], 0, -origin),
           ],
           ownerBlockId: child.ownerBlockId,
+          metadata: child.metadata,
           relativeOffset: child.relativeOffset,
           absoluteChildren: start == 0 ? child.absoluteChildren : null));
       if (start == 0) started.add(ci);
+      putAttached(ci, start == 0 ? double.negativeInfinity : child.y + origin,
+          end < n ? child.y + lines[end].y : double.infinity);
       if (end < n) {
         sub = end;
         break;
@@ -683,6 +809,15 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
           rowHeights: fragmentHeights,
           headerRowCount: repeat > 0 || start == 0 ? headerCount : 0));
       if (start == 0) started.add(ci);
+      var nextTop = double.infinity;
+      if (end < child.children.length) {
+        final nextRepeat = end >= headerCount ? headerCount : 0;
+        nextTop = child.y +
+            rowOffsets[end] -
+            [for (var i = 0; i < nextRepeat; i++) rowHeight(i)]
+                .fold<double>(0.0, _add);
+      }
+      putAttached(ci, start == 0 ? double.negativeInfinity : docTop, nextTop);
       if (end < child.children.length) {
         sub = end;
         break;
@@ -695,11 +830,33 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
     if (out.isNotEmpty && !fits) break;
     put(child);
     started.add(ci);
+    putAttached(ci, double.negativeInfinity, double.infinity);
     ci++;
     sub = 0;
     if (breakAfter(child)) break;
   }
-  return _PageFit(out, FlowBreak(ci, sub), started);
+  if (sub == 0 && out.isNotEmpty) {
+    // The floats visited last whose landing is at or past the next page's
+    // start (the next child's top, or this page's bottom) open the next
+    // page instead — unless that would leave this page empty.
+    final windowEnd = math.min(ci < kids.length ? kids[ci].y : double.infinity,
+        pageOrigin + pageHeight);
+    var k = ci;
+    while (k > at.childIndex &&
+        _isFloatBox(kids[k - 1]) &&
+        !attached(k - 1) &&
+        kids[k - 1].y >= windowEnd - eps) {
+      k--;
+    }
+    final evict = ci - k;
+    if (evict > 0 && evict < out.length) {
+      out.removeRange(out.length - evict, out.length);
+      floats.removeRange(floats.length - evict, floats.length);
+      started.removeRange(started.length - evict, started.length);
+      ci = k;
+    }
+  }
+  return _PageFit(out, FlowBreak(ci, sub), started, pageOrigin, floats);
 }
 
 /// The [ComputedStyle] a laid-out box carries, if any.
@@ -1047,6 +1204,7 @@ BlockBox _fragmentBlock(BlockBox source, int start, int end, double blockSize,
             translateLayoutBox(source.children[i], 0, -origin),
         ],
         ownerBlockId: source.ownerBlockId,
+        metadata: source.metadata,
         relativeOffset: source.relativeOffset,
         absoluteChildren: start == 0 ? source.absoluteChildren : null);
 
@@ -1823,6 +1981,7 @@ BlockBox _withChildren(BlockBox box, List<LayoutBox> children, double size) =>
         usedStyle: box.usedStyle,
         children: children,
         ownerBlockId: box.ownerBlockId,
+        metadata: box.metadata,
         relativeOffset: box.relativeOffset,
         absoluteChildren: box.absoluteChildren);
 

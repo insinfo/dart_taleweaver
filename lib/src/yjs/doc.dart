@@ -150,16 +150,156 @@ class YDoc {
   Iterable<MapEntry<String, YType>> get sharedTypes =>
       _share.entries.map((entry) => MapEntry(entry.key, entry.value));
 
+  /// Yjs `doc.gc`: whether deleted content is garbage collected at the end
+  /// of every transaction (deleted items keep only their length, children of
+  /// deleted shared types become GC structs). Disable it to keep the deleted
+  /// content, e.g. for snapshots, diff renderers or attribution.
+  bool gc;
+
+  /// Yjs `doc.gcFilter`: called before an item is garbage collected; return
+  /// `false` to keep the item.
+  bool Function(YItem item) gcFilter;
+
   YDoc({
     int? clientId,
     String? guid,
     this.autoLoad = false,
     bool? shouldLoad,
     this.meta,
+    this.gc = true,
+    bool Function(YItem item)? gcFilter,
   })  : clientId = clientId ?? _nextClientId++,
         guid = guid ?? 'doc-${_nextGuidCounter++}',
-        shouldLoad = shouldLoad ?? autoLoad {
+        shouldLoad = shouldLoad ?? autoLoad,
+        gcFilter = gcFilter ?? _gcAll {
     store.onTypeItemDeleted = _deleteTypeChildren;
+    store.itemsAdjacent = _itemsAdjacent;
+    store.typeChildRanges = _typeChildRanges;
+  }
+
+  static bool _gcAll(YItem _) => true;
+
+  /// Yjs `left.right === right` for the struct store merge step: [right]
+  /// must directly follow [left] in the item list of their parent type.
+  bool _itemsAdjacent(YItem left, YItem right) {
+    final owner = _parentTypeFor(left);
+    if (owner == null) return false;
+    return owner.itemFollows(left.lastId, right.id, _parentSubFor(left));
+  }
+
+  /// Ranges of every child item of the shared type held by [typeItem]
+  /// (Yjs `ContentType.gc` walks `type._start` and `type._map`): the
+  /// materialized children plus every stored item whose parent is
+  /// [typeItem].
+  List<(YId, int)> _typeChildRanges(YItem typeItem) {
+    final result = <(YId, int)>[];
+    final type = typeForItemId(typeItem.id);
+    if (type != null) result.addAll(type.childRanges());
+    final index = _childIndex ??= _buildChildIndex();
+    result.addAll(index[typeItem.id] ?? const []);
+    return result;
+  }
+
+  /// Parent item id -> child item ranges of the whole store, built lazily
+  /// during one garbage-collection pass.
+  Map<YId, List<(YId, int)>>? _childIndex;
+
+  Map<YId, List<(YId, int)>> _buildChildIndex() {
+    final memo = Map<YItem, YId?>.identity();
+    YId? parentOf(YItem item) {
+      final chain = <YItem>[];
+      YId? result;
+      YItem? current = item;
+      while (current != null) {
+        if (memo.containsKey(current)) {
+          result = memo[current];
+          break;
+        }
+        chain.add(current);
+        final parent = current.parent;
+        if (parent is YId) {
+          result = parent;
+          break;
+        }
+        if (parent is String && parent.isNotEmpty) break;
+        final causal = current.origin ?? current.rightOrigin;
+        if (causal == null) break;
+        final entry = store.getIndex(causal);
+        if (entry.index < 0) break;
+        final next = entry.structs[entry.index];
+        current = next is YItem && !identical(next, current) ? next : null;
+      }
+      for (final visited in chain) {
+        memo[visited] = result;
+      }
+      return result;
+    }
+
+    final index = <YId, List<(YId, int)>>{};
+    for (final structs in store.clients.values) {
+      for (final struct in structs) {
+        if (struct is! YItem) continue;
+        final parent = parentOf(struct);
+        if (parent != null) {
+          index.putIfAbsent(parent, () => []).add((struct.id, struct.length));
+        }
+      }
+    }
+    return index;
+  }
+
+  /// Yjs `Item.getMissing`: an item whose left or right origin was garbage
+  /// collected, or whose explicit parent item no longer holds a shared type,
+  /// is integrated as a GC struct.
+  bool _integrateAsGc(YItem item) {
+    YStruct? at(YId id) {
+      final entry = store.getIndex(id);
+      return entry.index < 0 ? null : entry.structs[entry.index];
+    }
+
+    final origin = item.origin;
+    final rightOrigin = item.rightOrigin;
+    var gcd = (origin != null && at(origin) is YGC) ||
+        (rightOrigin != null && at(rightOrigin) is YGC);
+    final parent = item.parent;
+    if (!gcd && origin == null && rightOrigin == null && parent is YId) {
+      final parentStruct = at(parent);
+      gcd = parentStruct is YGC ||
+          (parentStruct is YItem && parentStruct.content is YDeletedContent);
+    }
+    if (!gcd) return false;
+    final entry = store.getIndex(item.id);
+    if (entry.index < 0 || !identical(entry.structs[entry.index], item)) {
+      return false;
+    }
+    store.transactionDeletes?.add(item.id.client, item.id.clock, item.length);
+    store.pendingDeletes.remove(item.id.client, item.id.clock, item.length);
+    store.replaceStruct(item, YGC(item.id, item.length));
+    return true;
+  }
+
+  /// Public hook used while applying remote updates (see [_integrateAsGc]).
+  bool integrateAsGcIfOrphaned(YItem item) => _integrateAsGc(item);
+
+  /// Yjs `cleanupTransactions` (finally block): garbage-collects the content
+  /// deleted by the transaction (when [gc] is enabled) and merges the
+  /// deleted, inserted and replaced structs with their neighbours.
+  void _gcAndMergeAfterTransaction(_TransactionCleanup cleanup) {
+    final ds = cleanup.deleteSet;
+
+    try {
+      if (gc && !ds.isEmpty) store.tryGcDeleteSet(ds, gcFilter);
+    } finally {
+      _childIndex = null;
+    }
+    store.tryMerge(ds);
+    for (final entry in cleanup.afterState.clocks.entries) {
+      final before = cleanup.beforeState[entry.key];
+      if (entry.value > before) {
+        store.mergeInsertedStructs(entry.key, before);
+      }
+    }
+    store.mergeReplacedStructs();
   }
 
   /// Yjs `ContentType.delete`: deleting a shared-type item deletes all of the
@@ -229,7 +369,7 @@ class YDoc {
   Object? explicitParentOf(YItem item) {
     final parentItem = parentItemIdOf(item);
     if (parentItem != null) return parentItem;
-    final owner = _parentTypeFor(item);
+    final owner = _parentTypeFor(item)?.hostType;
     for (final entry in _share.entries) {
       if (identical(entry.value, owner)) return entry.key;
     }
@@ -347,6 +487,15 @@ class YDoc {
   }
 
   YMap getMap(String name) => _getAs(name, YMap);
+
+  /// Yjs v14 `ydoc.get(name)`: the root [YXmlElement] (the unified
+  /// `Y.Type`) named [name]. Unlike Yjs, a root first used as another kind
+  /// (e.g. [getText]) cannot be re-read as a unified type, so declare
+  /// unified roots before applying updates that contain them.
+  YXmlElement getType([String name = '']) => _getAs(name, YXmlElement);
+
+  /// Yjs `ydoc.getXmlFragment(name)`.
+  YXmlElement getXmlFragment([String name = '']) => getType(name);
   YArray getArray(String name) => _getAs(name, YArray);
   YText getText(String name) => _getAs(name, YText);
 
@@ -361,6 +510,7 @@ class YDoc {
       const (YMap) => YMap(),
       const (YArray) => YArray(),
       const (YText) => YText(),
+      const (YXmlElement) => YXmlElement(),
       _ => throw ArgumentError('Unsupported shared type'),
     } as T;
     created.integrate(this, null, name);
@@ -493,7 +643,13 @@ class YDoc {
   /// referenced by [ids] (see [YStructStore.gcIdSet]). The observable state
   /// does not change; encoded updates carry `ContentDeleted` afterwards.
   void gcIdSet(YIdSet ids, [bool Function(YItem item)? gcFilter]) {
-    transact(() => store.gcIdSet(ids, gcFilter ?? (_) => true));
+    transact(() {
+      try {
+        store.gcIdSet(ids, gcFilter ?? this.gcFilter);
+      } finally {
+        _childIndex = null;
+      }
+    });
   }
 
   /// Runs [callback] in a transaction. [local] is `false` for remote
@@ -608,6 +764,9 @@ class YDoc {
     for (final observer in List<YDocObserver>.of(_afterTransaction)) {
       guarded(() => observer(transaction));
     }
+    // Replace deleted items with ContentDeleted / GC and merge structs
+    // before the update is encoded (Yjs `cleanupTransactions`).
+    guarded(() => _gcAndMergeAfterTransaction(cleanup));
     // Like Yjs, update observers fire for every transaction that changed
     // the document, including delete-only transactions.
     if ((_updateObservers.isNotEmpty ||
@@ -684,10 +843,22 @@ class YDoc {
     }
     for (final type in _share.values) {
       if (type is YText) type.rebuildIndexes(store);
+      if (type is YXmlElement) {
+        (type.containerFor(attribute: false) as YText).rebuildIndexes(store);
+      }
     }
   }
 
   dynamic _encodeType(YType type) {
+    if (type is YXmlElement) {
+      return {
+        'kind': 'xml',
+        'name': type.name,
+        'ref': type.legacyTypeRef,
+        'children': _encodeType(type.containerFor(attribute: false)),
+        'attrs': _encodeType(type.containerFor(attribute: true)),
+      };
+    }
     if (type is YText) {
       return {'kind': 'text', 'value': type.text, 'delta': type.toDelta()};
     }
@@ -732,6 +903,11 @@ class YDoc {
   void _restoreType(YType target, dynamic encoded) {
     if (encoded is! Map) return;
     final kind = encoded['kind'];
+    if (target is YXmlElement && kind == 'xml') {
+      _restoreType(target.containerFor(attribute: false), encoded['children']);
+      _restoreType(target.containerFor(attribute: true), encoded['attrs']);
+      return;
+    }
     if (target is YText && kind == 'text') {
       final delta = encoded['delta'];
       if (delta is List) {
@@ -790,6 +966,13 @@ class YDoc {
   dynamic _decodeValue(dynamic encoded, dynamic prior) {
     if (encoded is! Map) return encoded;
     final kind = encoded['kind'];
+    if (kind == 'xml') {
+      final target = prior is YXmlElement
+          ? prior
+          : YXmlElement(encoded['name'] as String?, encoded['ref'] as int?);
+      _restoreType(target, encoded);
+      return target;
+    }
     if (kind == 'text') {
       final target = prior is YText ? prior : YText();
       _restoreType(target, encoded);
@@ -843,7 +1026,11 @@ class YDoc {
   /// Struct-store integration remains separate so this method never creates
   /// a second local update.
   void applyRemoteItem(YItem item) {
-    if (item.deleted || item.content is YDeletedContent) return;
+    if (item.deleted) return;
+    if (item.content is YDeletedContent) {
+      _applyRemoteGcItem(item);
+      return;
+    }
     // Yjs Item.integrate: an item whose parent type was deleted is
     // integrated as deleted.
     final parentItem = parentItemIdOf(item);
@@ -857,13 +1044,16 @@ class YDoc {
       }
     }
     final resolvedSub = _parentSubFor(item);
-    if (item.content case YTypeContent(:final typeRef)) {
+    if (item.content case YTypeContent(:final typeRef, :final key)) {
       final nested = switch (typeRef) {
         0 => YArray(),
         1 => YMap(),
-        // 2 = YTextRefID; 6 = YXmlTextRefID (a Y.Text subtype). 3 is kept
-        // for documents written by earlier versions of this port.
-        2 || 3 || 6 => YText(),
+        // 2 = YTextRefID; 6 = YXmlTextRefID (a Y.Text subtype).
+        2 || 6 => YText(),
+        // YXmlElementRefID / YXmlHookRefID (named) and YXmlFragmentRefID:
+        // the unified Yjs v14 type.
+        3 || 5 => YXmlElement(key ?? '', typeRef),
+        4 => YXmlElement(null, typeRef),
         _ => null,
       };
       if (nested == null) return;
@@ -913,9 +1103,14 @@ class YDoc {
         ? _parentTypeFor(item)
         : null;
     if (owner is YMap && resolvedSub != null) {
-      if (item.content is List && item.content.length == 1) {
-        owner.applyRemote(resolvedSub, item.content.first,
-            id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+      // A map entry item may hold several (merged) values: the last one is
+      // the entry's value (Yjs `content.getContent()[length - 1]`).
+      if (item.content is List && item.content.isNotEmpty) {
+        owner.applyRemote(resolvedSub, item.content.last,
+            id: item.id,
+            origin: item.origin,
+            rightOrigin: item.rightOrigin,
+            length: item.length);
         return;
       }
     }
@@ -937,6 +1132,15 @@ class YDoc {
     if (owner is YText && item.content is String) {
       owner.applyRemote(item.content as String,
           id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+      return;
+    }
+    if (owner is YText && item.content is List) {
+      // value runs (Yjs ContentAny) among the children of a unified type
+      owner.applyRemote('',
+          id: item.id,
+          origin: item.origin,
+          rightOrigin: item.rightOrigin,
+          values: List<dynamic>.of(item.content as List));
       return;
     }
     if (owner is YArray && item.content is List) {
@@ -964,13 +1168,55 @@ class YDoc {
       target.applyRemote(content,
           id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
     } else if (content is List) {
-      if (resolvedSub != null && content.length == 1) {
-        getMap(parent).applyRemote(resolvedSub, content.first,
-            id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+      if (resolvedSub != null && content.isNotEmpty) {
+        getMap(parent).applyRemote(resolvedSub, content.last,
+            id: item.id,
+            origin: item.origin,
+            rightOrigin: item.rightOrigin,
+            length: item.length);
       } else {
         getArray(parent).applyRemote(content,
             id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
       }
+    }
+  }
+
+  /// Integrates a garbage-collected item (Yjs `ContentDeleted`) into the
+  /// item list of its parent type as a deleted node, so that YATA finds the
+  /// origins of later items. A root that was not declared yet is not
+  /// created for it (its kind is unknown).
+  void _applyRemoteGcItem(YItem item) {
+    YItem? current = item;
+    while (current != null) {
+      final parent = current.parent;
+      if (parent is YId) break;
+      if (parent is String && parent.isNotEmpty) {
+        if (!_share.containsKey(parent)) return;
+        break;
+      }
+      final causal = current.origin ?? current.rightOrigin;
+      if (causal == null) break;
+      final entry = store.getIndex(causal);
+      if (entry.index < 0) return;
+      final previous = entry.structs[entry.index];
+      if (previous is! YItem || identical(previous, current)) return;
+      if (previous.content is YDeletedContent) {
+        current = previous;
+        continue;
+      }
+      break;
+    }
+    final owner = _parentTypeFor(item);
+    final sub = _parentSubFor(item);
+    if (owner is YMap && sub != null) {
+      owner.applyRemoteGc(sub, item.length,
+          id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+    } else if (owner is YArray) {
+      owner.applyRemoteGc(item.length,
+          id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
+    } else if (owner is YText) {
+      owner.applyRemoteGc(item.length,
+          id: item.id, origin: item.origin, rightOrigin: item.rightOrigin);
     }
   }
 
@@ -991,7 +1237,20 @@ class YDoc {
     return null;
   }
 
-  YType? _parentTypeFor(YItem item) {
+  /// [hint] is the content of the item the resolution started from: an
+  /// undeclared root is created with the kind its content implies (content
+  /// of garbage-collected items implies none).
+  YType? _parentTypeFor(YItem item, [Object? hint]) {
+    final type = _parentTypeForRaw(item, hint);
+    if (type is YXmlElement) {
+      return type.containerFor(attribute: _parentSubFor(item) != null);
+    }
+    return type;
+  }
+
+  YType? _parentTypeForRaw(YItem item, Object? hint) {
+    final content =
+        hint == null || hint is YDeletedContent ? item.content : hint;
     final parent = item.parent;
     if (parent is String && parent.isEmpty) {
       final causal = item.origin ?? item.rightOrigin;
@@ -999,7 +1258,7 @@ class YDoc {
         final index = store.getIndex(causal);
         if (index.index >= 0 && index.structs[index.index] is YItem) {
           final prev = index.structs[index.index] as YItem;
-          if (!identical(prev, item)) return _parentTypeFor(prev);
+          if (!identical(prev, item)) return _parentTypeFor(prev, content);
         }
         return null;
       }
@@ -1013,12 +1272,13 @@ class YDoc {
       final existing = _share[parent];
       if (existing != null) return existing;
       if (item.parentSub != null) return getMap(parent);
-      if (item.content is String ||
-          item.content is YEmbedContent ||
-          item.content is YFormatContent) {
+      if (content is YDeletedContent) return null;
+      if (content is String ||
+          content is YEmbedContent ||
+          content is YFormatContent) {
         return getText(parent);
       }
-      if (item.content is List || item.content is YDocContent) {
+      if (content is List || content is YDocContent) {
         return getArray(parent);
       }
       return getMap(parent);
@@ -1053,7 +1313,8 @@ class YDoc {
         (struct.content is String ||
             struct.content is YEmbedContent ||
             struct.content is YFormatContent ||
-            struct.content is YTypeContent)) {
+            struct.content is YTypeContent ||
+            struct.content is List)) {
       owner.applyRemoteDeleteRange(struct.id, offset, take);
       return;
     }
@@ -1065,7 +1326,8 @@ class YDoc {
       return;
     }
     if (owner is YMap && sub != null) {
-      owner.applyRemoteDelete(struct.id, key: sub);
+      owner.applyRemoteDelete(YId(struct.id.client, struct.id.clock + offset),
+          key: sub, count: take);
       return;
     }
     final parent = _rootNameFor(struct);
@@ -1077,7 +1339,10 @@ class YDoc {
         struct.content is YFormatContent) {
       getText(parent).applyRemoteDeleteRange(struct.id, offset, take);
     } else if (sub != null) {
-      getMap(parent).applyRemoteDelete(struct.id, key: sub);
+      getMap(parent).applyRemoteDelete(
+          YId(struct.id.client, struct.id.clock + offset),
+          key: sub,
+          count: take);
     } else if (struct.content is List) {
       getArray(parent).applyRemoteDeleteRange(struct.id, offset, take);
     }
@@ -1172,6 +1437,7 @@ class YDoc {
         parentSub: parentSub,
         origin: origin,
         rightOrigin: rightOrigin);
+    store.splitAtOrigins(struct);
     store.add(struct);
     return id;
   }

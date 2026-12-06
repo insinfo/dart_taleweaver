@@ -4,6 +4,7 @@ library;
 import '../../attrs.dart';
 import '../../block_id.dart';
 import '../../block_position.dart';
+import '../../bookmarks.dart';
 import '../../break_suggestions.dart';
 import '../../break_tags.dart';
 import '../../inline_content.dart';
@@ -36,6 +37,7 @@ OperationResult splitWithSuggestionOverSelection(
         id: input.deletionId,
         author: input.author,
         createdAt: input.createdAt,
+        order: input.order,
       ));
 
   if (delPlan == null) {
@@ -47,6 +49,7 @@ OperationResult splitWithSuggestionOverSelection(
           id: input.insertionId,
           author: input.author,
           createdAt: input.createdAt,
+          order: input.order,
         ),
         newBlockInit);
   }
@@ -61,8 +64,21 @@ OperationResult splitWithSuggestionOverSelection(
   final bItems =
       bWrite != null ? bWrite.items : resolvedB.block.inlineContent!.items;
 
+  final preItems = resolvedB.block.inlineContent!.items;
   final preLen = inlineContentLength(resolvedB.block.inlineContent!);
-  final tailLen = preLen - end.offset;
+  // The clean suffix after the span, in post-strike units: a removed
+  // bookmark's end marker just after the span goes with the struck text.
+  var tailLen = preLen - end.offset;
+  if (delPlan.removedBookmarks.isNotEmpty) {
+    var pos = 0;
+    for (final it in preItems) {
+      if (pos >= end.offset &&
+          delPlan.removedBookmarks.contains(bookmarkIdOf(it))) {
+        tailLen--;
+      }
+      pos += it is TextItem ? it.text.length : 1;
+    }
+  }
   final postLen = inlineContentLength(InlineContent(bItems));
   final splitOffset = postLen - tailLen;
 
@@ -87,6 +103,7 @@ OperationResult splitWithSuggestionOverSelection(
         input.author,
         customEquals,
         'splitWithSuggestionOverSelection',
+        removedBookmarks: delPlan.removedBookmarks,
       );
     }
 
@@ -105,6 +122,7 @@ OperationResult splitWithSuggestionOverSelection(
             kind: 'deletion',
             author: input.author,
             createdAt: input.createdAt,
+            order: input.order,
           ));
     }
 
@@ -115,7 +133,7 @@ OperationResult splitWithSuggestionOverSelection(
           kind: 'insertion',
           author: input.author,
           createdAt: input.createdAt,
-          order: nextSuggestionOrder(),
+          order: input.order ?? nextSuggestionOrder(),
         ));
   });
 }

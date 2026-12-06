@@ -1,8 +1,9 @@
 // Port of `packages/core/src/state/structural-identity.test.ts`.
 //
 // Only the single-peer cases port: concurrent convergence across Yjs peers,
-// CRDT relative positions, untracked foreign transactions and remote /
-// reload replays have no tw_doc counterpart (accepted divergence). The
+// CRDT relative positions and remote replays have no tw_doc counterpart
+// (accepted divergence); an untracked transaction is applied directly to the
+// shared store. The
 // undo cases assert the local document (the Dart undo result carries no
 // document; the store is re-read).
 import 'package:taleweaver/src/core/state/block.dart';
@@ -11,6 +12,7 @@ import 'package:taleweaver/src/core/state/block_position.dart';
 import 'package:taleweaver/src/core/state/history.dart';
 import 'package:taleweaver/src/core/state/inline_content.dart';
 import 'package:taleweaver/src/core/state/ops/delete_range.dart';
+import 'package:taleweaver/src/core/state/ops/insert_text.dart';
 import 'package:taleweaver/src/core/state/ops/merge_blocks.dart';
 import 'package:taleweaver/src/core/state/ops/split_block.dart';
 import 'package:taleweaver/src/core/state/serialize/json_serializer.dart';
@@ -102,10 +104,28 @@ void main() {
 
   group('undo is exact across structure (marks are separate items)', () {
     test('type, then an UNTRACKED split → Ctrl+Z removes exactly the typing',
-        () {},
-        skip: 'needs an untracked foreign transaction applied between '
-            'commit and undo; the snapshot TwUndoManager restores the whole '
-            'pre-edit store (tw_doc divergence)');
+        () {
+      final s0 = _docOf([('A', 'abcdef')]);
+      final h = createHistory(s0);
+      h.beginCoalescedCapture(
+          selectionBefore: _caret('A', 6),
+          coalesceKey: 'insert',
+          timestampMs: 0);
+      final typed = insertText(s0, _pos('A', 6), 'XY', const {});
+      h.commit(selectionAfter: _caret('A', 8));
+      // A foreign (untracked) split in the middle of the typed paragraph.
+      final split = splitBlockAtPosition(
+          typed.state, _pos('A', 3), createTestAllocator('q'));
+      h.advanceDocument(split.state);
+      expect(_read(_live(s0)), 'q-0:abc | A:defXY');
+      final undone = h.undo();
+      expect(undone, isNotNull);
+      // The typing is gone; the peer's split survives with its own id (Dart
+      // split: the head takes the new id). TS replays the split on a peer
+      // doc, whose own tracked split makes its expected text differ.
+      expect(_read(_live(s0)), 'q-0:abc | A:def');
+      expect(undone!.selection, _caret('A', 3));
+    });
 
     test('own Enter → undo → redo is exact on the local peer and after reload',
         () {

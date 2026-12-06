@@ -28,14 +28,6 @@ import 'print_cursor_parity_helpers.dart' as pc;
 import 'support/document_builders.dart';
 import 'support/editor_core_helpers.dart' as h;
 
-/// The Dart print BFC (`lib/src/core/print/layout/bfc.dart`) has no CSS
-/// float layout: an image's `float` (from `imageWrapFloat`) is laid out
-/// in-flow, so the following paragraph starts BELOW it instead of narrowing
-/// around it (and `LineBox.inlineSize` is the content width, not the
-/// available width). Needs float support in the print layout (non-owned dir).
-const _noFloats = 'print layout has no float support: the wrapped paragraph '
-    'does not narrow around a floated image (lib/src/core/print/layout/bfc.dart)';
-
 const double _charW = 8;
 const double _lineH = 16;
 const double _containerW = 500;
@@ -164,8 +156,7 @@ void main() {
 
     test(
         'the wrapped paragraph narrows around the float (overlapping lines '
-        'inset by W, below-lines full-width)',
-        skip: _noFloats, () {
+        'inset by W, below-lines full-width)', () {
       final editor = _editorFrom(_seed('left'), _para(0));
       final lines = _paraLines(_plainTree(editor));
       expect(lines.length, greaterThanOrEqualTo(3));
@@ -271,8 +262,7 @@ void main() {
 
     test(
         'a selection covering the first narrowed line starts at the '
-        'float-inset edge (x = W), not x = 0',
-        skip: _noFloats, () {
+        'float-inset edge (x = W), not x = 0', () {
       final editor = _editorFrom(_seed('left'), _para(0));
       final tree = _plainTree(editor);
       final first = getLineIndex(tree).linesOf(const BlockId('para')).first;
@@ -290,8 +280,7 @@ void main() {
   group('image-wrap behavior — RTL', () {
     test(
         'wrap:left under direction:rtl paints the image at the physical LEFT '
-        'edge with the wrapped text to its right',
-        skip: _noFloats, () {
+        'edge with the wrapped text to its right', () {
       final editor = _editorFrom(_seed('left', 'rtl'), _para(0));
       final tree = _plainTree(editor);
       final imgBox = _findBoxByKey(tree, 'img');
@@ -308,8 +297,7 @@ void main() {
 
     test(
         'wrap:right under direction:rtl paints the image at the physical '
-        'RIGHT edge',
-        skip: _noFloats, () {
+        'RIGHT edge', () {
       final editor = _editorFrom(_seed('right', 'rtl'), _para(0));
       final imgBox = _findBoxByKey(_plainTree(editor), 'img');
       expect(imgBox, isNotNull);
@@ -321,8 +309,7 @@ void main() {
   group('image-wrap behavior — delete + undo restores the wrap attr', () {
     test(
         'deleting the floated image removes it; undo restores it WITH '
-        'wrap:left and the paragraph re-narrows',
-        skip: _noFloats, () {
+        'wrap:left and the paragraph re-narrows', () {
       const start = Position(blockId: BlockId('pre'), offset: 3);
       final seeded = _editorFrom(_seedWithPredecessor('left'), start);
       seeded.dispatch(const DeleteForwardAction());

@@ -228,13 +228,15 @@ void main() {
     final text = YDoc().getText('text');
     text.insert(0, '👾👾');
     text.format(1, 2, {'bold': true});
+    // like Yjs `ContentString.splice`, splitting the item inside a surrogate
+    // pair replaces both halves with U+FFFD (on every peer)
     expect(text.toDelta(), [
-      {'insert': '\ud83d'},
+      {'insert': '\uFFFD'},
       {
-        'insert': '\udc7e\ud83d',
+        'insert': '\uFFFD\uFFFD',
         'attributes': {'bold': true}
       },
-      {'insert': '\udc7e'},
+      {'insert': '\uFFFD'},
     ]);
   });
 

@@ -97,7 +97,12 @@ class ReplaceFragmentPlan {
     this.insertionId,
     this.steps = const [],
     this.joinId,
+    this.removedBookmarks = const {},
   });
+
+  /// The bookmarks the strike's physical removals remove
+  /// ([MarkDeletionPlan.removedBookmarks]).
+  final Set<String> removedBookmarks;
 }
 
 List<InlineItem> _tagInsertionRuns(List<InlineItem> items, SuggestionId insId) {
@@ -172,7 +177,7 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
   }
 
   final kind = resolved.kind;
-  final c = at.offset;
+  var c = at.offset;
   final n = fragment.length;
 
   final delPlan = planMarkDeletion(
@@ -182,6 +187,7 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
         id: input.deletionId,
         author: input.author,
         createdAt: input.createdAt,
+        order: input.order,
       ));
 
   // The start block B's post-strike content (prefix [0:c] plain ++ struck
@@ -198,6 +204,10 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
     bStrikeItems = resolved.block.inlineContent!.items.toList();
   } else {
     final startBlockId = at.blockId;
+    // The seam (post-strike): where a removed bookmark's start marker just
+    // before the span was.
+    final seam = delPlan.seam;
+    if (seam != null && seam.blockId == startBlockId) c = seam.offset;
     final bWrite =
         delPlan.writes.where((w) => w.blockId == startBlockId).firstOrNull;
     if (bWrite != null) {
@@ -228,6 +238,7 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
         kind: 'deletion',
         author: input.author,
         createdAt: input.createdAt,
+        order: input.order,
       );
     }
   }
@@ -256,6 +267,7 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
       cut: c,
       steps: steps,
       joinId: joinId,
+      removedBookmarks: delPlan?.removedBookmarks ?? const {},
     );
   }
 
@@ -266,13 +278,15 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
   SuggestionRecord? insRecord;
 
   if (n == 1) {
-    final decision = resolveCoalesce(
-      state,
-      createSpan(at, at),
-      input.insertionId,
-      insertionSuggestionAttr,
-      (rec) => rec.kind == 'insertion' && rec.author == input.author,
-    );
+    final decision = input.noCoalesce
+        ? CoalesceDecision(id: input.insertionId, reusing: false)
+        : resolveCoalesce(
+            state,
+            createSpan(at, at),
+            input.insertionId,
+            insertionSuggestionAttr,
+            (rec) => rec.kind == 'insertion' && rec.author == input.author,
+          );
     insId = decision.id;
     insRecord = decision.reusing
         ? null
@@ -280,14 +294,16 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
             id: insId,
             kind: 'insertion',
             author: input.author,
-            createdAt: input.createdAt);
+            createdAt: input.createdAt,
+            order: input.order);
   } else {
     insId = input.insertionId;
     insRecord = SuggestionRecord(
         id: insId,
         kind: 'insertion',
         author: input.author,
-        createdAt: input.createdAt);
+        createdAt: input.createdAt,
+        order: input.order);
   }
 
   final records = <SuggestionRecord>[];
@@ -319,6 +335,7 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
       firstLineItems: line0Items,
       steps: steps,
       joinId: joinId,
+      removedBookmarks: delPlan?.removedBookmarks ?? const {},
     );
   }
 
@@ -364,6 +381,7 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
     insertionId: insId,
     steps: steps,
     joinId: joinId,
+    removedBookmarks: delPlan?.removedBookmarks ?? const {},
   );
 }
 
@@ -403,6 +421,7 @@ ReplaceFragmentResult replaceWithSuggestedFragment(
         input.author,
         customEquals,
         'replaceWithSuggestedFragment',
+        removedBookmarks: plan.removedBookmarks,
       );
     }
 
@@ -501,6 +520,8 @@ ReplaceFragmentResult insertFragmentAsSuggestion(
       insertionId: input.id,
       author: input.author,
       createdAt: input.createdAt,
+      order: input.order,
+      noCoalesce: input.noCoalesce,
     ),
     allocator,
     customEquals,

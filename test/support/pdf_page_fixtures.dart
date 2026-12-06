@@ -265,6 +265,7 @@ BlockBox peBlock({
   ComputedStyle? style,
   UsedStyle? used,
   BlockId? ownerBlockId,
+  LayoutBoxMetadata? metadata,
 }) =>
     BlockBox(
       key: key,
@@ -282,6 +283,7 @@ BlockBox peBlock({
       usedStyle: used ?? noBorderUsedStyle,
       children: children,
       ownerBlockId: ownerBlockId,
+      metadata: metadata,
     );
 
 /// A line box owned by [ownerBlockId] (TS `createLineBox`).

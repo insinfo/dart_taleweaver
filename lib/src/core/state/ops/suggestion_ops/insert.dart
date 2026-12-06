@@ -134,13 +134,26 @@ class ReplaceSuggestionInput {
   final SuggestionId deletionId;
   final SuggestionId insertionId;
   final String author;
+
+  /// SHARED by both the insertion + deletion records — the render-layer
+  /// "replace" grouping signal.
   final int createdAt;
+
+  /// Mint sequence number, shared by both records (see
+  /// `SuggestionRecord.order`).
+  final int? order;
+
+  /// Mint fresh records — never extend an adjacent suggestion (host
+  /// proposals).
+  final bool noCoalesce;
 
   const ReplaceSuggestionInput({
     required this.deletionId,
     required this.insertionId,
     required this.author,
     required this.createdAt,
+    this.order,
+    this.noCoalesce = false,
   });
 }
 
@@ -155,6 +168,7 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
           id: input.deletionId,
           author: input.author,
           createdAt: input.createdAt,
+          order: input.order,
         ),
         customEquals);
   }
@@ -170,6 +184,7 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
           id: input.insertionId,
           author: input.author,
           createdAt: input.createdAt,
+          order: input.order,
         ));
   }
 
@@ -180,6 +195,7 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
         id: input.deletionId,
         author: input.author,
         createdAt: input.createdAt,
+        order: input.order,
       ));
 
   // TS: the insert lands in the span's TEXT (a span starting on an object
@@ -195,27 +211,34 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
           id: input.insertionId,
           author: input.author,
           createdAt: input.createdAt,
+          order: input.order,
         ));
   }
 
-  final decisionIns = resolveCoalesce(
-    state,
-    createSpan(start, start),
-    input.insertionId,
-    insertionSuggestionAttr,
-    (record) => record.kind == 'insertion' && record.author == input.author,
-  );
+  final decisionIns = input.noCoalesce
+      ? CoalesceDecision(id: input.insertionId, reusing: false)
+      : resolveCoalesce(
+          state,
+          createSpan(start, start),
+          input.insertionId,
+          insertionSuggestionAttr,
+          (record) =>
+              record.kind == 'insertion' && record.author == input.author,
+        );
 
   final insertAttrs = {...attrs, insertionSuggestionAttr: decisionIns.id.value};
 
   final startWrite =
       delPlan.writes.where((w) => w.blockId == start.blockId).firstOrNull;
+  // The seam (post-strike): where a removed bookmark's start marker just
+  // before the span was, else the span's text start.
+  final seam = delPlan.seam ?? start;
   final insertPlan = startWrite != null
       ? planInsertTextFullReplace(
           start.blockId,
           delPlan.kind,
           startWrite.items,
-          start.offset,
+          seam.blockId == start.blockId ? seam.offset : start.offset,
           text,
           insertAttrs,
           customEquals: customEquals,
@@ -236,6 +259,7 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
         input.author,
         customEquals,
         'replaceWithSuggestion',
+        removedBookmarks: delPlan.removedBookmarks,
       );
     }
 
@@ -250,6 +274,7 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
         input.author,
         customEquals,
         'replaceWithSuggestion',
+        removedBookmarks: delPlan.removedBookmarks,
       );
     }
 
@@ -266,6 +291,7 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
             kind: 'deletion',
             author: input.author,
             createdAt: input.createdAt,
+            order: input.order,
           ));
     }
 
@@ -277,6 +303,7 @@ OperationResult replaceWithSuggestion(State state, Span span, String text,
             kind: 'insertion',
             author: input.author,
             createdAt: input.createdAt,
+            order: input.order,
           ));
     }
   });

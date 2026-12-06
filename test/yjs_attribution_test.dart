@@ -2,12 +2,13 @@
 // renderers: DiffRenderer / AttributionsRenderer, `useRenderer`, the
 // maintained `delta` cache and the RDT `'delta'` / `'destroy'` channels).
 //
-// The Dart port has separate flat YText / YArray / YMap types instead of the
-// unified v14 `Y.Type` with lib0 nested deltas. Cases built on nested
-// element trees (`delta.create('paragraph', ...)`, `modify` /
-// `modifyAttr` ops, RDT "fix" return values), on `lib0/delta/rdt` (`bind`,
-// `$rdt`) or on map attributes of text types are skipped with the concrete
-// reason. `get()` / `get('t')` text roots map to `getText`.
+// The Dart port keeps separate flat YText / YArray / YMap types; the unified
+// v14 `Y.Type` is [YXmlElement] with [YTypeDelta] deltas (`diffDocsToDelta`
+// and `toDeltaDeep` are ported). Cases built on deep RDT delta caches
+// (`modify` / `modifyAttr` ops on the `delta` channel, RDT "fix" return
+// values), on `lib0/delta/rdt` (`bind`, `$rdt`) or on map attributes of text
+// types are skipped with the concrete reason. `get()` / `get('t')` text roots
+// map to `getText`.
 import 'dart:convert';
 
 import 'package:taleweaver/src/yjs/diff_renderer.dart';
@@ -24,9 +25,9 @@ import 'package:test/test.dart';
 
 import 'yjs_parity_helper.dart';
 
-const _nested = 'requires the unified v14 Y.Type with nested element deltas '
-    '(paragraph children, modify/modifyAttr ops), which the flat Dart '
-    'YText/YArray/YMap port does not have';
+const _nested = 'requires deep RDT delta caches / event deltas of nested '
+    'types (modify/modifyAttr ops in the `delta` channel); the Dart unified '
+    'type (YXmlElement) renders deep deltas on demand only';
 const _rdtFixes = 'requires lib0 RDT "fix" return values of applyDelta on '
     'suggestion-deleted nested nodes (not ported)';
 
@@ -181,15 +182,82 @@ void main() {
     expect(ytext.text, 'hello world');
   });
 
-  test('testYdocDiff', () {},
-      skip: 'diffDocsToDelta renders nested map / '
-          'type values as modifyAttr chains; $_nested');
+  test('testYdocDiff', () {
+    final ydocStart = YDoc();
+    ydocStart.getText('text').insert(0, 'hello');
+    ydocStart.getArray('array').insert(0, [1, 2, 3]);
+    ydocStart.getMap('map').set('k', 42);
+    ydocStart.getMap('map').set('nested', YArray());
+    final ydocUpdated = YDoc();
+    ydocUpdated.getText('text');
+    ydocUpdated.getArray('array');
+    ydocUpdated.getMap('map');
+    applyUpdate(ydocUpdated, encodeStateAsUpdate(ydocStart));
+    ydocUpdated.getText('text').insert(5, ' world');
+    ydocUpdated.getArray('array').insert(1, ['x']);
+    ydocUpdated.getMap('map').set('newk', 42);
+    (ydocUpdated.getMap('map').get('nested') as YArray).insert(0, [1]);
+    final d = diffDocsToDelta(ydocStart, ydocUpdated).done();
+    final expected = YTypeDelta()
+      ..modifyAttr(
+          'text',
+          YTypeDelta()
+            ..retain(5)
+            ..insert(' world', null, {'insert': []}))
+      ..modifyAttr(
+          'array',
+          YTypeDelta()
+            ..retain(1)
+            ..insert(['x'], null, {'insert': []}))
+      ..modifyAttr(
+          'map',
+          YTypeDelta()
+            ..setAttr('newk', 42, {'insert': []})
+            ..modifyAttr(
+                'nested', YTypeDelta()..insert([1], null, {'insert': []})));
+    expect(d, expected.done());
+  });
 
-  test('testChildListContent', () {}, skip: _nested);
+  test('testChildListContent', () {
+    final ydocStart = YDoc();
+    final ydocUpdated = cloneDoc(ydocStart);
+    final yf = YXmlElement('test');
+    yf.applyDelta(YTypeDelta()
+      ..insert('test content')
+      ..setAttr('k', 'v'));
+    final yarray = ydocUpdated.getArray('array');
+    var calledEvent = 0;
+    yarray.observeDeep((events) {
+      calledEvent++;
+      final inserted = (events.single.delta.single['insert'] as List).single;
+      expect(
+          typeToDeltaDeep(inserted as YType),
+          YTypeDelta('test')
+            ..insert('test content')
+            ..setAttr('k', 'v'));
+    });
+    yarray.insert(0, [yf]);
+    expect(calledEvent, 1);
+    final d = diffDocsToDelta(ydocStart, ydocUpdated);
+    final expected = YTypeDelta()
+      ..modifyAttr(
+          'array',
+          YTypeDelta()
+            ..insert(
+                [
+                  YTypeDelta('test')
+                    ..insert('test content', null, {'insert': []})
+                    ..setAttr('k', 'v', {'insert': []})
+                ],
+                null,
+                {'insert': []}));
+    expect(d.done(), expected.done());
+  });
 
   test('testAttributionSession1', () {
     final r = init(users: 3);
     final users = r.users.map((u) => u.doc).toList();
+    users[0].gc = false;
     final text0 = r.text0;
     final text1 = r.text1;
     final globalAttributions = createContentMap<dynamic>();

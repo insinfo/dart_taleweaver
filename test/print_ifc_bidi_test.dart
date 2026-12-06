@@ -42,8 +42,11 @@ List<TextRunBox> _runs(LineBox line) =>
     line.children.whereType<TextRunBox>().toList();
 
 void _expectPacked(LineBox line) {
-  var cursor = 0.0;
-  for (final r in _runs(line)) {
+  // The line spans its available band (TS); the alignment offset lives on
+  // the runs, which are packed from the first one.
+  final runs = _runs(line);
+  var cursor = runs.isEmpty ? 0.0 : runs.first.x;
+  for (final r in runs) {
     expect(r.x, closeTo(cursor, 1e-9));
     cursor += r.width;
   }

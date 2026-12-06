@@ -546,9 +546,7 @@ void main() {
       both.dispatch(const DeleteBackwardAction());
       both.dispatch(const AcceptAllSuggestionsAction());
       expect(_fieldText(both), 'it');
-    },
-        skip:
-            'accepting a tracked deletion of all the bookmarked text does not remove the bookmark yet (state/ops/suggestion_ops resolve lacks TS deleteUnits removedBookmarks)');
+    });
 
     test(
         'find / replace keeps a bookmark unless the replaced text is all of it',
@@ -567,9 +565,7 @@ void main() {
       expect(_fieldText(w.e), brokenCrossReferenceText);
       expect(getTextOf(w.e.document, w.t), 'New');
       expect(w.e.selection.focus, createPosition(w.t, 0));
-    },
-        skip:
-            'replaceAllMatches lacks TS bookmarkDeletionSpan (state/ops/replace_matches.dart)');
+    });
 
     test(
         'a cross-block delete keeps a bookmark in a FULLY crossed paragraph unless it covers all its content',
@@ -645,8 +641,6 @@ void main() {
       split.dispatch(const DeleteBackwardAction());
       split.dispatch(const AcceptAllSuggestionsAction());
       expect(_fieldText(split), '\nt\n');
-    },
-        skip:
-            'deleteRange cross-block: one removed-bookmark set for the whole span not ported (state/ops/delete_range.dart)');
+    });
   });
 }

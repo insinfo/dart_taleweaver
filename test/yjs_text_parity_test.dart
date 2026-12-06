@@ -296,6 +296,7 @@ void main() {
   test('testSnapshot', () {
     final r = init(users: 1);
     final doc0 = r.users[0].doc;
+    doc0.gc = false;
     final text0 = r.text0;
     text0.applyDelta([ins('abcd')]);
     final snapshot1 = createSnapshot(doc0);
@@ -306,7 +307,7 @@ void main() {
         [ins('abcd')]);
     expect(createDocFromSnapshot(doc0, snapshot2).getText('text').toDelta(),
         [ins('axcd')]);
-    // the v14 snapshot renderers (the Dart port never gc's: `gc = false`)
+    // the v14 snapshot renderers (`doc0.gc = false` above)
     final state1 = text0.toDelta(renderer: createSnapshotRenderer(snapshot1));
     expect(state1, (YDeltaBuilder()..insert('abcd')).done());
     final state2 = text0.toDelta(renderer: createSnapshotRenderer(snapshot2));
@@ -326,6 +327,7 @@ void main() {
   test('testSnapshotDeleteAfter', () {
     final r = init(users: 1);
     final doc0 = r.users[0].doc;
+    doc0.gc = false;
     r.text0.applyDelta([ins('abcd')]);
     final snapshot1 = createSnapshot(doc0);
     r.text0.applyDelta([retain(4), ins('e')]);
@@ -727,7 +729,7 @@ void main() {
           createIdMapFromIdSet<dynamic>(tr.deleteSet, [])));
 
   test('testAttributedContent', () {
-    final ydoc = YDoc(); // the Dart port never garbage-collects (gc: false)
+    final ydoc = YDoc(gc: false);
     final ytext = ydoc.getText('');
     ytext.insert(0, 'Hello World!');
     YAbstractRenderer? renderer;
@@ -918,7 +920,7 @@ void main() {
   /// restores every deletion.
   test('testRendererAttributionsPerformance', () {
     const n = 10000;
-    final ydoc = YDoc(); // keeps deleted content (gc: false)
+    final ydoc = YDoc(gc: false); // keeps deleted content
     final ytext = randomTextWithDeletions(ydoc, Prng(43), n);
     final insertSet = createInsertSetFromStructStore(ydoc.store, false);
     final renderer = YAttributionsRenderer(createContentMap<dynamic>(),

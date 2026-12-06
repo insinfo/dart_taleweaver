@@ -1,25 +1,24 @@
 // Parity port of `editor/undo-collab.test.ts`.
 //
 // Divergence (accepted): the TS suite drives two Y.Docs synced through Yjs
-// updates; undo is CRDT-selective (Y.UndoManager reverts only the local
-// client's items) and undo selections are RelativePosition-anchored. The Dart
-// port has one TwDoc with snapshot-based undo (tw_undo_manager.dart), so peers
-// are simulated as two editors over the SAME TwDoc, each reconciling the
-// other's change through APPLY_FOREIGN_CHANGE. Cases that depend on CRDT
-// selective undo / RelativePosition anchoring are skipped.
+// updates. The Dart port has one TwDoc, so peers are simulated as two editors
+// over the SAME TwDoc, each reconciling the other's change through
+// APPLY_FOREIGN_CHANGE. Undo is selective like Y.UndoManager
+// (tw_undo_manager.dart reverts only the editor's own captured steps, rebased
+// over the peer's changes) and undo selections are anchored to characters.
 library;
 
 import 'package:test/test.dart';
 import 'package:taleweaver/src/core/editor/editor.dart';
 import 'package:taleweaver/src/core/editor/editor_action.dart';
 import 'package:taleweaver/src/core/state/block_id.dart';
+import 'package:taleweaver/src/core/state/bookmarks.dart';
+import 'package:taleweaver/src/core/state/inline_content.dart';
+import 'package:taleweaver/src/core/state/ops/extract_fragment.dart';
+import 'package:taleweaver/src/core/state/serialize/fragment_clip.dart';
 import 'package:taleweaver/src/core/state/state.dart';
 
 import 'support/editor_core_helpers.dart';
-
-const _crdt = 'Yjs-only: needs CRDT-selective undo (Y.UndoManager) / '
-    'RelativePosition-anchored undo selections; tw_doc undo is '
-    'snapshot-based';
 
 class _Peers {
   final Editor a;
@@ -91,7 +90,7 @@ void main() {
       p.runB([const UndoAction()]);
       expect(getTextOf(p.b.document, first), 'one');
       expect(getTextOf(p.b.document, p.id), 'twoY');
-    }, skip: _crdt);
+    });
   });
 
   group('undo selections are CRDT-anchored (T6)', () {
@@ -104,7 +103,7 @@ void main() {
       p.runB([const UndoAction()]);
       expect(getTextOf(p.b.document, p.id), 'XXworld');
       expect(p.b.selection.focus, pos(p.id, 4));
-    }, skip: _crdt);
+    });
 
     test(
         'a caret at the END of the block anchors to its left char: a peer '
@@ -118,7 +117,7 @@ void main() {
       p.runB([const RedoAction()]);
       expect(getTextOf(p.b.document, p.id), 'worldZXX');
       expect(p.b.selection.focus, pos(p.id, 6));
-    }, skip: _crdt);
+    });
 
     test(
         "a peer split AFTER the caret's character keeps the restored caret on "
@@ -130,7 +129,7 @@ void main() {
       q.runB([const UndoAction()]);
       expect(getTextOf(q.b.document, head), 'abcd');
       expect(q.b.selection.focus, pos(head, 2));
-    }, skip: _crdt);
+    });
 
     test(
         "a peer deleting the caret's anchor character: undo falls back to its "
@@ -146,7 +145,7 @@ void main() {
       p.runB([const UndoAction()]);
       expect(getTextOf(p.b.document, p.id), 'XXabcef');
       expect(p.b.selection.focus, pos(p.id, 5));
-    }, skip: _crdt);
+    });
 
     test(
         "a stored selection whose block is gone falls back to the undo's own "
@@ -164,7 +163,7 @@ void main() {
       final focus = p.b.selection.focus;
       expect(getBlock(p.b.document, focus.blockId), isNotNull);
       expect(focus.blockId, p.id);
-    }, skip: _crdt);
+    });
   });
 
   group('foreign-change rebasing snaps to grapheme boundaries (T6)', () {
@@ -181,8 +180,38 @@ void main() {
   group('bookmarks: a selective undo of a cut after the paste', () {
     test(
         'A cuts the bookmarked text, B pastes it, A undoes only the cut: both '
-        'pairs live, the EARLIER one pairs',
-        () {},
-        skip: _crdt);
+        'pairs live, the EARLIER one pairs', () {
+      final p = _peers('Title');
+      // Enter at the end: the TEXT "Title" takes the new id, the caret's
+      // paragraph keeps p.id.
+      p.runA([const SplitNodeAction()]);
+      final host = p.id;
+      final t = getBlock(p.a.document, host)!.prevSiblingId!;
+      p.runA([InsertCrossReferenceAction(t.value, 'text')]);
+      final first = getBlock(p.b.document, t)!.inlineContent!.items.first;
+      final bid = first is EmbedItem ? '${first.properties['bookmarkId']}' : '';
+      expect(collectBookmarks(p.b.document)[bid]?.start, pos(t, 1));
+      // A: select exactly "Title" and cut it (copy the fragment, then delete).
+      p.runA([SetSelectionAction(span(t, 1, t, 6))]);
+      final clip =
+          encodeFragmentClip(extractFragment(p.a.document, p.a.selection));
+      p.runA([const DeleteBackwardAction()]);
+      expect(collectBookmarks(p.b.document).containsKey(bid), isFalse);
+      // B pastes it at the end of the host: B's document has no live pair,
+      // so it keeps it.
+      final hostEnd = getBlock(p.b.document, host)!.inlineContent!.items.length;
+      p.runB([
+        _caret(host, hostEnd),
+        PasteAction(clip: clip, text: 'Title'),
+      ]);
+      expect(collectBookmarks(p.b.document)[bid]?.start.blockId, host);
+      // A undoes ONLY its cut: the original pair is back; it is earlier in
+      // document order, so it pairs.
+      p.runA([const UndoAction()]);
+      for (final s in [p.a.document, p.b.document]) {
+        expect(collectBookmarks(s)[bid]?.start, pos(t, 1));
+        expect(collectBookmarks(s)[bid]?.end, pos(t, 6));
+      }
+    });
   });
 }

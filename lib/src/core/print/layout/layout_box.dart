@@ -74,6 +74,13 @@ abstract class LayoutBox {
 class BlockBox extends LayoutBox {
   final List<LayoutBox> children;
   final BlockId? ownerBlockId;
+
+  /// The render metadata of the block this box was laid out from (TS
+  /// `BlockBox.metadata`: `horizontalLine`, `tocEntry` / `navTarget`,
+  /// `image`, `list`, `endMark`, …). Opaque to geometry; copied verbatim by
+  /// every rebuild. `null` when the source carries none (or for synthetic
+  /// boxes: page slots, column tracks, fragments of anonymous content).
+  final LayoutBoxMetadata? metadata;
   const BlockBox(
       {required super.key,
       required super.inlineOffset,
@@ -91,7 +98,8 @@ class BlockBox extends LayoutBox {
       super.relativeOffset,
       super.absoluteChildren,
       this.children = const [],
-      this.ownerBlockId})
+      this.ownerBlockId,
+      this.metadata})
       : super(type: 'block');
 }
 
@@ -365,6 +373,39 @@ class MultiColumnBox extends LayoutBox {
   }) : super(type: 'multicolumn');
 }
 
+/// A tracked paragraph mark placed by the BFC (`metadata.endMark`, change
+/// tracking) — offsetless, non-editable, standing for the caret position
+/// `(blockId, offset)` (`offset` = the block's length) on the block's last
+/// line. It takes no line space (TS `BoundaryMarkPlacement`).
+///
+///  - A paragraph kind draws the ¶ glyph; it may hang past the content edge,
+///    and [maxInlineSize] (absent = unbounded) caps its visible inline extent
+///    where an inline-end float narrows the line.
+///  - A section kind (a section-end item) draws Word's section-break label
+///    over the rest of the line (the box spans caret → line end, at least one
+///    ¶ glyph wide); [labelInlineSize] is the label's measured inline size
+///    (centred in the box).
+///
+/// Ancestor clips (cell border box, column gap, page box) are applied by the
+/// boundary-mark index.
+class BoundaryMarkPlacement {
+  final BlockId blockId;
+  final int offset;
+  final BoundaryMarkMetadata mark;
+  final double? maxInlineSize;
+
+  /// Present iff the mark is a section kind (the label's measured size).
+  final double? labelInlineSize;
+
+  const BoundaryMarkPlacement({
+    required this.blockId,
+    required this.offset,
+    required this.mark,
+    this.maxInlineSize,
+    this.labelInlineSize,
+  });
+}
+
 /// Non-editable marker box (list marker, paragraph end `¶`, or section break).
 class MarkerBox extends LayoutBox {
   final String text;
@@ -372,6 +413,11 @@ class MarkerBox extends LayoutBox {
   final bool isBoundaryMark;
   final bool isSectionBreak;
   final double? maxInlineSize;
+
+  /// Set when this marker is a tracked ¶ / section-break label (change
+  /// tracking — TS `MarkerBox.boundaryMark`) rather than a list / footnote
+  /// marker. Such a box also has [isBoundaryMark] set.
+  final BoundaryMarkPlacement? boundaryMark;
 
   const MarkerBox({
     required super.key,
@@ -394,6 +440,7 @@ class MarkerBox extends LayoutBox {
     this.isBoundaryMark = false,
     this.isSectionBreak = false,
     this.maxInlineSize,
+    this.boundaryMark,
   }) : super(type: 'marker');
 }
 
@@ -425,7 +472,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         relativeOffset: box.relativeOffset,
         absoluteChildren: box.absoluteChildren,
         children: box.children,
-        ownerBlockId: box.ownerBlockId),
+        ownerBlockId: box.ownerBlockId,
+        metadata: box.metadata),
     TableBox() => TableBox(
         key: box.key,
         inlineOffset: inlineOffset,
@@ -563,7 +611,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         ownerBlockId: box.ownerBlockId,
         isBoundaryMark: box.isBoundaryMark,
         isSectionBreak: box.isSectionBreak,
-        maxInlineSize: box.maxInlineSize),
+        maxInlineSize: box.maxInlineSize,
+        boundaryMark: box.boundaryMark),
     _ => box,
   };
 }
@@ -608,7 +657,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         relativeOffset: box.relativeOffset,
         absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         children: children ?? box.children,
-        ownerBlockId: box.ownerBlockId),
+        ownerBlockId: box.ownerBlockId,
+        metadata: box.metadata),
     TableBox() => TableBox(
         key: box.key,
         inlineOffset: box.inlineOffset,
@@ -771,7 +821,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         ownerBlockId: box.ownerBlockId,
         isBoundaryMark: box.isBoundaryMark,
         isSectionBreak: box.isSectionBreak,
-        maxInlineSize: box.maxInlineSize),
+        maxInlineSize: box.maxInlineSize,
+        boundaryMark: box.boundaryMark),
     _ => box,
   };
 }

@@ -265,10 +265,7 @@ void main() {
       expect(_crossRefText(_findCrossRef(out.root)),
           _crossRefText(_findCrossRef(_full(r.state).root)));
       expect(_crossRefText(_findCrossRef(out.root)), 'mid\nde');
-    },
-        skip: 'Dart removeBlock drops the bookmark markers with the block; '
-            'TS deleteUnits keeps a marker at the collapse point unless the '
-            'deletion covers the whole bookmark (state/flow-ops.ts)');
+    });
   });
 
   group(

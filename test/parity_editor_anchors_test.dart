@@ -304,9 +304,7 @@ void main() {
       expect(_textOf(b.editor, id), 'AabB');
       p.runB([const UndoAction()]);
       expect(_textOf(b.editor, id), 'Aab');
-    },
-        skip: 'Yjs-only: needs CRDT-selective undo (a peer edit in the SAME '
-            'block); tw_doc undo restores whole-block snapshots');
+    });
   });
 
   group('anchors — review round 1', () {

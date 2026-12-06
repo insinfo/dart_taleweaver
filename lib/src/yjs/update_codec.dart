@@ -8,6 +8,7 @@ import 'encoding.dart';
 import 'id.dart';
 import 'ids.dart';
 import 'structs.dart';
+import 'types.dart';
 
 abstract class YUpdateEncoder implements YIdSetEncoder {
   YEncoder get restEncoder;
@@ -529,6 +530,8 @@ class YStructUpdateCodec {
       _ => throw FormatException('Unsupported decoded content'),
     };
     return YItem(id, length, content,
+        // Yjs `ContentDeleted.integrate` marks the item as deleted
+        isDeleted: content is YDeletedContent,
         origin: origin,
         rightOrigin: rightOrigin,
         parent: parent,
@@ -718,7 +721,18 @@ class YStructUpdateCodec {
       final added = _applyDecoded(doc.store, update);
       final ordered = _orderByDependencies(added);
       for (final struct in ordered) {
-        if (struct is! YItem) continue;
+        if (struct is! YItem) {
+          // a GC struct is deleted already: deletions that waited for it
+          // are resolved
+          if (struct is YGC) {
+            doc.store.pendingDeletes
+                .remove(struct.id.client, struct.id.clock, struct.length);
+          }
+          continue;
+        }
+        // Yjs `getMissing`: items referencing garbage-collected structs are
+        // integrated as GC structs.
+        if (doc.integrateAsGcIfOrphaned(struct)) continue;
         final wasDeleted = struct.deleted;
         if (wasDeleted) struct.isDeleted = false;
         doc.applyRemoteItem(struct);
@@ -792,6 +806,11 @@ class YStructUpdateCodec {
               store.deleteRange(YId(entry.key, clock), take);
             }
             clock += take;
+          } else if (struct is YGC) {
+            // already deleted (garbage collected)
+            final available = struct.id.clock + struct.length - clock;
+            clock +=
+                available < range.end - clock ? available : range.end - clock;
           } else {
             store.pendingDeletes.add(entry.key, clock, 1);
             clock++;
@@ -1070,6 +1089,10 @@ String _formatCacheKey(dynamic value) => jsonEncode(value);
 /// [ydoc] (`applyUpdate(clone, encodeStateAsUpdate(ydoc))`).
 YDoc cloneDoc(YDoc ydoc, {int? clientId, String? guid}) {
   final clone = YDoc(clientId: clientId, guid: guid);
+  // unified (y-xml) roots cannot be told apart from the update alone
+  for (final entry in ydoc.sharedTypes) {
+    if (entry.value is YXmlElement) clone.getType(entry.key);
+  }
   applyUpdate(clone, encodeStateAsUpdate(ydoc));
   return clone;
 }

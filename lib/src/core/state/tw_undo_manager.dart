@@ -1,14 +1,22 @@
-/// TwUndoManager — snapshot-based undo/redo replacing Yjs Y.UndoManager.
+/// TwUndoManager — selective, delta-based undo/redo replacing Yjs
+/// Y.UndoManager.
 ///
-/// Each undo/redo StackItem stores complete snapshots of the data maps
-/// before and after the transaction, enabling full state reversal.
+/// Each undo/redo [StackItem] records only what its captured step changed
+/// (an [UndoDelta]: the touched entries before / after, plus the structural
+/// context of the touched blocks). Like Y.UndoManager, undo reverts ONLY the
+/// item's own changes: changes made outside this manager's captures — a
+/// peer's edit on a shared document, an untracked host proposal, a
+/// non-undoable suggestion resolve — are never undone, and are kept when an
+/// undone item is rebased over them (see `undo/selective_revert.dart`).
+/// Undoing an item pushes the revert itself onto the redo stack (and vice
+/// versa), so a redo is rebased the same way.
 library;
-
-import 'dart:convert';
 
 import 'block_id.dart';
 import 'block_position.dart';
 import 'tw_doc.dart';
+import 'undo/selective_revert.dart';
+import 'undo/undo_delta.dart';
 
 // ---------------------------------------------------------------------------
 // SelectionEntry
@@ -27,54 +35,11 @@ class SelectionEntry {
 // StackItem
 // ---------------------------------------------------------------------------
 
-/// A single undo/redo stack entry.
-///
-/// Stores complete snapshots of the document state (blocks, embedContents,
-/// templateContents, listDefs, comments, suggestions and document metadata)
-/// before and after the mutation, plus a [SelectionEntry] and the transaction
-/// origin.
+/// A single undo/redo stack entry: the step's [delta], its transaction origin
+/// and coalescing data, and (in [meta]) its [SelectionEntry].
 class StackItem {
-  /// Snapshot of blocks BEFORE the mutation.
-  final Map<String, Map<String, dynamic>> blocksBefore;
-
-  /// Snapshot of blocks AFTER the mutation.
-  Map<String, Map<String, dynamic>> blocksAfter;
-
-  /// Snapshot of embed contents BEFORE the mutation.
-  final Map<String, Map<String, dynamic>> embedContentsBefore;
-
-  /// Snapshot of embed contents AFTER the mutation.
-  Map<String, Map<String, dynamic>> embedContentsAfter;
-
-  /// Snapshot of template contents BEFORE the mutation.
-  final Map<String, Map<String, dynamic>> templateContentsBefore;
-
-  /// Snapshot of template contents AFTER the mutation.
-  Map<String, Map<String, dynamic>> templateContentsAfter;
-
-  /// Snapshot of list defs BEFORE the mutation.
-  final Map<String, Map<String, dynamic>> listDefsBefore;
-
-  /// Snapshot of list defs AFTER the mutation.
-  Map<String, Map<String, dynamic>> listDefsAfter;
-
-  /// Snapshot of comments BEFORE the mutation.
-  final Map<String, Map<String, dynamic>> commentsBefore;
-
-  /// Snapshot of comments AFTER the mutation.
-  Map<String, Map<String, dynamic>> commentsAfter;
-
-  /// Snapshot of suggestions BEFORE the mutation.
-  final Map<String, Map<String, dynamic>> suggestionsBefore;
-
-  /// Snapshot of suggestions AFTER the mutation.
-  Map<String, Map<String, dynamic>> suggestionsAfter;
-
-  /// Document metadata BEFORE the mutation.
-  final Map<String, dynamic> documentMetaBefore;
-
-  /// Document metadata AFTER the mutation.
-  Map<String, dynamic> documentMetaAfter;
+  /// What the step changed (before → after).
+  UndoDelta delta;
 
   /// Metadata map (analogous to Yjs StackItem.meta).
   final Map<Symbol, dynamic> meta = {};
@@ -84,24 +49,16 @@ class StackItem {
   String? coalesceKey;
   int? timestampMs;
 
+  /// The document revision right after the step (the transactions logged
+  /// since are what an undo of it is rebased over).
+  int revision;
+
   StackItem({
-    required this.blocksBefore,
-    required this.blocksAfter,
-    required this.embedContentsBefore,
-    required this.embedContentsAfter,
-    required this.templateContentsBefore,
-    required this.templateContentsAfter,
-    required this.listDefsBefore,
-    required this.listDefsAfter,
-    required this.commentsBefore,
-    required this.commentsAfter,
-    required this.suggestionsBefore,
-    required this.suggestionsAfter,
-    required this.documentMetaBefore,
-    required this.documentMetaAfter,
+    required this.delta,
     this.origin,
     this.coalesceKey,
     this.timestampMs,
+    this.revision = 0,
   });
 }
 
@@ -112,10 +69,7 @@ class StackItem {
 /// Module-private key for SelectionEntry on StackItem.meta.
 const _selKey = Symbol('taleweaver.history.selectionEntry');
 
-/// Undo/Redo manager backed by full-state snapshots.
-///
-/// Replaces Yjs Y.UndoManager. Each tracked operation captures the full
-/// state of all data maps before and after, enabling complete reversal.
+/// Selective undo/redo manager over a [TwDoc].
 class TwUndoManager {
   static const int defaultCoalesceTimeoutMs = 500;
   final TwDoc _doc;
@@ -130,13 +84,15 @@ class TwUndoManager {
   final int maxStackDepth;
 
   /// Snapshot taken at beginCapture (before the mutation).
-  Map<String, Map<String, dynamic>>? _capturedBlocks;
-  Map<String, Map<String, dynamic>>? _capturedEmbedContents;
-  Map<String, Map<String, dynamic>>? _capturedTemplateContents;
-  Map<String, Map<String, dynamic>>? _capturedListDefs;
-  Map<String, Map<String, dynamic>>? _capturedComments;
-  Map<String, Map<String, dynamic>>? _capturedSuggestions;
-  Map<String, dynamic>? _capturedDocumentMeta;
+  DocSnapshot? _captured;
+  int _capturedRevision = 0;
+
+  /// Snapshot at the start of the top undo item while later captures may
+  /// still coalesce into it, and the revision at its last commit (a
+  /// transaction this manager did not capture in between closes the group).
+  DocSnapshot? _groupStart;
+  int _groupStartRevision = 0;
+  int _groupRevision = -1;
 
   /// Transaction origins to exclude from undo tracking.
   final Set<String> _excludedOrigins;
@@ -151,13 +107,8 @@ class TwUndoManager {
   int _batchDepth = 0;
   bool _batchCommitted = false;
   Selection? _batchSelectionBefore;
-  Map<String, Map<String, dynamic>>? _batchBlocksBefore;
-  Map<String, Map<String, dynamic>>? _batchEmbedContentsBefore;
-  Map<String, Map<String, dynamic>>? _batchTemplateContentsBefore;
-  Map<String, Map<String, dynamic>>? _batchListDefsBefore;
-  Map<String, Map<String, dynamic>>? _batchCommentsBefore;
-  Map<String, Map<String, dynamic>>? _batchSuggestionsBefore;
-  Map<String, dynamic>? _batchDocumentMetaBefore;
+  DocSnapshot? _batchStart;
+  int _batchStartRevision = 0;
 
   /// A nested batch was aborted (its error may have been swallowed by the
   /// outer run): ending the outermost batch rolls everything back and throws.
@@ -184,13 +135,8 @@ class TwUndoManager {
     if (_batchDepth == 0) {
       _batchCommitted = false;
       _batchSelectionBefore = selectionBefore;
-      _batchBlocksBefore = _doc.snapshotBlocks();
-      _batchEmbedContentsBefore = _doc.snapshotEmbedContents();
-      _batchTemplateContentsBefore = _doc.snapshotTemplateContents();
-      _batchListDefsBefore = _doc.snapshotListDefs();
-      _batchCommentsBefore = _doc.snapshotComments();
-      _batchSuggestionsBefore = _doc.snapshotSuggestions();
-      _batchDocumentMetaBefore = _doc.snapshotMeta();
+      _batchStart = DocSnapshot.take(_doc);
+      _batchStartRevision = _doc.revision;
       _batchPoisoned = false;
     }
     _batchDepth++;
@@ -214,6 +160,7 @@ class TwUndoManager {
     if (_batchDepth == 0) {
       _clearBatch();
       _captureBreak = true;
+      _groupStart = null;
     }
   }
 
@@ -227,37 +174,23 @@ class TwUndoManager {
       _batchPoisoned = true;
       return;
     }
-    if (_batchDepth == 0) {
-      _batchPoisoned = false;
-      if (_batchCommitted && _undoStack.isNotEmpty) {
-        _undoStack.removeLast();
-      }
-      if (_batchBlocksBefore != null) {
-        _doc.transact(() {
-          _doc.restoreBlocks(_batchBlocksBefore!);
-          _doc.restoreEmbedContents(_batchEmbedContentsBefore!);
-          _doc.restoreTemplateContents(_batchTemplateContentsBefore!);
-          _doc.restoreListDefs(_batchListDefsBefore!);
-          _doc.restoreComments(_batchCommentsBefore!);
-          _doc.restoreSuggestions(_batchSuggestionsBefore!);
-          _doc.restoreMeta(_batchDocumentMetaBefore!);
-        });
-      }
-      _clearBatch();
-      _captureBreak = true;
+    _batchPoisoned = false;
+    if (_batchCommitted && _undoStack.isNotEmpty) {
+      _undoStack.removeLast();
     }
+    final start = _batchStart;
+    if (start != null) {
+      _doc.transact(() => start.restoreInto(_doc));
+    }
+    _clearBatch();
+    _captureBreak = true;
+    _groupStart = null;
   }
 
   void _clearBatch() {
     _batchCommitted = false;
     _batchSelectionBefore = null;
-    _batchBlocksBefore = null;
-    _batchEmbedContentsBefore = null;
-    _batchTemplateContentsBefore = null;
-    _batchListDefsBefore = null;
-    _batchCommentsBefore = null;
-    _batchSuggestionsBefore = null;
-    _batchDocumentMetaBefore = null;
+    _batchStart = null;
   }
 
   /// Begin capturing a mutation. Call before the doc transaction.
@@ -265,13 +198,8 @@ class TwUndoManager {
     _capturing = true;
     _captureCoalesceKey = coalesceKey;
     _captureTimestampMs = timestampMs;
-    _capturedBlocks = _doc.snapshotBlocks();
-    _capturedEmbedContents = _doc.snapshotEmbedContents();
-    _capturedTemplateContents = _doc.snapshotTemplateContents();
-    _capturedListDefs = _doc.snapshotListDefs();
-    _capturedComments = _doc.snapshotComments();
-    _capturedSuggestions = _doc.snapshotSuggestions();
-    _capturedDocumentMeta = _doc.snapshotMeta();
+    _captured = DocSnapshot.take(_doc);
+    _capturedRevision = _doc.revision;
   }
 
   /// End capturing and push the undo item.
@@ -285,8 +213,8 @@ class TwUndoManager {
     String? origin,
   }) {
     if (!_capturing) return;
-    // ignore: avoid_print
     _capturing = false;
+    final captured = _captured!;
 
     // Check if origin is excluded.
     if (origin != null && _excludedOrigins.contains(origin)) {
@@ -294,101 +222,70 @@ class TwUndoManager {
       return;
     }
 
-    final item = StackItem(
-      blocksBefore: _capturedBlocks!,
-      blocksAfter: _doc.snapshotBlocks(),
-      embedContentsBefore: _capturedEmbedContents!,
-      embedContentsAfter: _doc.snapshotEmbedContents(),
-      templateContentsBefore: _capturedTemplateContents!,
-      templateContentsAfter: _doc.snapshotTemplateContents(),
-      listDefsBefore: _capturedListDefs!,
-      listDefsAfter: _doc.snapshotListDefs(),
-      commentsBefore: _capturedComments!,
-      commentsAfter: _doc.snapshotComments(),
-      suggestionsBefore: _capturedSuggestions!,
-      suggestionsAfter: _doc.snapshotSuggestions(),
-      documentMetaBefore: _capturedDocumentMeta!,
-      documentMetaAfter: _doc.snapshotMeta(),
-      origin: origin,
-      coalesceKey: _captureCoalesceKey,
-      timestampMs: _captureTimestampMs,
-    );
-
-    if (_same(item.blocksBefore, item.blocksAfter) &&
-        _same(item.embedContentsBefore, item.embedContentsAfter) &&
-        _same(item.templateContentsBefore, item.templateContentsAfter) &&
-        _same(item.listDefsBefore, item.listDefsAfter) &&
-        _same(item.commentsBefore, item.commentsAfter) &&
-        _same(item.suggestionsBefore, item.suggestionsAfter) &&
-        _same(item.documentMetaBefore, item.documentMetaAfter)) {
+    final delta = captureDocDelta(captured, _doc);
+    if (delta.isEmpty) {
       _clearCapture();
       return;
     }
 
-    // Weld selection entry.
-    item.meta[_selKey] = SelectionEntry(
-      before: selectionBefore,
-      after: selectionAfter,
-    );
-
     final previous = _undoStack.isNotEmpty ? _undoStack.last : null;
     final inOpenBatch = _batchDepth > 0;
-    final canMerge = (inOpenBatch && _batchCommitted && previous != null) ||
-        (previous != null &&
-            !_captureBreak &&
-            item.coalesceKey != null &&
-            item.coalesceKey != 'command' &&
-            previous.coalesceKey == item.coalesceKey &&
-            item.timestampMs != null &&
-            previous.timestampMs != null &&
-            item.timestampMs! - previous.timestampMs! <
-                defaultCoalesceTimeoutMs);
-    if (canMerge) {
+    final key = _captureCoalesceKey;
+    final ts = _captureTimestampMs;
+    final mergeBatch = inOpenBatch && _batchCommitted && previous != null;
+    final mergeTyping = !inOpenBatch &&
+        previous != null &&
+        _groupStart != null &&
+        // A change this manager did not capture landed since the group's
+        // last edit: never fold it into the group.
+        _capturedRevision == _groupRevision &&
+        !_captureBreak &&
+        key != null &&
+        key != 'command' &&
+        previous.coalesceKey == key &&
+        ts != null &&
+        previous.timestampMs != null &&
+        ts - previous.timestampMs! < defaultCoalesceTimeoutMs;
+    if (mergeBatch || mergeTyping) {
+      final start = mergeBatch ? _batchStart! : _groupStart!;
       previous
-        ..blocksAfter = item.blocksAfter
-        ..embedContentsAfter = item.embedContentsAfter
-        ..templateContentsAfter = item.templateContentsAfter
-        ..listDefsAfter = item.listDefsAfter
-        ..commentsAfter = item.commentsAfter
-        ..suggestionsAfter = item.suggestionsAfter
-        ..documentMetaAfter = item.documentMetaAfter
+        ..delta = captureDocDelta(start, _doc).withRecords(
+            _doc.transactionsSince(
+                mergeBatch ? _batchStartRevision : _groupStartRevision))
         // The pause window runs from the LAST edit of the group (TS
         // `lastEditTime`), not its first.
-        ..timestampMs = item.timestampMs ?? previous.timestampMs;
+        ..timestampMs = ts ?? previous.timestampMs;
+      previous.revision = _doc.revision;
       final before = (previous.meta[_selKey] as SelectionEntry?)?.before;
-      final after = (item.meta[_selKey] as SelectionEntry?)?.after;
-      previous.meta[_selKey] = SelectionEntry(before: before, after: after);
+      previous.meta[_selKey] =
+          SelectionEntry(before: before, after: selectionAfter);
     } else {
-      if (inOpenBatch && _batchBlocksBefore != null) {
-        final batchedItem = StackItem(
-          blocksBefore: _batchBlocksBefore!,
-          blocksAfter: item.blocksAfter,
-          embedContentsBefore: _batchEmbedContentsBefore!,
-          embedContentsAfter: item.embedContentsAfter,
-          templateContentsBefore: _batchTemplateContentsBefore!,
-          templateContentsAfter: item.templateContentsAfter,
-          listDefsBefore: _batchListDefsBefore!,
-          listDefsAfter: item.listDefsAfter,
-          commentsBefore: _batchCommentsBefore!,
-          commentsAfter: item.commentsAfter,
-          suggestionsBefore: _batchSuggestionsBefore!,
-          suggestionsAfter: item.suggestionsAfter,
-          documentMetaBefore: _batchDocumentMetaBefore!,
-          documentMetaAfter: item.documentMetaAfter,
-          origin: item.origin,
-          coalesceKey: item.coalesceKey,
-          timestampMs: item.timestampMs,
-        );
-        batchedItem.meta[_selKey] = SelectionEntry(
-          before: _batchSelectionBefore ?? selectionBefore,
-          after: selectionAfter,
-        );
-        _undoStack.add(batchedItem);
+      final batched = inOpenBatch && _batchStart != null;
+      final item = StackItem(
+        delta: (batched ? captureDocDelta(_batchStart!, _doc) : delta)
+            .withRecords(_doc.transactionsSince(
+                batched ? _batchStartRevision : _capturedRevision)),
+        origin: origin,
+        coalesceKey: key,
+        timestampMs: ts,
+        revision: _doc.revision,
+      );
+      item.meta[_selKey] = SelectionEntry(
+        before: inOpenBatch
+            ? (_batchSelectionBefore ?? selectionBefore)
+            : selectionBefore,
+        after: selectionAfter,
+      );
+      _undoStack.add(item);
+      if (inOpenBatch) {
         _batchCommitted = true;
+        _groupStart = null;
       } else {
-        _undoStack.add(item);
+        _groupStart = captured;
+        _groupStartRevision = _capturedRevision;
       }
     }
+    _groupRevision = _doc.revision;
     _redoStack.clear(); // New edit clears redo.
 
     // Trim if over limit.
@@ -399,70 +296,77 @@ class TwUndoManager {
     _clearCapture();
   }
 
-  /// Undo the last operation. Returns null if nothing to undo.
-  UndoRedoResult? undo() {
-    if (_undoStack.isEmpty) return null;
-    final item = _undoStack.removeLast();
-
-    // Restore before-state.
-    _doc.transact(() {
-      _doc.restoreBlocks(item.blocksBefore);
-      _doc.restoreEmbedContents(item.embedContentsBefore);
-      _doc.restoreTemplateContents(item.templateContentsBefore);
-      _doc.restoreListDefs(item.listDefsBefore);
-      _doc.restoreComments(item.commentsBefore);
-      _doc.restoreSuggestions(item.suggestionsBefore);
-      // Only the meta keys this item changed are reverted: direct writes
-      // made outside the capture survive (TS does not undo-track meta).
-      _restoreMetaDelta(item.documentMetaAfter, item.documentMetaBefore);
-    });
-
-    // Push to redo stack.
-    _redoStack.add(item);
-
-    final dirtyIds = _dirtyIdsFor(item);
-
-    final selEntry = item.meta[_selKey] as SelectionEntry?;
-
-    return UndoRedoResult(
-      selection: selEntry?.before,
-      dirtyIds: dirtyIds,
-    );
-  }
+  /// Undo the last operation. Returns null if nothing to undo (or every
+  /// remaining entry was emptied by later changes it did not make).
+  UndoRedoResult? undo() => _pop(_undoStack, _redoStack, undo: true);
 
   /// Redo the last undone operation. Returns null if nothing to redo.
-  UndoRedoResult? redo() {
-    if (_redoStack.isEmpty) return null;
-    final item = _redoStack.removeLast();
+  UndoRedoResult? redo() => _pop(_redoStack, _undoStack, undo: false);
 
-    // Restore after-state.
-    _doc.transact(() {
-      _doc.restoreBlocks(item.blocksAfter);
-      _doc.restoreEmbedContents(item.embedContentsAfter);
-      _doc.restoreTemplateContents(item.templateContentsAfter);
-      _doc.restoreListDefs(item.listDefsAfter);
-      _doc.restoreComments(item.commentsAfter);
-      _doc.restoreSuggestions(item.suggestionsAfter);
-      _restoreMetaDelta(item.documentMetaBefore, item.documentMetaAfter);
-    });
+  UndoRedoResult? _pop(
+    List<StackItem> from,
+    List<StackItem> to, {
+    required bool undo,
+  }) {
+    _groupStart = null;
+    while (from.isNotEmpty) {
+      final item = from.removeLast();
+      final entry = item.meta[_selKey] as SelectionEntry?;
+      final result = revertDelta(
+        _doc,
+        undo ? item.delta : item.delta.swapped(),
+        selFrom: undo ? entry?.before : entry?.after,
+        selTo: undo ? entry?.after : entry?.before,
+        records: _doc.transactionsSince(item.revision),
+      );
+      // An entry every change of which was overwritten since is dead
+      // (Y.UndoManager pops it and moves on).
+      if (!result.changed) {
+        continue;
+      }
 
-    // Push back to undo stack.
-    _undoStack.add(item);
+      // The revert itself is the opposite stack's entry. Stored in the
+      // item's own orientation: `delta` goes before → after of the ACTION.
+      final inverse = undo ? result.inverse.swapped() : result.inverse;
+      final opposite = StackItem(
+        delta: inverse,
+        origin: item.origin,
+        coalesceKey: item.coalesceKey,
+        timestampMs: item.timestampMs,
+        revision: _doc.revision,
+      );
+      opposite.meta[_selKey] = undo
+          ? SelectionEntry(
+              before: result.restoredSelection,
+              after: result.inverseFromSelection,
+            )
+          : SelectionEntry(
+              before: result.inverseFromSelection,
+              after: result.restoredSelection,
+            );
+      to.add(opposite);
 
-    final dirtyIds = _dirtyIdsFor(item);
-
-    final selEntry = item.meta[_selKey] as SelectionEntry?;
-
-    return UndoRedoResult(
-      selection: selEntry?.after,
-      dirtyIds: dirtyIds,
-    );
+      final dirtyIds = <BlockId>{
+        for (final id in result.dirtyIds) BlockId(id),
+      };
+      if (result.sideChanged) {
+        final root = _doc.meta['rootId'];
+        dirtyIds.add(
+            BlockId(root is String && root.isNotEmpty ? root : '__document__'));
+      }
+      return UndoRedoResult(
+        selection: result.restoredSelection,
+        dirtyIds: dirtyIds,
+      );
+    }
+    return null;
   }
 
   /// Clear all undo/redo stacks.
   void clear() {
     _undoStack.clear();
     _redoStack.clear();
+    _groupStart = null;
   }
 
   void breakCoalescing() {
@@ -470,112 +374,10 @@ class TwUndoManager {
   }
 
   void _clearCapture() {
-    _capturedBlocks = null;
-    _capturedEmbedContents = null;
-    _capturedTemplateContents = null;
-    _capturedListDefs = null;
-    _capturedComments = null;
-    _capturedSuggestions = null;
-    _capturedDocumentMeta = null;
+    _captured = null;
     _captureCoalesceKey = null;
     _captureTimestampMs = null;
     _captureBreak = false;
-  }
-
-  Set<BlockId> _dirtyIdsFor(StackItem item) {
-    final dirtyIds = <BlockId>{};
-    // Only the entries the item actually changed (added, removed or edited)
-    // are dirty — the snapshots hold EVERY block, and reporting them all would
-    // re-render the whole document on each undo / redo (TS: the undone
-    // transaction's own changed blocks).
-    void addChanged(
-      Map<String, Map<String, dynamic>> before,
-      Map<String, Map<String, dynamic>> after,
-    ) {
-      for (final id in {...before.keys, ...after.keys}) {
-        final a = before[id];
-        final b = after[id];
-        if (a == null || b == null || !_sameEntry(a, b)) {
-          dirtyIds.add(BlockId(id));
-        }
-      }
-    }
-
-    addChanged(item.blocksBefore, item.blocksAfter);
-    addChanged(item.embedContentsBefore, item.embedContentsAfter);
-    addChanged(item.templateContentsBefore, item.templateContentsAfter);
-    final sideTablesChanged = !_same(item.listDefsBefore, item.listDefsAfter) ||
-        !_same(item.commentsBefore, item.commentsAfter) ||
-        !_same(item.suggestionsBefore, item.suggestionsAfter) ||
-        !_same(item.documentMetaBefore, item.documentMetaAfter);
-    if (sideTablesChanged) {
-      final root = _doc.meta['rootId'];
-      dirtyIds.add(
-          BlockId(root is String && root.isNotEmpty ? root : '__document__'));
-    }
-    return dirtyIds;
-  }
-
-  /// Structural equality of two snapshot entries; falls back to the
-  /// canonical-JSON compare for values without a cheap structural one.
-  bool _sameEntry(Object? a, Object? b) {
-    if (identical(a, b) || a == b) return true;
-    if (a is Map && b is Map) {
-      if (a.length != b.length) return false;
-      for (final key in a.keys) {
-        if (!b.containsKey(key) || !_sameEntry(a[key], b[key])) return false;
-      }
-      return true;
-    }
-    if (a is List && b is List) {
-      if (a.length != b.length) return false;
-      for (var i = 0; i < a.length; i++) {
-        if (!_sameEntry(a[i], b[i])) return false;
-      }
-      return true;
-    }
-    if (a == null || b == null) return false;
-    if (a is String || a is num || a is bool) return false;
-    return _same(a, b);
-  }
-
-  /// Move the meta keys that differ between [from] and [to] to their [to]
-  /// value, leaving every other (uncaptured) key alone.
-  void _restoreMetaDelta(Map<String, dynamic> from, Map<String, dynamic> to) {
-    for (final k in {...from.keys, ...to.keys}) {
-      final unchanged = from.containsKey(k) == to.containsKey(k) &&
-          _same(<String, dynamic>{'v': from[k]}, <String, dynamic>{'v': to[k]});
-      if (unchanged) continue;
-      if (to.containsKey(k)) {
-        _doc.meta[k] = to[k];
-      } else {
-        _doc.meta.remove(k);
-      }
-    }
-  }
-
-  bool _same(Object a, Object b) =>
-      jsonEncode(_canonical(a)) == jsonEncode(_canonical(b));
-
-  Object? _canonical(Object? value) {
-    if (value == null || value is String || value is num || value is bool) {
-      return value;
-    }
-    if (value is Map) {
-      final entries = value.entries.toList()
-        ..sort((a, b) => a.key.toString().compareTo(b.key.toString()));
-      return <String, Object?>{
-        for (final entry in entries)
-          entry.key.toString(): _canonical(entry.value),
-      };
-    }
-    if (value is Iterable) return value.map(_canonical).toList();
-    try {
-      final dynamic json = (value as dynamic).toJson();
-      return _canonical(json);
-    } catch (_) {
-      return value.toString();
-    }
   }
 }
 
@@ -585,7 +387,9 @@ class TwUndoManager {
 
 /// Result of an undo or redo operation.
 class UndoRedoResult {
-  /// The selection to restore after undo/redo.
+  /// The selection to restore after undo/redo; `null` when it could not be
+  /// anchored in the document after the revert (its anchor character is
+  /// gone) — the caller falls back to rebasing its current selection.
   final Selection? selection;
 
   /// BlockIds whose subtrees were mutated by the reversal.

@@ -11,6 +11,7 @@ import '../table_context.dart';
 import '../tw_doc.dart';
 import 'remove_block.dart';
 import 'set_block_attrs.dart';
+import 'table_implicit_cells.dart';
 
 class DeleteTableColumnPlan {
   final BlockId tableId;
@@ -25,10 +26,8 @@ class DeleteTableColumnPlan {
 }
 
 OperationResult deleteTableColumn(State state, TableContext ctx) {
-  final plan = planDeleteTableColumn(state, ctx);
-  return applyOperation(state, (doc) {
-    deleteTableColumnInTx(doc, plan);
-  });
+  return runTableContextOp<DeleteTableColumnPlan>(
+      state, ctx, planDeleteTableColumn, deleteTableColumnInTx);
 }
 
 DeleteTableColumnPlan planDeleteTableColumn(State state, TableContext ctx) {

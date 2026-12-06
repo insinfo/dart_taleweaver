@@ -626,14 +626,10 @@ void main() {
       expect(h.undo(), isNotNull);
       final live = _live(s0);
       expect(inlineContentLength(getBlock(live, a)!.inlineContent!), 3);
-      // Snapshot undo restores the whole pre-edit store: the resolve on B,
-      // made after the captured edit, is reverted with it (divergence: TS
-      // Y.UndoManager reverses only its own item's changes).
-      expect(getBlock(live, b)?.attrs['resolved'], anyOf(isTrue, isNull));
-    },
-        skip: 'snapshot-based TwUndoManager restores whole maps, so an '
-            'uncaptured later change to another block is reverted by undo; '
-            'Y.UndoManager reverses only its own item (tw_doc divergence)');
+      // Undo reverts only its own entry: the later resolve on B survives
+      // (TS Y.UndoManager parity).
+      expect(getBlock(live, b)?.attrs['resolved'], isTrue);
+    });
 
     test(
         "a collab History tracks only its own peer origin's edits (foreign edits are not undoable)",

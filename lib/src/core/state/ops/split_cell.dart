@@ -11,6 +11,7 @@ import '../state.dart';
 import '../table_context.dart';
 import '../tw_doc.dart';
 import 'set_block_attrs.dart';
+import 'table_implicit_cells.dart';
 
 class _NewCell {
   final BlockId cellId;
@@ -50,13 +51,12 @@ OperationResult splitCell(
   TableContext ctx,
   IdAllocator allocator,
 ) {
-  final plan = planSplitCell(state, ctx, allocator);
-  if (plan == null) {
-    return OperationResult(state: state, dirtyIds: {});
-  }
-  return applyOperation(state, (doc) {
-    splitCellInTx(doc, plan);
-  });
+  return runTableContextOp<SplitCellPlan>(
+    state,
+    ctx,
+    (s, c) => planSplitCell(s, c, allocator),
+    splitCellInTx,
+  );
 }
 
 SplitCellPlan? planSplitCell(

@@ -4,6 +4,8 @@ library;
 import '../../attrs.dart';
 import '../../block_id.dart';
 import '../../block.dart';
+import '../../bookmarks.dart';
+import '../../embed_markers.dart';
 import '../../break_suggestions.dart'; // fallback if doc order not there // need iterateBlocksInDocumentOrder
 import '../../inline_content.dart';
 import '../../state.dart';
@@ -46,11 +48,118 @@ class ResolveDecisionWrite {
   final ResolvedBlockKind kind;
   final List<ScanItemResult> decisions;
 
+  /// The block's pre-resolve items (`decisions[k]` applies to `items[k]`);
+  /// null when the caller did not record them.
+  final List<InlineItem>? items;
+
+  /// A block whose content the resolve keeps lies between the previous write
+  /// and this one (the bookmark rule's `DeletedPart.afterGap`).
+  final bool afterGap;
+
   const ResolveDecisionWrite({
     required this.blockId,
     required this.kind,
     required this.decisions,
+    this.items,
+    this.afterGap = false,
   });
+}
+
+/// The bookmark deletion rule over a resolve's WHOLE deletion (upstream
+/// `applyResolveDecisionsInTx` routes every drop of every block through ONE
+/// `deleteUnits`): a bookmark whose content the drops cover ALL of is removed
+/// — its edge markers are dropped too; every other marker is kept. Returns
+/// [writes] with those markers' decisions turned into drops.
+List<ResolveDecisionWrite> withRemovedBookmarkMarkers(
+    List<ResolveDecisionWrite> writes) {
+  final parts = <DeletedPart>[];
+  var gap = false;
+  for (final w in writes) {
+    final items = w.items;
+    if (items == null) continue;
+    gap = gap || w.afterGap;
+    final before = parts.length;
+    var pos = 0;
+    for (var k = 0; k < w.decisions.length && k < items.length; k++) {
+      final item = items[k];
+      final len = item is TextItem ? item.text.length : 1;
+      final d = w.decisions[k];
+      if (d is ScanDrop || d is ScanBreakDrop) {
+        parts.add(DeletedPart(
+          items: items,
+          from: pos,
+          to: pos + len,
+          id: w.blockId.value,
+          afterGap: gap,
+        ));
+        gap = false;
+      }
+      pos += len;
+    }
+    if (parts.length == before && hasContent(items, 0, 0x3fffffff)) {
+      gap = true;
+    }
+  }
+  final removed = bookmarksRemovedBy(parts);
+  if (removed.isEmpty) return writes;
+  return [
+    for (final w in writes)
+      if (w.items == null)
+        w
+      else
+        _dropRemovedBookmarkMarkers(w, w.items!, removed),
+  ];
+}
+
+ResolveDecisionWrite _dropRemovedBookmarkMarkers(
+  ResolveDecisionWrite w,
+  List<InlineItem> items,
+  Set<String> removed,
+) {
+  final decisions = List<ScanItemResult>.of(w.decisions);
+  var changed = false;
+  for (var k = 0; k < items.length && k < decisions.length; k++) {
+    final id = bookmarkIdOf(items[k]);
+    if (id == null || !removed.contains(id)) continue;
+    // Only a marker the drops reach: inside or at the edge of a dropped run
+    // (unitsDeletedBy's edge rule), never a marker left elsewhere.
+    if (!_markerTouchesDrop(items, decisions, k)) continue;
+    if (decisions[k] is! ScanDrop) {
+      decisions[k] = const ScanDrop();
+      changed = true;
+    }
+  }
+  if (!changed) return w;
+  return ResolveDecisionWrite(
+    blockId: w.blockId,
+    kind: w.kind,
+    decisions: decisions,
+    items: w.items,
+    afterGap: w.afterGap,
+  );
+}
+
+/// True iff structural markers alone separate item [k] from a dropped item
+/// (on either side) of the same block.
+bool _markerTouchesDrop(
+    List<InlineItem> items, List<ScanItemResult> decisions, int k) {
+  bool dropped(int j) =>
+      decisions[j] is ScanDrop && bookmarkIdOf(items[j]) == null ||
+      decisions[j] is ScanBreakDrop;
+  bool isMarker(int j) {
+    final it = items[j];
+    return it is EmbedItem && isStructuralMarkerEmbedType(it.embedType);
+  }
+
+  for (var j = k - 1; j >= 0; j--) {
+    if (dropped(j)) return true;
+    if (!isMarker(j)) break;
+  }
+  for (var j = k + 1; j < items.length && j < decisions.length; j++) {
+    if (dropped(j)) return true;
+    if (!isMarker(j)) break;
+  }
+  return false;
 }
 
 bool _isBreakEmbed(InlineItem item) {
@@ -121,6 +230,7 @@ _BlockScanResult _resolveBlockScan(
 ) {
   final writes = <ResolveDecisionWrite>[];
   final mergeOwners = <_MergeOwner>[];
+  var gap = false;
 
   // Every tree (main, footnote / template bodies), as upstream.
   for (final block in iterateAllBlocksInDocumentOrder(state)) {
@@ -146,10 +256,18 @@ _BlockScanResult _resolveBlockScan(
       final kind =
           resolveBlock(state, block.id)?.kind ?? ResolvedBlockKind.main;
       writes.add(ResolveDecisionWrite(
-          blockId: block.id, kind: kind, decisions: decisions));
+        blockId: block.id,
+        kind: kind,
+        decisions: decisions,
+        items: content.items,
+        afterGap: gap,
+      ));
+      gap = false;
+    } else if (hasContent(content.items, 0, 0x3fffffff)) {
+      gap = true;
     }
   }
-  return _BlockScanResult(writes, mergeOwners);
+  return _BlockScanResult(withRemovedBookmarkMarkers(writes), mergeOwners);
 }
 
 OperationResult _runResolve(

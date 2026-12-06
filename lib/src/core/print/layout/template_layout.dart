@@ -243,7 +243,8 @@ LayoutBox _offsetInline(LayoutBox source, double delta) {
         children: source.children
             .map((child) => _offsetInline(child, delta))
             .toList(),
-        ownerBlockId: source.ownerBlockId);
+        ownerBlockId: source.ownerBlockId,
+        metadata: source.metadata);
   }
   if (source is LineBox) {
     return LineBox(
@@ -632,7 +633,8 @@ double _layoutFlow(ElementBox parent, double inlineSize, _FlowContext ctx,
               writingMode: style.writingMode,
               direction: style.direction,
               computedStyle: style,
-              ownerBlockId: BlockId(_ownerKey(child.key))),
+              ownerBlockId: BlockId(_ownerKey(child.key)),
+              metadata: meta),
           child);
     } else if (_isInlineLeaf(child)) {
       add(
@@ -686,7 +688,8 @@ LayoutBox _place(LayoutBox box, double x, double y) {
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
         children: box.children,
-        ownerBlockId: box.ownerBlockId),
+        ownerBlockId: box.ownerBlockId,
+        metadata: box.metadata),
     LineBox() => LineBox(
         key: box.key,
         inlineOffset: box.inlineOffset + dx,

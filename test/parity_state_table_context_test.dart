@@ -2,10 +2,10 @@
 // `state/table-cell-range.test.ts`, `state/table-cell-span.test.ts` and
 // `state/table-column-widths.test.ts`.
 //
-// Divergence (tw_doc storage): the upstream Yjs flow model materializes a
-// missing row slot as an implicit cell (`row1|table:c1`), so its tables are
-// never ragged. The Dart linked-block store has no implicit cells: a missing
-// slot is a hole (null occupancy) and the context reports `ragged`.
+// Grid model (upstream): a missing row slot reads as an implicit cell
+// (`row1|table:c1`), so a table is never ragged. The Dart linked-block store
+// reports the implicit ids from `buildTableGrid` / `resolveTableContext`; the
+// table ops materialize them (`ops/table_implicit_cells.dart`).
 import 'package:test/test.dart';
 import 'package:taleweaver/src/core/state/block.dart';
 import 'package:taleweaver/src/core/state/block_id.dart';
@@ -241,13 +241,14 @@ void main() {
 
     test('flags hasSpans/spanned when any cell carries a real rowSpan/colSpan',
         () {
-      // Divergence: the upstream grid model fills row1's slot (1,2) with an
-      // implicit cell (never ragged); the Dart store leaves a hole.
+      // cA colSpan 2 on the 2×2 fixture: cB is pushed to grid col 2; row1's
+      // slot (1,2) reads as an implicit cell (grid model), so the table is
+      // spanned and never ragged.
       final ctx = resolveTableContext(
           buildTableDocument(cAattrs: {'colSpan': 2}), const BlockId('pA'));
       expect(ctx?.hasSpans, isTrue);
       expect(ctx?.spanned, isTrue);
-      expect(ctx?.ragged, isTrue);
+      expect(ctx?.ragged, isFalse);
     });
 
     test(
@@ -277,18 +278,19 @@ void main() {
     });
 
     test(
-        'a missing slot: upstream reads an implicit cell; the Dart store reports a hole (ragged)',
+        'a table cannot be ragged: a missing slot reads as an implicit cell (grid model)',
         () {
+      // row1 written with 1 cell, row0 with 2.
       final ctx = resolveTableContext(
           buildTableDocument(dropCellD: true), const BlockId('pA'));
       expect(ctx, isNotNull);
-      // Upstream: [["cA","cB"],["cC","row1|table:c1"]], ragged false.
       expect(ctx!.cellIdsByRow, [
         ['cA', 'cB'],
-        ['cC']
+        ['cC', 'row1|table:c1']
       ]);
+      expect(ctx.hasSpans, isFalse);
+      expect(ctx.ragged, isFalse);
       expect(ctx.spanned, isFalse);
-      expect(ctx.ragged, isTrue);
     });
   });
 
@@ -316,10 +318,11 @@ void main() {
       final g = buildTableGrid(
           buildTableDocument(cAattrs: {'colSpan': 2}), const BlockId('table'))!;
       expect(g.columnCount, 3);
-      // Divergence: upstream fills (1,2) with the implicit `row1|table:c2`.
+      // Grid model: row1's missing slot reads as the implicit cell
+      // `${row}|${col}` (no ragged tail).
       expect(occ(g), [
         ['cA', 'cA', 'cB'],
-        ['cC', 'cD', null]
+        ['cC', 'cD', 'row1|table:c2']
       ]);
       expect(assigned(g.cells[0]), cellMap('cA', 0, 0, 1, 2));
     });

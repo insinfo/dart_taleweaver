@@ -8,6 +8,7 @@ import '../../state/span_iteration.dart';
 import '../../state/state.dart';
 import '../../styles/writing_mode.dart';
 import '../layout/layout_box.dart';
+import '../layout/line_extent.dart';
 import '../layout/page_box.dart';
 
 /// Physical rectangle for an atomic block (image or horizontal rule).
@@ -514,7 +515,9 @@ double _lineXForOffset(
     }
     offset = end;
   }
-  return lineX + line.width;
+  // Past the last run: the content's inline end (the line itself spans its
+  // whole available band).
+  return lineX + lineContentExtent(line).end;
 }
 
 double _lineInlineForOffset(
@@ -536,7 +539,13 @@ double _lineInlineForOffset(
     }
     offset = end;
   }
-  return lineY + line.height;
+  var contentEnd = 0.0;
+  for (final child in line.children) {
+    if (child is TextRunBox && child.y + child.height > contentEnd) {
+      contentEnd = child.y + child.height;
+    }
+  }
+  return lineY + contentEnd;
 }
 
 /// Grapheme-cluster-aware pixel-to-offset mapping within a [TextRunBox],

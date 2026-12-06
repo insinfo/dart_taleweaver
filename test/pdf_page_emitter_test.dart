@@ -7,7 +7,16 @@
 // is a `TextRunBox` whose metadata is a `cross-reference` atom.
 import 'dart:typed_data';
 
+import 'package:taleweaver/src/core/components/component_registry.dart';
+import 'package:taleweaver/src/core/editor/editor.dart';
+import 'package:taleweaver/src/core/editor/editor_action.dart';
+import 'package:taleweaver/src/core/editor/editor_state.dart';
+import 'package:taleweaver/src/core/layout/mock_shaper.dart';
 import 'package:taleweaver/src/core/print/layout/layout_box.dart';
+import 'package:taleweaver/src/core/print/layout/layout_driver.dart';
+import 'package:taleweaver/src/core/print/layout/page_config.dart';
+import 'package:taleweaver/src/core/state/block_id.dart';
+import 'package:taleweaver/src/core/state/block_position.dart';
 import 'package:taleweaver/src/core/render/layout_metadata.dart';
 import 'package:taleweaver/src/core/styles/computed_style.dart';
 import 'package:taleweaver/src/core/styles/style.dart';
@@ -312,11 +321,20 @@ void main() {
       expect(s, contains('0 0 0 rg\n0 68.25 6 0.75 re\nf\n'));
     });
 
-    test('emits a horizontal rule rect', () {},
-        skip: 'Dart BlockBox carries no render metadata '
-            '(TS `BlockBox.metadata.horizontalLine`), so an <hr> block cannot '
-            'be recognised by the emitter; the Dart canvas renderer does not '
-            'paint the HR rule either. Needs a core change: BlockBox.metadata.');
+    test('emits a horizontal rule rect', () {
+      final block = peBlock(
+        x: 0,
+        y: 0,
+        width: 200,
+        height: 20,
+        metadata: const LayoutBoxMetadata(horizontalLine: true),
+      );
+      final s =
+          _decode(emitPageContent(pePage([block]), peDeps()).contentBytes);
+      // engine rect (8, 0+20/2-0.5=9.5, 200-16=184, 1) → rectYUp(8,9.5,184,1,100)
+      //   = [6, 67.125, 138, 0.75]; #dadce0 → 0.8549 0.8627 0.8784.
+      expect(s, contains('0.8549 0.8627 0.8784 rg\n6 67.125 138 0.75 re\nf\n'));
+    });
 
     // The tab is a `TextRunBox` with `tabLeader` in Dart (TS: a `"tab"`
     // inline-block with `inlineMeta.leader`).
@@ -469,13 +487,54 @@ void main() {
     });
 
     test(
-        'collects internal-link rects from a TOC entry, de-duping the atom '
-        'inside the TOC entry',
-        () {},
-        skip: 'Dart BlockBox carries no render metadata (TS '
-            '`metadata.navTarget` whole-line TOC entry link); Dart TOC entries '
-            'link only through their page atoms. Needs a core change: '
-            'BlockBox.metadata (navTarget / tocEntry).');
+        'collects internal-link rects from a cross-ref atom and a TOC entry, '
+        'de-duping the atom inside the TOC entry', () {
+      // (a) A standalone cross-ref atom (`targetId: heading-A`) → one rect.
+      // (b) A TOC entry BlockBox (`metadata.navTarget: heading-B`, whole-line
+      //     click) that CONTAINS a nested cross-ref page atom (`targetId:
+      //     heading-B`): the container's link wins; the inner atom is
+      //     de-duped out → NOT a 3rd entry.
+      const atomMeta = LayoutBoxMetadata(
+          embedType: 'cross-reference', targetId: 'heading-A');
+      final xrefAtom = peRun(
+          text: '1',
+          x: 0,
+          y: 0,
+          width: 20,
+          height: 16,
+          fontSize: 12,
+          metadata: atomMeta);
+      final innerAtom = peRun(
+          text: '2',
+          x: 0,
+          y: 0,
+          width: 12,
+          height: 16,
+          fontSize: 12,
+          metadata: const LayoutBoxMetadata(
+              embedType: 'cross-reference',
+              refMode: 'page',
+              targetId: 'heading-B'));
+      final tocEntry = peBlock(
+        x: 0,
+        y: 20,
+        width: 100,
+        height: 16,
+        children: [innerAtom],
+        metadata: const LayoutBoxMetadata(
+            tocEntry: true, navTarget: BlockId('heading-B')),
+      );
+      final r = emitPageContent(pePage([xrefAtom, tocEntry]), peDeps());
+      expect(r.internalLinkRects.map((e) => e.targetId).toList()..sort(),
+          ['heading-A', 'heading-B']);
+      final a =
+          r.internalLinkRects.firstWhere((e) => e.targetId == 'heading-A');
+      expect(a.rect, hasLength(4));
+      // The TOC entry's rect is the whole line: rectYUp(0, 20, 100, 16, 100).
+      final b =
+          r.internalLinkRects.firstWhere((e) => e.targetId == 'heading-B');
+      expect(b.rect, [0, 48, 75, 60]);
+    });
 
     test(
         'draws a grey #f0f0f0 placeholder (and no XObject) when no provider '
@@ -492,12 +551,48 @@ void main() {
   group('emitPageContent — suggested-boundary ¶ mark (change tracking)', () {
     test(
         'draws the mark from the layout tree: the ¶ glyph and its join strike '
-        'in the author colour, as an artifact',
-        () {},
-        skip: 'The Dart print layout does not emit boundary-mark MarkerBoxes '
-            '(no `isBoundaryMark: true` producer in lib/src/core) and has no '
-            'TS `boundaryMarkRectOf`/`BoundaryMarkPlacement`; the emitter '
-            'skips boundary marks like the Dart canvas painter does.');
+        'in the author colour, as an artifact', () {
+      final registry = createDefaultComponentRegistry();
+      final direct =
+          EditorConfig(componentRegistry: registry, containerWidth: 200);
+      final alice = EditorConfig(
+          componentRegistry: registry,
+          containerWidth: 200,
+          suggestingAuthor: 'alice');
+      final e = createEditor(direct);
+      e.dispatch(const InsertTextAction('Anna'));
+      final first = e.selection.focus.blockId;
+      e.dispatch(const SplitNodeAction());
+      e.dispatch(const InsertTextAction('Rosa'));
+      final second = e.selection.focus.blockId;
+      e.setConfig(alice);
+      e.dispatch(SetSelectionAction(
+          createSpan(createPosition(second, 0), createPosition(second, 0))));
+      // A pending join, drawn at the end of "Anna".
+      e.dispatch(const DeleteBackwardAction());
+      final pages = createLayoutDriver(LayoutConfig(
+        pageConfig: const PrintLayoutConfig(
+          pageSize: PrintPageSize(200, 100),
+          margins: PrintPageMargins(top: 0, right: 0, bottom: 0, left: 0),
+          pageGap: 10,
+        ),
+        shaper: createMockShaper(8, 16),
+        registry: registry,
+      )).layout(e.document);
+      final r = emitPageContent(
+          pages.first, peDeps(structureBlockIds: {first.value, second.value}));
+      final s = _decode(r.contentBytes);
+      // "¶" is WinAnsi 0xB6, drawn (with its strike) inside an artifact.
+      final m = RegExp(r'(\S+ \S+ \S+ rg)\n/Artifact BDC\nBT\n/F0 \S+ Tf\n'
+              r'\S+ \S+ Td\n<b6> Tj\nET\n(\S+ \S+ \S+ rg)\n'
+              r'\S+ \S+ \S+ \S+ re\nf\nEMC')
+          .firstMatch(s);
+      expect(m, isNotNull, reason: s);
+      expect(m!.group(1), isNot('0 0 0 rg')); // the author colour
+      expect(m.group(2), m.group(1));
+      // The ¶ is not document content: no structure ref names it.
+      expect(r.structRefs.where((ref) => ref.isMarker), isEmpty);
+    });
   });
 
   // ── Dart-side extras (behaviour the TS fixtures parameterise but do not
@@ -552,7 +647,8 @@ void main() {
     });
 
     test('a line ending at a hyphenation break draws the synthetic hyphen', () {
-      // Line width 100, font 12 → hyphen advance 6 at x 94 → 70.5pt.
+      // The line spans its band (width 100); the hyphen follows the content's
+      // inline end (the run ends at 16) → 12pt.
       final run = peRun(
           text: 'hy',
           x: 0,
@@ -571,7 +667,7 @@ void main() {
       final r =
           emitPageContent(pePage([line]), peDeps(structureBlockIds: {'p'}));
       final s = _decode(r.contentBytes);
-      expect(s, contains('70.5 64.5 Td\n<2d> Tj'));
+      expect(s, contains('12 64.5 Td\n<2d> Tj'));
       // Tagged as the line owner's content.
       expect(r.structRefs.map((e) => e.blockId).toList(), ['p', 'p']);
     });

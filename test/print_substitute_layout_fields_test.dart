@@ -291,7 +291,8 @@ void main() {
       expect(after[1].clusters!.single.inlineAdvance, grownWidth);
       expect(after[0].x, before[0].x);
       expect(after[2].x, before[2].x + delta);
-      expect(_line(out).width, _line(page).width + delta);
+      // The line spans its available band (TS): its geometry stays.
+      expect(_line(out).width, _line(page).width);
     });
 
     test('a centered line re-aligns around the grown run', () {
@@ -302,10 +303,11 @@ void main() {
       final before = _runs(page);
       final after = _runs(out);
       final delta = after[1].width - before[1].width;
-      // Runs are line-relative; absolute position = line.x + run.x.
+      // Runs are line-relative; absolute position = line.x + run.x. The line
+      // spans its band (TS), so the re-alignment shifts the runs.
       final lineBefore = _line(page).x;
       final lineAfter = _line(out).x;
-      expect(lineAfter, closeTo(lineBefore - delta / 2, 1e-9));
+      expect(lineAfter, lineBefore);
       expect(lineAfter + after[0].x,
           closeTo(lineBefore + before[0].x - delta / 2, 1e-9));
       expect(lineAfter + after[2].x,

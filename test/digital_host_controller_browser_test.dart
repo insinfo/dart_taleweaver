@@ -1410,11 +1410,7 @@ void main() {
       env.ctrlShiftZ();
       expect(env.leaf.textContent, 'jumps high over!');
       expect(groupIds(env), [groupId]);
-    },
-        skip: 'core history divergence: the Dart TwUndoManager restores '
-            'whole-document snapshots, so undoing the typed "!" also reverts '
-            'the later non-undoable proposal (TS: Y.UndoManager tracks only '
-            'the local origin) — lib/src/core/state/tw_undo_manager.dart');
+    });
 
     test('propose() after destroy is rejected without touching the document',
         () async {

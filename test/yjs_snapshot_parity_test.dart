@@ -9,7 +9,7 @@ import 'yjs_parity_helper.dart';
 
 void main() {
   test('testBasic', () {
-    final ydoc = YDoc();
+    final ydoc = YDoc(gc: false);
     ydoc.getText('').insert(0, 'world!');
     final snapshot = createSnapshot(ydoc);
     ydoc.getText('').insert(0, 'hello ');
@@ -21,7 +21,7 @@ void main() {
 
   test('testBasicXmlAttributes', () {
     // v14 `getAttrs(snapshot)` is read through createDocFromSnapshot.
-    final ydoc = YDoc();
+    final ydoc = YDoc(gc: false);
     final yxml = ydoc.getMap('').set('el', YMap()) as YMap;
     final snapshot1 = createSnapshot(ydoc);
     yxml.set('a', '1');
@@ -35,7 +35,7 @@ void main() {
   });
 
   test('testBasicRestoreSnapshot', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     doc.getArray('array').insert(0, ['hello']);
     final snap = createSnapshot(doc);
     doc.getArray('array').insert(1, ['world']);
@@ -45,7 +45,7 @@ void main() {
   });
 
   test('testEmptyRestoreSnapshot', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     doc.getArray('');
     final snap = createSnapshot(doc);
     snap.stateVector[9999] = 0;
@@ -59,7 +59,7 @@ void main() {
   });
 
   test('testRestoreSnapshotWithSubType', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     doc.getArray('array').insert(0, [YMap()]);
     final subMap = doc.getArray('array').get(0) as YMap;
     subMap.set('key1', 'value1');
@@ -75,7 +75,7 @@ void main() {
   });
 
   test('testRestoreDeletedItem1', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     doc.getArray('array').insert(0, ['item1', 'item2']);
     final snap = createSnapshot(doc);
     doc.getArray('array').delete(0);
@@ -85,7 +85,7 @@ void main() {
   });
 
   test('testRestoreLeftItem', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     doc.getArray('array').insert(0, ['item1']);
     doc.getMap('map').set('test', 1);
     doc.getArray('array').insert(0, ['item0']);
@@ -97,7 +97,7 @@ void main() {
   });
 
   test('testDeletedItemsBase', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     doc.getArray('array').insert(0, ['item1']);
     doc.getArray('array').delete(0);
     final snap = createSnapshot(doc);
@@ -108,7 +108,7 @@ void main() {
   });
 
   test('testDeletedItems2', () {
-    final doc = YDoc();
+    final doc = YDoc(gc: false);
     doc.getArray('array').insert(0, ['item1', 'item2', 'item3']);
     doc.getArray('array').delete(1);
     final snap = createSnapshot(doc);
@@ -121,6 +121,8 @@ void main() {
   test('testDependentChanges', () {
     final r = init(users: 2);
     final doc0 = r.users[0].doc, doc1 = r.users[1].doc;
+    doc0.gc = false;
+    doc1.gc = false;
     r.array0.insert(0, ['user1item1']);
     r.testConnector.syncAll();
     r.array1.insert(1, ['user2item1']);

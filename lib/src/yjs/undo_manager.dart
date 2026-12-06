@@ -454,6 +454,47 @@ class YUndoManager {
     if (emit) _emitCleared(clearUndoStack, clearRedoStack);
   }
 
+  /// Yjs: "make sure that deleted structs are not gc'd" — every deleted
+  /// item of a tracked transaction that is in scope is flagged with
+  /// [YItem.keep] (with its parent items, Yjs `keepItem`).
+  void _keepDeletedItems(YTransaction transaction) {
+    if (!doc.gc || transaction.deleteSet.isEmpty) return;
+    final activeScope = scope;
+    for (final entry in transaction.deleteSet.clients.entries) {
+      final structs = doc.store.clients[entry.key];
+      if (structs == null) continue;
+      for (final range in entry.value) {
+        var idx = doc.store.getIndex(YId(entry.key, range.clock)).index;
+        if (idx < 0) continue;
+        for (; idx < structs.length; idx++) {
+          final struct = structs[idx];
+          if (struct.id.clock >= range.end) break;
+          if (struct is! YItem || struct.keep) continue;
+          if (activeScope != null &&
+              activeScope.isNotEmpty &&
+              !_structInScope(struct, activeScope)) {
+            continue;
+          }
+          _keepItem(struct);
+        }
+      }
+    }
+  }
+
+  /// Yjs `keepItem(item, true)`: flags [item] and its parent items.
+  void _keepItem(YItem item) {
+    YItem? current = item;
+    while (current != null && !current.keep) {
+      current.keep = true;
+      final parentId = doc.parentItemIdOf(current);
+      if (parentId == null) return;
+      final entry = doc.store.getIndex(parentId);
+      if (entry.index < 0) return;
+      final parent = entry.structs[entry.index];
+      current = parent is YItem ? parent : null;
+    }
+  }
+
   void _resetCapture() {
     _capture = null;
     _captureDepth = 0;
@@ -472,9 +513,14 @@ class YUndoManager {
   void _onAfterTransaction(YTransaction transaction) {
     if (identical(transaction.origin, this)) {
       _ownTransaction = transaction;
+      _keepDeletedItems(transaction);
       return;
     }
     final capture = captureTransaction;
+    if (_isTracked(transaction.origin) &&
+        (capture == null || capture(transaction))) {
+      _keepDeletedItems(transaction);
+    }
     _activeTransaction = transaction;
     try {
       _endCapture(
@@ -781,7 +827,11 @@ class YUndoManager {
           YId(newId.client, newId.clock + i);
     }
     final addedStruct = doc.store.get(newId);
-    if (addedStruct is YItem) doc.applyRemoteItem(addedStruct);
+    if (addedStruct is YItem) {
+      // Yjs `redoItem`: `keepItem(redoneItem, true)`
+      if (doc.gc) _keepItem(addedStruct);
+      doc.applyRemoteItem(addedStruct);
+    }
     return true;
   }
 
