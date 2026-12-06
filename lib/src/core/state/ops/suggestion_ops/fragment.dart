@@ -31,14 +31,18 @@ import '../split_block.dart';
 import 'mark.dart';
 import 'utils.dart';
 
-/// One line after the first of a multi-line suggested fragment (`n > 1`): the
-/// new block split off below the start block B, in document order.
+/// A new HEAD block of a multi-line suggested fragment (`n > 1`; port of
+/// `FragmentHead`): one per line but the last, split off ABOVE the start
+/// block B, in document order. The first head holds B's prefix ⊕ line0 (B's
+/// type / attrs); each later head holds its own line (its type / attrs).
 class FragmentLineBlock {
   final BlockId id;
   final String type;
   final ReadonlyAttrs attrs;
 
-  /// The line's (insertion-tagged) items, inserted at the block's start.
+  /// The (insertion-tagged) items inserted at B's start before this head is
+  /// split off — the head's line; empty for the first head, whose line0 goes
+  /// in at the cut ([ReplaceFragmentPlan.firstLineItems]).
   final List<InlineItem> items;
 
   const FragmentLineBlock({
@@ -52,9 +56,12 @@ class FragmentLineBlock {
 class ReplaceFragmentPlan {
   final List<ResolveWrite> writes;
 
-  /// `n > 1`: the blocks of lines 1..n-1 (the last one takes B's original ¶
-  /// and B's struck tail).
+  /// `n > 1`: the new heads of lines 0..n-2, in document order before B
+  /// (B keeps its id, its ¶ and its struck tail, holding the LAST line).
   final List<FragmentLineBlock> newBlocks;
+
+  /// `n > 1`: the last line's items, inserted at B's start.
+  final List<InlineItem> lastLineItems;
   final List<SuggestionRecord> records;
   final Position endPosition;
 
@@ -84,6 +91,7 @@ class ReplaceFragmentPlan {
     required this.fragmentLength,
     required this.cut,
     this.firstLineItems = const [],
+    this.lastLineItems = const [],
     this.insertionId,
     this.steps = const [],
     this.joinId,
@@ -278,28 +286,32 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
     );
   }
 
-  // n > 1: line0 goes into B at `c` and B is split after it — B keeps its id,
-  // its type and prefix ⊕ line0, and ends with the NEW ¶ (keyed); each later
-  // line is a block split off below (a middle line takes its own type /
-  // attrs); the LAST one holds the last line ⊕ B's struck tail and B's
-  // original ¶ (B's type / attrs, as upstream's B). Divergence: upstream
-  // splits each new line off ABOVE B (new heads, B keeps the last line and its
-  // id); this op splits them off BELOW B ([splitOffTailInTx]), so B keeps the
-  // first line and the last line is a new block.
+  // n > 1 (the NEW ¶ ends the head, as upstream): line0 is inserted into B
+  // at `c`, then B is split after it — the new head H0 holds prefix ⊕ line0
+  // (B's type / attrs) — and each middle line L_i is inserted at B's start and
+  // split off into a new head H_i (its own type / attrs). B keeps its id, its
+  // ¶ (and its keys) and the struck tail, and holds the LAST (open) line ⊕ the
+  // tail. Every new ¶ (each head's) is keyed as the suggested insertion.
   if (resolved.block.parentId == null) {
     throw StateError(
         'planReplaceWithSuggestedFragment: block "${at.blockId}" is a root');
   }
   final newBlocks = <FragmentLineBlock>[];
-  for (var i = 1; i < n; i++) {
+  for (var i = 0; i < n - 1; i++) {
     final line = fragment[i];
-    final isLast = i == n - 1;
-    newBlocks.add(FragmentLineBlock(
-      id: allocator.allocate(),
-      type: isLast ? resolved.block.type : line.type,
-      attrs: isLast ? resolved.block.attrs : (line.attrs ?? const {}),
-      items: _fragmentLineItems(line, insId),
-    ));
+    newBlocks.add(i == 0
+        ? FragmentLineBlock(
+            id: allocator.allocate(),
+            type: resolved.block.type,
+            attrs: resolved.block.attrs,
+            items: const [],
+          )
+        : FragmentLineBlock(
+            id: allocator.allocate(),
+            type: line.type,
+            attrs: line.attrs ?? const {},
+            items: _fragmentLineItems(line, insId),
+          ));
   }
 
   return ReplaceFragmentPlan(
@@ -307,12 +319,12 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
     newBlocks: newBlocks,
     records: records,
     endPosition: Position(
-        blockId: newBlocks.last.id,
-        offset: _fragmentLineLength(fragment[n - 1])),
+        blockId: at.blockId, offset: _fragmentLineLength(fragment[n - 1])),
     bInsertPlan: null,
     fragmentLength: n,
     cut: c,
     firstLineItems: line0Items,
+    lastLineItems: _fragmentLineItems(fragment[n - 1], insId),
     insertionId: insId,
     steps: steps,
     joinId: joinId,
@@ -337,17 +349,9 @@ ReplaceFragmentResult replaceWithSuggestedFragment(
   final startWrite = plan.writes[0];
   final startBlockId = startWrite.blockId;
   final kind = startWrite.kind;
-
-  // n > 1: B's original ¶ (and a deletion step naming it) moves to the last
-  // new block, which the split leaves ending with it.
-  final steps = plan.newBlocks.isEmpty
-      ? plan.steps
-      : [
-          for (final m in plan.steps)
-            m.id == startBlockId
-                ? MarkDeletionStep(id: plan.newBlocks.last.id, remove: m.remove)
-                : m,
-        ];
+  // B keeps its ¶ (the split heads take the new ones), so a deletion step
+  // naming ¶B still names it.
+  final steps = plan.steps;
 
   final applied = applyOperation(state, (doc) {
     // Surgical strike of every struck block (one deletion id).
@@ -371,15 +375,33 @@ ReplaceFragmentResult replaceWithSuggestedFragment(
     } else if (plan.fragmentLength > 1) {
       _insertItemsAtInTx(
           doc, startBlockId, kind, plan.cut, plan.firstLineItems, customEquals);
-      var cur = startBlockId;
-      var cutAt = plan.cut + _itemsLength(plan.firstLineItems);
-      for (final nb in plan.newBlocks) {
-        _splitOffInTx(doc, cur, kind, cutAt, nb);
-        writeBreakTagInTx(doc, cur, insertionTagKey, plan.insertionId!);
-        _insertItemsAtInTx(doc, nb.id, kind, 0, nb.items, customEquals);
-        cur = nb.id;
-        cutAt = _itemsLength(nb.items);
+      // Split B after line0 (head H0), then each later line goes in at B's
+      // start and every line but the last is split off into its head H_i.
+      // Each new ¶ is keyed.
+      for (var i = 0; i < plan.newBlocks.length; i++) {
+        final nb = plan.newBlocks[i];
+        if (i > 0) {
+          _insertItemsAtInTx(
+              doc, startBlockId, kind, 0, nb.items, customEquals);
+        }
+        final cutAt = i == 0
+            ? plan.cut + _itemsLength(plan.firstLineItems)
+            : _itemsLength(nb.items);
+        splitBlockAtPositionInTx(
+          doc,
+          SplitBlockPlan(
+            blockId: startBlockId,
+            kind: kind,
+            newBlockId: nb.id,
+            headType: nb.type,
+            headAttrs: nb.attrs,
+            offset: cutAt,
+          ),
+        );
+        writeBreakTagInTx(doc, nb.id, insertionTagKey, plan.insertionId!);
       }
+      _insertItemsAtInTx(
+          doc, startBlockId, kind, 0, plan.lastLineItems, customEquals);
     }
 
     // The ¶s inside the struck span (after every offset write).
@@ -425,33 +447,6 @@ void _insertItemsAtInTx(
     customEquals: customEquals,
   ));
   doc.markDirty(blockId.value);
-}
-
-/// Split [blockId] at [offset] of its live content, the tail becoming [nb]
-/// (its id / type / attrs); the tail takes the block's ¶ and its keys. MUST
-/// run inside a transaction.
-void _splitOffInTx(
-  TwDoc doc,
-  BlockId blockId,
-  ResolvedBlockKind kind,
-  int offset,
-  FragmentLineBlock nb,
-) {
-  final map = _mapOf(doc, blockId, kind);
-  final parent = map?[BlockFields.parentId];
-  if (map == null || parent is! String) {
-    throw StateError(
-        'replaceWithSuggestedFragment: block "$blockId" has no parent');
-  }
-  splitOffTailInTx(
-    doc,
-    blockId,
-    kind,
-    offset,
-    newBlockId: nb.id,
-    newType: nb.type,
-    newAttrs: nb.attrs,
-  );
 }
 
 ReplaceFragmentResult insertFragmentAsSuggestion(

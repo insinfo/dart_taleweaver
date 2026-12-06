@@ -158,6 +158,7 @@ export 'src/core/editor/typing_attrs.dart';
 // Print layout geometry & platform-agnostic adapters
 // ---------------------------------------------------------------------------
 export 'src/core/print/layout/layout_box.dart';
+export 'src/core/print/layout/physicalize_vertical.dart';
 export 'src/core/print/layout/page_box.dart';
 export 'src/core/print/layout/page_config.dart';
 export 'src/core/print/layout/ifc.dart';

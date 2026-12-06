@@ -7,6 +7,7 @@
 /// boundary needed by named page slots.
 library;
 
+import '../../cascade/cascade_pass.dart';
 import '../../layout/hyphenator.dart';
 import '../../layout/text_intrinsic.dart';
 import '../../layout/text_shaper.dart';
@@ -34,6 +35,12 @@ BlockBox layoutTemplateRenderNode({
   Map<String, double>? fieldWidths,
 }) {
   final children = <LayoutBox>[];
+  // The slot producers hand a RAW (uncascaded) template body in, which drops
+  // every authored style on the floor. A body that declares a writing mode
+  // or direction must still reach layout in that axis frame (the vertical
+  // physicalize pass and the cursor read it from the boxes), so such a body
+  // is cascaded here — the tree TS lays header/footer bodies out from.
+  if (_isRawWithWritingAxis(root)) root = cascadePass(root);
   if (root is ElementBox) {
     var leftFloat = 0.0;
     var rightFloat = 0.0;
@@ -778,4 +785,23 @@ bool _isInlineLeaf(ElementBox node) {
 String _ownerKey(String key) {
   final slash = key.indexOf('/');
   return slash < 0 ? key : key.substring(0, slash);
+}
+
+/// Whether [root] is a raw render tree (no computed style anywhere on its
+/// element spine) that declares a `writingMode` or `direction` somewhere.
+bool _isRawWithWritingAxis(RenderNode root) {
+  var declares = false;
+  bool walk(RenderNode node) {
+    if (node is! ElementBox) return true;
+    if (node.computedStyle != null) return false;
+    if (node.style.writingMode != null || node.style.direction != null) {
+      declares = true;
+    }
+    for (final child in node.children) {
+      if (!walk(child)) return false;
+    }
+    return true;
+  }
+
+  return walk(root) && declares;
 }

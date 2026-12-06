@@ -50,10 +50,6 @@ PixelHit? hitRaw(State state, Object layout, double x, double y,
 List<AbsoluteLineBox> linesOf(List<PageBox> pages, String id) =>
     getPagesLineIndex(pages).linesOf(BlockId(id));
 
-const _verticalSkip = 'Dart layout does not physicalize vertical writing '
-    'modes: vertical-rl/lr LineBoxes keep horizontal-tb geometry (stacked on '
-    'physical Y, no block-axis mirror) — layout-side gap';
-
 void main() {
   group('hit-test.test.ts: resolvePositionFromPixel (new)', () {
     test('returns offset 0 for click at top-left of single paragraph', () {
@@ -505,7 +501,7 @@ void _verticalGroups() {
       final after = hitPos(s, pages, 990, 1000);
       expect(after?.offset, lines[0].inlineOffsetEnd);
     });
-  }, skip: _verticalSkip);
+  });
 
   group('hit-test.test.ts: P3.5b vertical hit-test — vertical-lr', () {
     final s = _verticalDoc('vertical-lr', 'aa bb cc');
@@ -546,7 +542,7 @@ void _verticalGroups() {
         () {
       expect(hitPos(s, pages, -5, 0)?.offset, 0);
     });
-  }, skip: _verticalSkip);
+  });
 
   group(
       'hit-test.test.ts: P3.7 vertical bidi hit-test — RTL run on the inline (physical-Y) axis',
@@ -571,7 +567,7 @@ void _verticalGroups() {
         expect(off(31), 2);
       });
     }
-  }, skip: _verticalSkip);
+  });
 }
 
 void _tableGroup() {
@@ -874,23 +870,123 @@ void _regionGroups() {
 // hit-test-region-vertical.test.ts — #438 (vertical slot zones)
 // ---------------------------------------------------------------------------
 
+// A 400-inline × 1000-block page (PrintPageSize width = inline size,
+// height = block size) with block margins 120/120 and inline-start 200: all
+// text sits at a large inline (physical-Y) coordinate, INSIDE the block-axis
+// content band, so an h-tb-path classification (click physical Y against the
+// block edges) would put every click in the body.
+const _regionVerticalConfig = PrintLayoutConfig(
+    pageSize: PrintPageSize(400, 1000),
+    margins: PrintPageMargins(top: 120, right: 0, bottom: 120, left: 200),
+    pageGap: 24);
+
+({State state, List<PageBox> pages}) _regionVerticalDoc(String wm,
+    {required List<String> bodyParas,
+    required String headerPara,
+    required String footerPara}) {
+  final state = buildDoc([
+    B('doc', 'document', attrs: {
+      'writingMode': wm,
+      'headerBlockId': _hdrRoot,
+      'footerBlockId': _ftrRoot,
+    }),
+    for (var i = 0; i < bodyParas.length; i++)
+      B('bp$i', 'paragraph',
+          parent: 'doc', attrs: {'writingMode': wm}, inline: txt(bodyParas[i])),
+  ], templateContents: [
+    B(_hdrRoot, 'template-body', attrs: {'writingMode': wm}),
+    B(_hdrP1, 'paragraph',
+        parent: _hdrRoot, attrs: {'writingMode': wm}, inline: txt(headerPara)),
+    B(_ftrRoot, 'template-body', attrs: {'writingMode': wm}),
+    B(_ftrP1, 'paragraph',
+        parent: _ftrRoot, attrs: {'writingMode': wm}, inline: txt(footerPara)),
+  ]);
+  return (
+    state: state,
+    pages: layoutPages(state, config: _regionVerticalConfig)
+  );
+}
+
 void _regionVerticalGroups() {
   for (final wm in ['vertical-lr', 'vertical-rl']) {
     group(
         'hit-test-region-vertical.test.ts: #438 $wm — slot-zone classification on the block (physical-X) axis',
         () {
-      // Bodies omitted: the fixture needs vertically physicalized pages and
-      // slots, which the Dart layout does not produce (see skip reason).
+      final d = _regionVerticalDoc(wm,
+          bodyParas: ['body one', 'body two'],
+          headerPara: 'the header',
+          footerPara: 'the footer');
+      final g = _bands(d.state, d.pages);
+
       test(
           'layout sanity: header sits at the block-START margin, footer at the block-END margin',
-          () {});
-      test('header-margin click → HEADER context (not body)', () {});
-      test('footer-margin click → FOOTER context (not body)', () {});
-      test('body-content click → BODY context (no slot capture)', () {});
+          () {
+        expect(g.header.length, 1);
+        expect(g.footer.length, 1);
+        expect(g.body.length, 2);
+        final headerX = g.header[0].absoluteX;
+        final footerX = g.footer[0].absoluteX;
+        final bodyXs = [for (final l in g.body) l.absoluteX];
+        final bodyMinX = bodyXs.reduce(_min);
+        final bodyMaxX = bodyXs.reduce(_max);
+        if (wm == 'vertical-rl') {
+          expect(headerX, greaterThan(bodyMaxX));
+          expect(footerX, lessThan(bodyMinX));
+        } else {
+          expect(headerX, lessThan(bodyMinX));
+          expect(footerX, greaterThan(bodyMaxX));
+        }
+      });
+
+      test('header-margin click → HEADER context (not body)', () {
+        final header = g.header[0];
+        final x = header.absoluteX + header.line.blockSize / 2;
+        final y = header.absoluteY + 8 * 2;
+        final pos = hitPos(d.state, d.pages, x, y);
+        expect(_kind(d.state, pos), ResolvedBlockKind.template);
+        expect(pos!.blockId, bid(_hdrP1));
+      });
+
+      test('footer-margin click → FOOTER context (not body)', () {
+        final footer = g.footer[0];
+        final x = footer.absoluteX + footer.line.blockSize / 2;
+        final y = footer.absoluteY + 8 * 2;
+        final pos = hitPos(d.state, d.pages, x, y);
+        expect(_kind(d.state, pos), ResolvedBlockKind.template);
+        expect(pos!.blockId, bid(_ftrP1));
+      });
+
+      test('body-content click → BODY context (no slot capture)', () {
+        final first = g.body[0];
+        final x = first.absoluteX + first.line.blockSize / 2;
+        final y = first.absoluteY + 8 * 1 + 1;
+        final pos = hitPos(d.state, d.pages, x, y);
+        expect(_kind(d.state, pos), ResolvedBlockKind.main);
+        expect(pos!.blockId, bid('bp0'));
+        expect(pos.offset, 1);
+      });
+
       test(
           'body empty-tail click (block-end edge of content, near footer) → END of last body block, NOT footer',
-          () {});
-    }, skip: _verticalSkip);
+          () {
+        final edges = _edges(d.pages.first);
+        final blockReversed = wm == 'vertical-rl';
+        double logBlockOf(double absX, double blk) =>
+            blockReversed ? edges.blockSize - (absX + blk) : absX;
+        final bodyMaxBlockEnd = g.body
+            .map((l) =>
+                logBlockOf(l.absoluteX, l.line.blockSize) + l.line.blockSize)
+            .reduce(_max);
+        final logicalY = (bodyMaxBlockEnd + edges.contentBottom) / 2;
+        expect(logicalY, greaterThan(bodyMaxBlockEnd));
+        expect(logicalY, lessThan(edges.contentBottom));
+        final x = blockReversed ? edges.blockSize - logicalY : logicalY;
+        final pos = hitPos(d.state, d.pages, x, 5000);
+        expect(_kind(d.state, pos), ResolvedBlockKind.main);
+        expect(pos!.blockId, bid('bp1'));
+        expect(pos.offset, 'body two'.length);
+      });
+    });
   }
 }
 

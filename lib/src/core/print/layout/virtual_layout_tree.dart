@@ -3,12 +3,11 @@
 /// Port of `packages/print/src/layout/virtual-layout-tree.ts`.
 library;
 
-import '../../cascade/cascade_pass.dart';
 import '../../editor/block_parent_lookup.dart';
-import '../../footnotes/collect_anchors.dart';
 import '../../footnotes/policy.dart';
 import '../../render/render.dart';
 import '../../render/render_node.dart';
+import '../../render/render_pipeline.dart';
 import '../../state/block_id.dart';
 import '../../state/state.dart';
 import '../../styles/computed_style.dart';
@@ -25,6 +24,7 @@ import 'page_of_field_target.dart';
 import 'pagination.dart';
 import 'resolve_page_fields.dart';
 import 'section_column_config.dart';
+import 'physicalize_vertical.dart';
 import 'section_plan.dart';
 import 'substitute_layout_fields.dart';
 import 'template_layout.dart';
@@ -110,6 +110,11 @@ class VirtualLayoutTree {
 
   int _materializations = 0;
 
+  /// The last render cycle (raw output + cascaded main tree): the next
+  /// incremental [updateState] renders against it.
+  RenderOutput? _lastRender;
+  RenderNode? _lastCascaded;
+
   VirtualLayoutTree({
     required State state,
     required this.driver,
@@ -134,6 +139,13 @@ class VirtualLayoutTree {
   /// Total page materializations since construction (cache misses of
   /// [getPage]; TS `__getGetPageDriverCountForTest`).
   int get materializationCount => _materializations;
+
+  /// The render cycle the current plan was built from. An [updateState]
+  /// with dirty ids renders incrementally against it
+  /// (`renderStateIncremental(prev: …)`), so unchanged subtrees — and, for a
+  /// footnote-bearing document, the anchor list + numbers when no anchor can
+  /// have changed (FN-8) — are reused by reference.
+  RenderOutput? get lastRenderOutput => _lastRender;
 
   /// First/last page a TOP-LEVEL body block occupies (every page it renders
   /// content on), or `null` when [blockId] is not a top-level body block
@@ -246,8 +258,10 @@ class VirtualLayoutTree {
     final oldPlans = _pagePlans;
     final oldFieldValues = _fieldValues;
     final oldMarkers = _footnoteMarkers;
+    final incremental = dirtyIds != null &&
+        (dirtyIds.isNotEmpty || identical(_state, nextState));
     _state = nextState;
-    _rebuildPlan();
+    _rebuildPlan(dirtyIds: incremental ? dirtyIds : null);
 
     if (dirtyIds == null ||
         !_sameValues(oldFieldValues, _fieldValues) ||
@@ -289,7 +303,9 @@ class VirtualLayoutTree {
     }
   }
 
-  void _rebuildPlan([bool renumbered = false]) {
+  /// Rebuilds the page plan. [dirtyIds] — the blocks changed since the
+  /// last render cycle — makes the render incremental (`null` = full).
+  void _rebuildPlan({bool renumbered = false, Set<BlockId>? dirtyIds}) {
     final config = driver.config;
     _sectionPlans = buildSectionPlans(
       _state,
@@ -297,21 +313,29 @@ class VirtualLayoutTree {
       defaultColumns: defaultColumns,
     );
 
-    final anchors = collectFootnoteAnchors(_state);
     final policy = documentFootnotePolicy(_state);
-    final perPage = anchors.isNotEmpty && policy.reset == 'restart-per-page';
-    if (!perPage) _footnotePageNumbers = null;
+    if (policy.reset != 'restart-per-page') _footnotePageNumbers = null;
 
-    // One full render: the cascaded body plus the rendered footnote bodies
+    // One render: the cascaded body plus the rendered footnote bodies
     // (`embedContents`), numbered with the previous page assignment under
-    // `restart-per-page`.
-    final rendered = renderState(
-      _state,
-      config.registry,
+    // `restart-per-page`; incremental against the previous cycle when the
+    // dirty ids are known.
+    final cycle = renderCascadedCycle(
+      state: _state,
+      registry: config.registry,
+      prev: _lastRender,
+      prevCascaded: _lastCascaded,
+      dirtyIds: dirtyIds,
       suggestionView: config.suggestionView,
       pageNumbers: _footnotePageNumbers,
     );
-    final cascaded = cascadePassIncremental(rendered.root, null, null);
+    final rendered = cycle.output;
+    final cascaded = cycle.cascaded;
+    _lastRender = rendered;
+    _lastCascaded = cascaded;
+    final anchors = rendered.footnoteAnchors;
+    final perPage = anchors.isNotEmpty && policy.reset == 'restart-per-page';
+    if (!perPage) _footnotePageNumbers = null;
     final rootStyle = cascaded.computedStyle ?? config.fallbackStyle;
 
     // Index cascaded ElementBoxes by key for O(1) lookup per section block.
@@ -405,16 +429,46 @@ class VirtualLayoutTree {
         }
 
         if (colCfg.columnCount > 1) {
-          // Footnotes anchored in a multi-column section are not reserved
-          // (layout gap); pending continuations pass through to the next
-          // single-column section.
+          final keyPrefix =
+              '${section.sectionId?.value ?? _state.rootId.value}-mc';
+          if (bodies != null) {
+            // The footnote pass over the columns (TS `resolveFootnotes`
+            // multicol `fitBody`): each page's columns shrink into the
+            // slot-reduced height; the slot spans the full content width.
+            final sweep = sweepMultiColumnFootnotePages(
+              boxes: flowBoxes,
+              config: secCfg,
+              topInset: topInset,
+              bottomInset: bottomInset,
+              columnConfig: colCfg,
+              flow: FootnoteFlow(
+                anchors: anchors,
+                topLevelIndexOf: topLevelIndexResolver(flowIndex, parentOf),
+                bodies: bodies,
+                policy: policy,
+                measureMarker: measureMarker,
+              ),
+              inbound: carries,
+              drain: sIdx == _sectionPlans.length - 1,
+              balanceLastPage: balanceLastMultiColumnPage,
+              keyPrefix: keyPrefix,
+              writingMode: rootStyle.writingMode,
+              direction: rootStyle.direction,
+              computedStyle: rootStyle,
+            );
+            carries = sweep.outbound;
+            for (final p in sweep.pages) {
+              addSlice(p.children, p);
+            }
+            continue;
+          }
           final multiPages = distributeIntoMultiColumnPages(
             boxes: flowBoxes,
             contentInlineSize: secCfg.contentWidth,
             pageContentHeight: contentHeight > 0 ? contentHeight : 0,
             columnConfig: colCfg,
             balanceLastPage: balanceLastMultiColumnPage,
-            keyPrefix: '${section.sectionId?.value ?? _state.rootId.value}-mc',
+            keyPrefix: keyPrefix,
             writingMode: rootStyle.writingMode,
             direction: rootStyle.direction,
             computedStyle: rootStyle,
@@ -478,58 +532,6 @@ class VirtualLayoutTree {
         }
       }
 
-      if (carries.isNotEmpty && slices.isNotEmpty && bodies != null) {
-        // Continuations left after a trailing multi-column section drain on
-        // continuation-only pages in the last section's geometry.
-        final last = slices.last;
-        final secCfg = last.section.pageConfig;
-        final drained = sweepFootnotePages(
-          block: BlockBox(
-            key: last.section.sectionId?.value ?? _state.rootId.value,
-            inlineOffset: 0,
-            blockOffset: 0,
-            inlineSize: secCfg.contentWidth,
-            blockSize: 0,
-            x: 0,
-            y: 0,
-            width: secCfg.contentWidth,
-            height: 0,
-            writingMode: rootStyle.writingMode,
-            direction: rootStyle.direction,
-          ),
-          config: secCfg,
-          topInset: last.topInset,
-          bottomInset: last.bottomInset,
-          flow: FootnoteFlow(
-              anchors: const [],
-              topLevelIndexOf: (_) => null,
-              bodies: bodies,
-              policy: policy,
-              measureMarker: measureMarker),
-          inbound: carries,
-        );
-        for (final p in drained.pages) {
-          final owners = <BlockId>{};
-          for (final item in p.footnotes) {
-            owners.add(item.contentBlockId);
-            owners.addAll(_collectOwnerBlockIds([item.box]));
-          }
-          slices.add(_PageSlicePlan(
-            pageIndex: pageIndex,
-            sectionIndex: last.sectionIndex,
-            section: last.section,
-            blockOffset: cumulativeBlockOffset,
-            children: const [],
-            ownerBlockIds: owners,
-            rootStyle: rootStyle,
-            topInset: last.topInset,
-            bottomInset: last.bottomInset,
-            footnotes: p,
-          ));
-          pageIndex++;
-          cumulativeBlockOffset += secCfg.pageSize.height + secCfg.pageGap;
-        }
-      }
       return slices;
     }
 
@@ -593,7 +595,8 @@ class VirtualLayoutTree {
       // restart-per-page: the call markers' numbers depend on the pages
       // their anchors land on — re-render once with the resolved assignment.
       _footnotePageNumbers = hostPages;
-      _rebuildPlan(true);
+      _rebuildPlan(
+          renumbered: true, dirtyIds: {for (final a in anchors) a.blockId});
     }
   }
 
@@ -623,13 +626,13 @@ class VirtualLayoutTree {
 
     BlockBox? layoutSlot(BlockId? id) {
       if (id == null) return null;
-      final rendered = renderTemplateBody(
+      final rendered = renderCascadedTemplateBody(
         _state,
         id,
         config.registry,
         pageNumber: plan.pageIndex + 1,
         pageCount: totalPages,
-      ).root;
+      );
       return layoutTemplateRenderNode(
         root: rendered,
         shaper: config.shaper,
@@ -674,7 +677,7 @@ class VirtualLayoutTree {
           );
     if (footnoteSlot != null) footnoteSlot = bind(footnoteSlot) as BlockBox;
 
-    return createPageBox(
+    return physicalizeVerticalPage(createPageBox(
       key:
           '${plan.section.sectionId?.value ?? _state.rootId.value}-page-${plan.pageIndex}',
       inlineSize: secCfg.pageSize.width,
@@ -691,7 +694,7 @@ class VirtualLayoutTree {
       computedStyle: plan.rootStyle,
       effectiveTopInset: plan.topInset,
       effectiveBottomInset: plan.bottomInset,
-    );
+    ));
   }
 
   /// Natural block size of the template body [id] laid out at [inlineSize]
@@ -699,9 +702,8 @@ class VirtualLayoutTree {
   double _slotHeight(BlockId? id, double inlineSize) {
     if (id == null) return 0;
     final config = driver.config;
-    final rendered = renderTemplateBody(_state, id, config.registry,
-            pageNumber: 1, pageCount: 1)
-        .root;
+    final rendered = renderCascadedTemplateBody(_state, id, config.registry,
+        pageNumber: 1, pageCount: 1);
     return layoutTemplateRenderNode(
       root: rendered,
       shaper: config.shaper,

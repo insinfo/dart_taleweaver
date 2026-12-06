@@ -352,6 +352,13 @@ class _DiffPositionMapping implements PositionMapping {
   /// Blocks split with the upstream shape (the NEW block is the head before
   /// the cut; the block keeps its id and the tail).
   final Map<BlockId, ({BlockId headId, int splitAt})> _headSplits;
+
+  /// Blocks merged away (`joinWithNext`: ¶L deleted, the FOLLOWING block R
+  /// survives holding L's kept prefix first): a position in L at offset `o`
+  /// maps to `(R, o)` while `o <= keep`, else to `(R, keep)` (deleted). A
+  /// block wholly inside a cross-block delete has `keep` = its run's seam and
+  /// `whole` set.
+  final Map<BlockId, ({BlockId targetId, int keep, bool whole})> _merges;
   final Set<BlockId> _restructured;
   final Set<BlockId> _unknown;
 
@@ -361,12 +368,14 @@ class _DiffPositionMapping implements PositionMapping {
     required Map<BlockId, ({BlockId targetId, int baseOffset, int splitAt})>
         splits,
     Map<BlockId, ({BlockId headId, int splitAt})> headSplits = const {},
+    Map<BlockId, ({BlockId targetId, int keep, bool whole})> merges = const {},
     required Set<BlockId> restructured,
     required Set<BlockId> unknown,
   })  : _dirty = dirty,
         _hunksByBlock = hunksByBlock,
         _splits = splits,
         _headSplits = headSplits,
+        _merges = merges,
         _restructured = restructured,
         _unknown = unknown;
 
@@ -375,6 +384,7 @@ class _DiffPositionMapping implements PositionMapping {
       _hunksByBlock.values.every((h) => h.isEmpty) &&
       _splits.isEmpty &&
       _headSplits.isEmpty &&
+      _merges.isEmpty &&
       _restructured.isEmpty &&
       _unknown.isEmpty;
 
@@ -407,6 +417,17 @@ class _DiffPositionMapping implements PositionMapping {
           offset: position.offset - headSplit.splitAt,
         ),
         deleted: false,
+      );
+    }
+    final merge = _merges[position.blockId];
+    if (merge != null) {
+      final kept = !merge.whole && position.offset <= merge.keep;
+      return MappedPosition(
+        position: Position(
+          blockId: merge.targetId,
+          offset: kept ? position.offset : merge.keep,
+        ),
+        deleted: !kept,
       );
     }
     final split = _splits[position.blockId];
@@ -469,7 +490,8 @@ class _DiffPositionMapping implements PositionMapping {
       _restructured.contains(id) ||
       _unknown.contains(id) ||
       _splits.containsKey(id) ||
-      _headSplits.containsKey(id);
+      _headSplits.containsKey(id) ||
+      _merges.values.any((m) => m.targetId == id);
 }
 
 /// Build a [PositionMapping] across `prev → next` for the given [dirtyIds].
@@ -488,6 +510,7 @@ PositionMapping createPositionMapping(
   final hunksByBlock = <BlockId, List<_EditHunk>>{};
   final splits = <BlockId, ({BlockId targetId, int baseOffset, int splitAt})>{};
   final headSplits = <BlockId, ({BlockId headId, int splitAt})>{};
+  final merges = <BlockId, ({BlockId targetId, int keep, bool whole})>{};
   final restructured = <BlockId>{};
   final unknown = <BlockId>{};
 
@@ -501,8 +524,10 @@ PositionMapping createPositionMapping(
       continue;
     }
     if (newBlock == null) {
-      // Block was deleted.
+      // Block was deleted — or merged away into the block after it.
       restructured.add(id);
+      final merge = _mergeOf(prev, next, dirtyIds, oldBlock);
+      if (merge != null) merges[id] = merge;
       continue;
     }
     if (oldBlock.inlineContent == null || newBlock.inlineContent == null) {
@@ -558,10 +583,70 @@ PositionMapping createPositionMapping(
     hunksByBlock: hunksByBlock,
     splits: splits,
     headSplits: headSplits,
+    merges: merges,
     restructured: restructured,
     unknown: unknown,
   );
   return mapping.identity ? identityMapping : mapping;
+}
+
+/// The merge shape of a deleted text block [gone] (`joinWithNext` /
+/// cross-block `deleteRange`: ¶L and the crossed ¶s deleted, the FOLLOWING
+/// text block R survives holding `L[0, keep) ⊕ R[f..)`): R is the first block
+/// after [gone] in prev's sibling chain that survives, reached over blocks
+/// this transition deleted. Null when [gone] is not a text block, no dirty
+/// text block survives after the run, or R's new text is not that shape (R
+/// unchanged: a plain removal).
+({BlockId targetId, int keep, bool whole})? _mergeOf(
+  Document prev,
+  Document next,
+  Set<BlockId> dirtyIds,
+  Block gone,
+) {
+  if (gone.inlineContent == null) return null;
+  bool deletedHere(BlockId id) =>
+      dirtyIds.contains(id) && resolveBlock(next, id) == null;
+
+  // The run's head: walk back over deleted siblings.
+  var head = gone;
+  for (var guard = 0; guard < 100000; guard++) {
+    final prevId = head.prevSiblingId;
+    if (prevId == null || !deletedHere(prevId)) break;
+    final b = peekBlock(prev, prevId);
+    if (b == null) break;
+    head = b;
+  }
+  if (head.inlineContent == null) return null;
+
+  // The survivor R: walk forward over deleted siblings.
+  Block? survivorOld;
+  var cur = gone.nextSiblingId;
+  for (var guard = 0; cur != null && guard < 100000; guard++) {
+    if (!deletedHere(cur)) {
+      survivorOld = peekBlock(prev, cur);
+      break;
+    }
+    cur = peekBlock(prev, cur)?.nextSiblingId;
+  }
+  if (survivorOld == null ||
+      survivorOld.inlineContent == null ||
+      !dirtyIds.contains(survivorOld.id)) {
+    return null;
+  }
+  final survivorNew = resolveBlock(next, survivorOld.id)?.block;
+  if (survivorNew == null || survivorNew.inlineContent == null) return null;
+
+  final oldHead = _unitString(head);
+  final oldR = _unitString(survivorOld);
+  final newR = _unitString(survivorNew);
+  if (newR == oldR) return null;
+  var keep = 0;
+  final maxKeep = math.min(oldHead.length, newR.length);
+  while (keep < maxKeep && oldHead.codeUnitAt(keep) == newR.codeUnitAt(keep)) {
+    keep++;
+  }
+  if (!oldR.endsWith(newR.substring(keep))) return null;
+  return (targetId: survivorOld.id, keep: keep, whole: head.id != gone.id);
 }
 
 /// Compose a sequence of [PositionMapping]s in order.

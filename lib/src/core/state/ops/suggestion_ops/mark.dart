@@ -172,8 +172,8 @@ bool applyMarkStepKeysInTx(
 
 /// Delete the author's own pending ¶s of [steps] for real
 /// ([deleteParagraphMark]) on top of [result], in REVERSE document order (a
-/// Dart removal merges the next paragraph into ¶'s owner, which keeps its id,
-/// so earlier ids stay valid). A spent insertion record no carrier names any
+/// removal merges ¶'s owner into the next paragraph, which survives, so only
+/// the owner's id goes and earlier ids stay valid). A spent insertion record no carrier names any
 /// more is dropped (as [markParagraphMarkDeletion]; upstream leaves it
 /// orphaned, which its reads skip).
 OperationResult applyMarkStepRemovals(

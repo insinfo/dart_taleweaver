@@ -424,4 +424,84 @@ void main() {
           32 + footnoteSeparatorHeight);
     });
   });
+
+  group('footnote continuation at full width (TS fullWidthCtx)', () {
+    /// The slot's body boxes (no markers) of [page].
+    List<BlockBox> slotBoxes(PageBox page) => [
+          for (final c in page.footnoteSlot?.children ?? const <LayoutBox>[])
+            if (c is BlockBox) c,
+        ];
+
+    /// Words of every text run under [box], in order.
+    List<String> words(LayoutBox box) => switch (box) {
+          TextRunBox(:final text) =>
+            text.split(' ').where((w) => w.isNotEmpty).toList(),
+          BlockBox(:final children) || LineBox(:final children) => [
+              for (final c in children) ...words(c)
+            ],
+          _ => const <String>[],
+        };
+
+    test(
+        'a continuation repeats no number, so it is laid out at the full slot '
+        'width (no 30px gutter)', () {
+      final pages = _driver(_doc(6, anchors: {
+        0: ['fn']
+      }, bodies: {
+        'fn': [for (var i = 0; i < 6; i++) 'n$i']
+      }));
+      final head = slotBoxes(pages[0]).single;
+      expect(head.x, footnoteBodyIndent);
+      expect(head.inlineSize, 320 - footnoteBodyIndent);
+      final tail = slotBoxes(pages[1]).single;
+      expect(tail.x, 0);
+      expect(tail.inlineSize, 320);
+      for (final para in tail.children.whereType<BlockBox>()) {
+        expect(para.inlineSize, 320);
+      }
+      expect(_markers(pages[1]), isEmpty);
+    });
+
+    test(
+        'a body split MID-paragraph keeps every word exactly once; the '
+        'following paragraphs re-wrap at the full width', () {
+      // 290px gutter width → 36 chars/line; 320px → 40 chars/line.
+      final long = List.generate(40, (i) => 'w${i.toString().padLeft(2, '0')}');
+      final tailText = List.generate(9, (i) => 't$i').join(' ');
+      final s = _doc(1, anchors: {
+        0: ['fn']
+      }, bodies: {
+        'fn': [long.join(' '), '$tailText $tailText'],
+      });
+      for (final pages in [
+        _driver(s),
+        VirtualLayoutTree(state: s, driver: driverFor(_cfg)).allPages(),
+      ]) {
+        expect(pages.length, greaterThan(1));
+        final all = [
+          for (final p in pages)
+            for (final b in slotBoxes(p)) ...words(b),
+        ];
+        expect(all, [...long, ...'$tailText $tailText'.split(' ')]);
+        for (final p in pages.skip(1)) {
+          for (final b in slotBoxes(p)) {
+            expect(b.x, 0);
+            expect(b.inlineSize, 320);
+          }
+        }
+        // The second paragraph lives wholly in a continuation and is wrapped
+        // at 320px: 18 × 2-char words ("tN ") → 53 chars over two lines
+        // (40 + 13) instead of the gutter width's 36 + 17.
+        final second = [
+          for (final p in pages.skip(1))
+            for (final b in slotBoxes(p))
+              for (final para in b.children.whereType<BlockBox>())
+                if (para.ownerBlockId?.value == 'fn-p1') para,
+        ].single;
+        expect(second.inlineSize, 320);
+        final firstLine = second.children.whereType<LineBox>().first;
+        expect(words(firstLine).join(' ').length, greaterThan(36));
+      }
+    });
+  });
 }

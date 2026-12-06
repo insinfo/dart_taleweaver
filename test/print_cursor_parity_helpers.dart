@@ -11,6 +11,7 @@ import 'package:taleweaver/src/core/layout/text_shaper.dart';
 import 'package:taleweaver/src/core/print/layout/layout_driver.dart';
 import 'package:taleweaver/src/core/print/layout/page_box.dart';
 import 'package:taleweaver/src/core/print/layout/page_config.dart';
+import 'package:taleweaver/src/core/print/layout/physicalize_vertical.dart';
 import 'package:taleweaver/src/core/print/layout/virtual_layout_tree.dart';
 import 'package:taleweaver/src/core/state/attrs.dart';
 import 'package:taleweaver/src/core/state/block.dart';
@@ -145,6 +146,10 @@ LayoutDriver driverFor(PrintLayoutConfig config, {TextShaper? shaper}) =>
 
 /// TS `positionTreeForTest(layoutTree(root, W[, pageConfig]))`: without
 /// [config] one unbounded zero-margin page of width [inlineSize].
+///
+/// The pages go through [physicalizeVerticalPages] (TS `paginate.ts` /
+/// `materializePage` run `physicalizeVertical` on every page): a no-op for
+/// horizontal-tb documents, and idempotent should the driver apply it too.
 List<PageBox> layoutPages(State state,
     {double inlineSize = 800, PrintLayoutConfig? config, TextShaper? shaper}) {
   final cfg = config ??
@@ -152,7 +157,7 @@ List<PageBox> layoutPages(State state,
           pageSize: PrintPageSize(inlineSize, 100000),
           margins: const PrintPageMargins(top: 0, right: 0, bottom: 0, left: 0),
           pageGap: 0);
-  return driverFor(cfg, shaper: shaper).layout(state);
+  return physicalizeVerticalPages(driverFor(cfg, shaper: shaper).layout(state));
 }
 
 /// TS `new VirtualLayoutTree(...)` over the same driver.

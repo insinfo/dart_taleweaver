@@ -2,11 +2,13 @@ library;
 
 import 'dart:async';
 import 'dart:js_interop';
+import 'dart:math' as math;
 
 import 'package:web/web.dart' as web;
 
 import '../state/block_position.dart';
 import '../styles/computed_style.dart';
+import '../styles/physical_sides.dart';
 import '../styles/style.dart';
 import '../styles/tab_stops.dart';
 import '../styles/writing_mode.dart';
@@ -165,11 +167,14 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
     // TS no longer paints a footnote separator rule (the slot just reserves
     // the gap); a host may opt back in by passing [footnoteSeparatorColor].
     if (page.footnoteSlot != null && footnoteSeparatorColor != null) {
+      final slot = page.footnoteSlot!;
       _paintFootnoteSeparator(
         context,
-        page.x + page.footnoteSlot!.x,
-        page.y + page.footnoteSlot!.y,
-        page.footnoteSlot!.width,
+        page.x + slot.x,
+        page.y + slot.y,
+        slot.width,
+        slot.height,
+        slot.writingMode,
         footnoteSeparatorColor,
       );
     }
@@ -183,7 +188,14 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
       if (caret != null) {
         context.save();
         context.fillStyle = caretColor.toJS;
-        context.fillRect(caret.x, caret.y, 1, caret.height);
+        if (_isVertical(page.writingMode)) {
+          // Vertical caret contract (TS `PixelPosition`): `x` is the INLINE
+          // coordinate (physical Y), `y` the line's block start (physical X)
+          // and `height` its block extent — a horizontal bar across the line.
+          context.fillRect(caret.y, caret.x, caret.height, 1);
+        } else {
+          context.fillRect(caret.x, caret.y, 1, caret.height);
+        }
         context.restore();
       }
     }
@@ -271,7 +283,8 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
     context.fillRect(x, y, box.width, box.height);
   }
   if (style is ComputedStyle && box is! TextRunBox && box is! LineBox) {
-    _paintBorders(context, x, y, box.width, box.height, style);
+    _paintBorders(context, x, y, box.width, box.height, style,
+        resolveLogicalSides(_BoxSideContext(box.writingMode, box.direction)));
   }
   if (box is MarkerBox) {
     // TS marker arm: a generated glyph (footnote body number, list marker)
@@ -282,7 +295,9 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
       context.fillStyle = style.color.toJS;
       context.font = buildCssFontStringFromComputed(style);
     }
-    context.fillText(box.text, x, y + box.height);
+    _inInlineFrame(context, box, x, y, (ix, iy, inline, block) {
+      context.fillText(box.text, ix, iy + block);
+    });
     return;
   }
   if (box is TextRunBox) {
@@ -291,22 +306,24 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
       // Same CSS font shorthand the shaper measured with (weight, style).
       context.font = buildCssFontStringFromComputed(style);
     }
-    if (box.tabLeader != null && box.tabLeader != LeaderStyle.none) {
-      _paintTabLeader(context, x, y, box.width, box.height, box.tabLeader!,
-          style is ComputedStyle ? style.color : '#000000');
-      return;
-    }
-    context.fillText(box.text, x, y + box.height);
-    if (style is ComputedStyle) {
-      if (style.underline) {
-        context.fillStyle = style.color.toJS;
-        context.fillRect(x, y + box.height - 1, box.width, 1);
+    _inInlineFrame(context, box, x, y, (ix, iy, inline, block) {
+      if (box.tabLeader != null && box.tabLeader != LeaderStyle.none) {
+        _paintTabLeader(context, ix, iy, inline, block, box.tabLeader!,
+            style is ComputedStyle ? style.color : '#000000');
+        return;
       }
-      if (style.lineThrough) {
-        context.fillStyle = style.color.toJS;
-        context.fillRect(x, y + box.height * 0.5, box.width, 1);
+      context.fillText(box.text, ix, iy + block);
+      if (style is ComputedStyle) {
+        if (style.underline) {
+          context.fillStyle = style.color.toJS;
+          context.fillRect(ix, iy + block - 1, inline, 1);
+        }
+        if (style.lineThrough) {
+          context.fillStyle = style.color.toJS;
+          context.fillRect(ix, iy + block * 0.5, inline, 1);
+        }
       }
-    }
+    });
     return;
   }
   if (box is MultiColumnBox) {
@@ -366,16 +383,57 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
         context.fillStyle = style.color.toJS;
         context.font = buildCssFontStringFromComputed(style);
       }
-      context.fillText(
-          '-',
-          x +
-              box.width -
-              (style is ComputedStyle
-                  ? (style.fontSize is num ? (style.fontSize as num) * .5 : 8)
-                  : 8),
-          y + box.height);
+      final hyphenAdvance = style is ComputedStyle
+          ? (style.fontSize is num ? (style.fontSize as num) * .5 : 8)
+          : 8;
+      _inInlineFrame(context, box, x, y, (ix, iy, inline, block) {
+        context.fillText('-', ix + inline - hyphenAdvance, iy + block);
+      });
     }
   }
+}
+
+bool _isVertical(WritingMode mode) =>
+    mode == WritingMode.verticalRl || mode == WritingMode.verticalLr;
+
+/// Run [paint] in [box]'s INLINE-axis frame, handing it the frame origin and
+/// the box's `(inline, block)` extents.
+///
+/// horizontal-tb: the physical frame itself (`inline = width`,
+/// `block = height`). Vertical modes: the canvas is rotated 90° clockwise
+/// about the box's physical top-right corner, so the local +x axis runs
+/// down physical Y (the inline axis, glyph advance) and the local block
+/// axis runs from the line-over (physical right) edge toward physical left
+/// — CSS `text-orientation: mixed` sideways glyphs, identical in
+/// `vertical-rl` and `vertical-lr`. Painters written for horizontal runs
+/// (baseline, underline, strike, leaders, hyphen) therefore work unchanged.
+void _inInlineFrame(
+    web.CanvasRenderingContext2D context,
+    LayoutBox box,
+    double x,
+    double y,
+    void Function(double ix, double iy, double inline, double block) paint) {
+  if (!_isVertical(box.writingMode)) {
+    paint(x, y, box.width, box.height);
+    return;
+  }
+  context.save();
+  try {
+    context.translate(x + box.width, y);
+    context.rotate(math.pi / 2);
+    paint(0, 0, box.height, box.width);
+  } finally {
+    context.restore();
+  }
+}
+
+/// Writing mode / direction of a box as a [LogicalSideContext].
+class _BoxSideContext implements LogicalSideContext {
+  @override
+  final WritingMode writingMode;
+  @override
+  final Direction direction;
+  const _BoxSideContext(this.writingMode, this.direction);
 }
 
 /// Return body children plus a named slot when a caller supplied the modern
@@ -392,30 +450,36 @@ List<LayoutBox> _pageChildren(PageBox page) {
   return result;
 }
 
+/// Paint the four logical borders of a box on the physical sides [sides]
+/// resolves them to (TS `physicalBorderSides`: block-start is the top in
+/// horizontal-tb, the right edge in `vertical-rl`, the left in
+/// `vertical-lr`; inline-start follows `direction`).
 void _paintBorders(web.CanvasRenderingContext2D context, double x, double y,
-    double width, double height, ComputedStyle style) {
-  if (style.borderBlockStartStyle != BorderStyle.none &&
-      style.borderBlockStartWidth > 0) {
-    context.fillStyle = style.borderBlockStartColor.toJS;
-    context.fillRect(x, y, width, style.borderBlockStartWidth);
+    double width, double height, ComputedStyle style, LogicalSideMap sides) {
+  void paintSide(PhysicalSide side, BorderStyle borderStyle, double thickness,
+      String color) {
+    if (borderStyle == BorderStyle.none || thickness <= 0) return;
+    context.fillStyle = color.toJS;
+    switch (side) {
+      case PhysicalSide.top:
+        context.fillRect(x, y, width, thickness);
+      case PhysicalSide.bottom:
+        context.fillRect(x, y + height - thickness, width, thickness);
+      case PhysicalSide.left:
+        context.fillRect(x, y, thickness, height);
+      case PhysicalSide.right:
+        context.fillRect(x + width - thickness, y, thickness, height);
+    }
   }
-  if (style.borderBlockEndStyle != BorderStyle.none &&
-      style.borderBlockEndWidth > 0) {
-    context.fillStyle = style.borderBlockEndColor.toJS;
-    context.fillRect(x, y + height - style.borderBlockEndWidth, width,
-        style.borderBlockEndWidth);
-  }
-  if (style.borderInlineStartStyle != BorderStyle.none &&
-      style.borderInlineStartWidth > 0) {
-    context.fillStyle = style.borderInlineStartColor.toJS;
-    context.fillRect(x, y, style.borderInlineStartWidth, height);
-  }
-  if (style.borderInlineEndStyle != BorderStyle.none &&
-      style.borderInlineEndWidth > 0) {
-    context.fillStyle = style.borderInlineEndColor.toJS;
-    context.fillRect(x + width - style.borderInlineEndWidth, y,
-        style.borderInlineEndWidth, height);
-  }
+
+  paintSide(sides.blockStart, style.borderBlockStartStyle,
+      style.borderBlockStartWidth, style.borderBlockStartColor);
+  paintSide(sides.blockEnd, style.borderBlockEndStyle,
+      style.borderBlockEndWidth, style.borderBlockEndColor);
+  paintSide(sides.inlineStart, style.borderInlineStartStyle,
+      style.borderInlineStartWidth, style.borderInlineStartColor);
+  paintSide(sides.inlineEnd, style.borderInlineEndStyle,
+      style.borderInlineEndWidth, style.borderInlineEndColor);
 }
 
 void _paintTabLeader(web.CanvasRenderingContext2D context, double x, double y,
@@ -444,14 +508,31 @@ void _paintTabLeader(web.CanvasRenderingContext2D context, double x, double y,
   }
 }
 
-void _paintFootnoteSeparator(web.CanvasRenderingContext2D context, double x,
-    double y, double slotWidth, String color) {
-  if (slotWidth <= 0) return;
+/// A short rule just before the footnote slot's block-start edge, spanning
+/// 35% of its inline extent: above the slot in horizontal-tb, right of it in
+/// `vertical-rl`, left of it in `vertical-lr`.
+void _paintFootnoteSeparator(
+    web.CanvasRenderingContext2D context,
+    double x,
+    double y,
+    double slotWidth,
+    double slotHeight,
+    WritingMode writingMode,
+    String color) {
+  final inlineExtent = _isVertical(writingMode) ? slotHeight : slotWidth;
+  if (inlineExtent <= 0) return;
   context.save();
   try {
     context.fillStyle = color.toJS;
-    final ruleWidth = slotWidth * 0.35;
-    context.fillRect(x, y - 4, ruleWidth, 1);
+    final ruleLength = inlineExtent * 0.35;
+    switch (writingMode) {
+      case WritingMode.horizontalTb:
+        context.fillRect(x, y - 4, ruleLength, 1);
+      case WritingMode.verticalRl:
+        context.fillRect(x + slotWidth + 3, y, 1, ruleLength);
+      case WritingMode.verticalLr:
+        context.fillRect(x - 4, y, 1, ruleLength);
+    }
   } finally {
     context.restore();
   }

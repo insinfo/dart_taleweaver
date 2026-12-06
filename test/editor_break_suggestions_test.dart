@@ -13,9 +13,10 @@
 //
 // A split follows upstream: the NEW block is the head (ended by the new,
 // keyed ¶) and the original block keeps its id, its own ¶ and the tail (the
-// caret's block). Dart model differences: a Dart merge keeps the LEFT block's
-// id (upstream keeps the right one); a Dart section break never splits a
-// paragraph, so rejecting a suggested break only merges the sections back.
+// caret's block). A merge follows upstream too: ¶L goes and the paragraph
+// after it (R) survives with its id, ¶ and keys. Dart model difference: a
+// Dart section break never splits a paragraph, so rejecting a suggested break
+// only merges the sections back.
 library;
 
 import 'package:test/test.dart';
@@ -264,12 +265,13 @@ void main() {
       final rid = getSuggestions(r.state).single.id.value;
       r = reduceEditor(r, RejectSuggestionAction(rid));
       expect(_read(r.state), ['abcXdef']);
-      // A Dart merge keeps the LEFT block (the head).
-      expect(getBlock(r.state, q), isNull);
-      expect(_keys(r.state, head), isNull);
+      // TS merge convention: ¶head goes; the paragraph after it (q, the
+      // tail) survives holding the head's content first.
+      expect(getBlock(r.state, head), isNull);
+      expect(_keys(r.state, q), isNull);
       expect(getSuggestions(r.state), isEmpty);
-      // The caret was in the merged-away tail: rebased onto the seam.
-      expect(r.selection.focus, Position(blockId: head, offset: 4));
+      // The caret (after "X" in q) is rebased past the merged-in head.
+      expect(r.selection.focus, Position(blockId: q, offset: 4));
     });
 
     test('ACCEPT_ALL / REJECT_ALL and group resolution of a struck split', () {
@@ -386,7 +388,10 @@ void main() {
       e = _at(e, ids[1], 0);
       e = reduceEditor(e, const DeleteBackwardAction(), _direct);
       expect(_read(e.state), ['abcdef']);
-      expect(e.selection.focus, Position(blockId: ids[0], offset: 3));
+      // Survivor R: the second paragraph holds the joined text; the caret
+      // sits at the seam there.
+      expect(getBlock(e.state, ids[0]), isNull);
+      expect(e.selection.focus, Position(blockId: ids[1], offset: 3));
       expect(getSuggestions(e.state), isEmpty);
     });
 
@@ -409,6 +414,9 @@ void main() {
       e = _at(e, ids[0], 3);
       e = reduceEditor(e, const DeleteForwardAction(), _direct);
       expect(_read(e.state), ['abcdef']);
+      // Survivor R (the second paragraph); the caret stays at the seam.
+      expect(getBlock(e.state, ids[0]), isNull);
+      expect(e.selection.focus, Position(blockId: ids[1], offset: 3));
       expect(getSuggestions(e.state), isEmpty);
     });
 
@@ -426,9 +434,10 @@ void main() {
 
       final accepted = reduceEditor(e, AcceptSuggestionAction(join.id.value));
       expect(_read(accepted.state), ['abcdef']);
-      expect(getBlock(accepted.state, ids[1]), isNull);
+      // ¶ids[0] goes: the second paragraph survives with the joined text.
+      expect(getBlock(accepted.state, ids[0]), isNull);
       expect(_kinds(accepted.state), ['deletion']); // the struck "d" stays
-      expect(accepted.selection.focus, Position(blockId: ids[0], offset: 5));
+      expect(accepted.selection.focus, Position(blockId: ids[1], offset: 5));
 
       var r = _paras(['abc', 'def']);
       final rids = _leaves(r.state);
@@ -454,11 +463,11 @@ void main() {
       final head = getBlock(e.state, p)!.prevSiblingId!;
       e = reduceEditor(e, const DeleteBackwardAction(), _suggesting());
       expect(_read(e.state), ['abcd']);
-      // A Dart merge keeps the LEFT block (the head).
-      expect(getBlock(e.state, p), isNull);
-      expect(_keys(e.state, head), isNull);
+      // ¶head goes: p (the paragraph after it) survives, its id restored.
+      expect(getBlock(e.state, head), isNull);
+      expect(_keys(e.state, p), isNull);
       expect(getSuggestions(e.state), isEmpty);
-      expect(e.selection.focus, Position(blockId: head, offset: 2));
+      expect(e.selection.focus, Position(blockId: p, offset: 2));
     });
 
     test(
@@ -575,7 +584,10 @@ void main() {
       expect(_read(accepted.state), ['AB']);
       expect(_sectionCount(accepted.state), 1);
       expect(getSuggestions(accepted.state), isEmpty);
-      expect(accepted.selection.focus, Position(blockId: s.a, offset: 1));
+      // The paragraphs join into the next section's first one (s.b); the
+      // caret there is rebased past the merged-in "A".
+      expect(getBlock(accepted.state, s.a), isNull);
+      expect(accepted.selection.focus, Position(blockId: s.b, offset: 1));
 
       final t = _twoSections();
       final again =
@@ -642,10 +654,14 @@ void main() {
         SuggestionMintInput(
             id: const SuggestionId('j'), author: 'alice', createdAt: 1),
       ).state;
-      final merged = mergeAdjacentBlocks(keyed, ids[0], ids[1]).state;
-      expect(_read(merged), ['abcd', 'ef']);
-      expect(_keys(merged, ids[0])?.deletionId, const SuggestionId('j'));
-      expect(endMarkOf(merged, ids[0])?.kind, BoundaryMarkKind.join);
+      final merged = mergeAdjacentBlocks(keyed, ids[0], ids[1]);
+      // The survivor is R (ids[1]): its own ¶ — and its keys — end the
+      // joined content; ¶ids[0] goes.
+      expect(merged.survivorId, ids[1]);
+      expect(_read(merged.state), ['abcd', 'ef']);
+      expect(getBlock(merged.state, ids[0]), isNull);
+      expect(_keys(merged.state, ids[1])?.deletionId, const SuggestionId('j'));
+      expect(endMarkOf(merged.state, ids[1])?.kind, BoundaryMarkKind.join);
     });
 
     test('a ¶ invariant I keeps: resolve drops the key and keeps the ¶', () {

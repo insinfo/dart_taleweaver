@@ -112,7 +112,13 @@ ReplaceRangePlan? planReplaceRange(
     );
   }
 
-  final cursorOffset = normalized.anchor.offset;
+  // The insert goes at the delete's seam: the span start, or (a cross-block
+  // text-to-text span, whose FOCUS survives) the end of the anchor's kept
+  // prefix inside the focus.
+  final cursorOffset =
+      deletePlan is CrossBlockDeletePlan && deletePlan.joinedAnchorId != null
+          ? deletePlan.joinedAnchorLength
+          : normalized.anchor.offset;
   final anchorBlockId = deletePlan is SameBlockDeletePlan
       ? deletePlan.blockId
       : (deletePlan as CrossBlockDeletePlan).anchorId;

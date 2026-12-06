@@ -2398,14 +2398,6 @@ void editorFlowsSuite() {
     return firstLeafBlock(doc, getBlock(doc, doc.rootId)!);
   }
 
-  const mergeIdConvention =
-      'Dart core divergence (merge survivor): a cross-block delete / '
-      'merge (state/ops/delete_range.dart, merge_blocks.dart) keeps the '
-      'LEFT (anchor) block id, whereas TS keeps the RIGHT (focus) block — '
-      'the paragraph whose ¶ survives — so after Backspace at the start of '
-      'the second paragraph `secondId` is gone. (The split side of this '
-      'convention — the tail keeps the id — is ported.)';
-
   String blockText(Editor editor, BlockId blockId) {
     final content = getBlock(editor.document, blockId)?.inlineContent;
     if (content == null) return '';
@@ -2487,7 +2479,7 @@ void editorFlowsSuite() {
       expect(blockText(ctx.editor, secondId), 'abcdef');
       expect(getBlock(ctx.editor.document, headId), isNull);
       expect(ctx.editor.selection.focus, pos(secondId, 3));
-    }, skip: mergeIdConvention);
+    });
   });
 
   group('editor-flows: editor flow: selection replacement with INSERT_TEXT',

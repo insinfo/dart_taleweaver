@@ -5,8 +5,11 @@ library;
 
 import 'dart:math' as math;
 
+import '../../styles/computed_style.dart';
+import '../../styles/style.dart';
 import '../../styles/writing_mode.dart';
 import 'layout_box.dart';
+import 'pagination.dart' show constrainPlacedLines;
 import 'section_column_config.dart';
 
 /// One column's slice of distributed content on a multi-column page.
@@ -126,10 +129,21 @@ LayoutBox _positionAtBlockOffset(LayoutBox box, double y) {
   return box;
 }
 
+ComputedStyle? _styleOf(LayoutBox box) {
+  final style = box.computedStyle;
+  return style is ComputedStyle ? style : null;
+}
+
+/// Split [box] at a child boundary so its head fits [availableHeight]. A
+/// paragraph (line boxes) honors orphans / widows / hyphen pairs (TS
+/// `fitLinesInIFC`); when no valid split exists it is not split, unless it
+/// is [firstInColumn] (the greedy split stands so the column makes
+/// progress).
 ({BlockBox head, BlockBox tail})? _splitBlockBox(
   BlockBox box,
-  double availableHeight,
-) {
+  double availableHeight, {
+  bool firstInColumn = false,
+}) {
   if (box.children.length <= 1 || availableHeight <= 0) return null;
 
   var splitAt = 0;
@@ -139,6 +153,24 @@ LayoutBox _positionAtBlockOffset(LayoutBox box, double y) {
     if (headHeight + child.blockSize > availableHeight) break;
     headHeight += child.blockSize;
     splitAt++;
+  }
+
+  if (splitAt > 0 &&
+      splitAt < box.children.length &&
+      box.children.first is LineBox) {
+    final style = _styleOf(box);
+    final kids = box.children;
+    final placed = constrainPlacedLines(splitAt, kids.length,
+        orphans: style?.orphans ?? 2,
+        widows: style?.widows ?? 2, endsWithHyphen: (i) {
+      final line = kids[i];
+      return line is LineBox && line.endsWithHyphen;
+    });
+    if (placed > 0) {
+      splitAt = placed;
+    } else if (!firstInColumn) {
+      return null;
+    }
   }
 
   if (splitAt == 0 || splitAt >= box.children.length) return null;
@@ -199,6 +231,12 @@ LayoutBox _positionAtBlockOffset(LayoutBox box, double y) {
 /// Distribute [boxes] sequentially across [columnCount] columns of height
 /// [columnHeight], returning each column's slice and any remaining [overflow]
 /// boxes that did not fit on this page.
+///
+/// Each column fits like a page (TS `fitColumnsOnPage` → `fitOnePage`):
+/// `break-before: page` / `break-after: page` force a column break,
+/// `break-inside: avoid` moves a box that would split to the next column
+/// (first in a column it splits anyway), and paragraphs honor orphans /
+/// widows / hyphen pairs.
 ColumnFitResult fitColumnsOnPage({
   required List<LayoutBox> boxes,
   required double columnHeight,
@@ -215,17 +253,23 @@ ColumnFitResult fitColumnsOnPage({
 
     while (queue.isNotEmpty) {
       final next = queue.first;
+      final style = _styleOf(next);
+      if (placed.isNotEmpty && style?.breakBefore == BreakBefore.page) break;
       if (consumed + next.blockSize <= columnHeight) {
         queue.removeAt(0);
         placed.add(_positionAtBlockOffset(next, consumed));
         consumed += next.blockSize;
+        if (style?.breakAfter == BreakAfter.page && queue.isNotEmpty) break;
         continue;
       }
 
       // Try splitting a multi-line BlockBox at child boundaries.
       final remaining = columnHeight - consumed;
-      if (next is BlockBox && remaining > 0) {
-        final split = _splitBlockBox(next, remaining);
+      final avoid =
+          style?.breakInside == BreakInside.avoid && placed.isNotEmpty;
+      if (next is BlockBox && remaining > 0 && !avoid) {
+        final split =
+            _splitBlockBox(next, remaining, firstInColumn: placed.isEmpty);
         if (split != null) {
           queue.removeAt(0);
           placed.add(_positionAtBlockOffset(split.head, consumed));
@@ -366,8 +410,6 @@ List<MultiColumnBox> distributeIntoMultiColumnPages({
   dynamic usedStyle,
 }) {
   final count = columnConfig.columnCount < 1 ? 1 : columnConfig.columnCount;
-  final gap = columnConfig.columnGap;
-  final trackWidth = computeTrackInlineSize(contentInlineSize, columnConfig);
 
   final pages = <MultiColumnBox>[];
   var remaining = List<LayoutBox>.of(boxes);
@@ -396,54 +438,16 @@ List<MultiColumnBox> distributeIntoMultiColumnPages({
       );
     }
 
-    final boxHeight = math.min(
-      pageContentHeight,
-      fit.maxColumnHeight > 0 ? fit.maxColumnHeight : 0.0,
-    );
-
-    final colBoxes = <BlockBox>[];
-    for (var k = 0; k < fit.columns.length; k++) {
-      final slice = fit.columns[k];
-      final colX = direction == Direction.rtl
-          ? (count - 1 - k) * (trackWidth + gap)
-          : k * (trackWidth + gap);
-      final colHeight =
-          slice.consumedBlockSize > 0 ? slice.consumedBlockSize : boxHeight;
-      colBoxes.add(BlockBox(
-        key: '$keyPrefix-p$pageIdx-col-$k',
-        inlineOffset: k * (trackWidth + gap),
-        blockOffset: 0,
-        inlineSize: trackWidth,
-        blockSize: colHeight,
-        x: colX,
-        y: 0,
-        width: trackWidth,
-        height: colHeight,
-        writingMode: writingMode,
-        direction: direction,
-        computedStyle: computedStyle,
-        usedStyle: usedStyle,
-        children: slice.children,
-      ));
-    }
-
-    pages.add(MultiColumnBox(
+    pages.add(buildMultiColumnPageBox(
+      fit: fit,
+      contentInlineSize: contentInlineSize,
+      pageContentHeight: pageContentHeight,
+      columnConfig: columnConfig,
       key: '$keyPrefix-p$pageIdx',
-      inlineOffset: 0,
-      blockOffset: 0,
-      inlineSize: contentInlineSize,
-      blockSize: boxHeight,
-      x: 0,
-      y: 0,
-      width: contentInlineSize,
-      height: boxHeight,
       writingMode: writingMode,
       direction: direction,
       computedStyle: computedStyle,
       usedStyle: usedStyle,
-      columns: List.unmodifiable(colBoxes),
-      columnGap: gap,
-      columnRule: columnConfig.columnRule,
     ));
 
     remaining = List<LayoutBox>.of(fit.overflow);
@@ -451,4 +455,74 @@ List<MultiColumnBox> distributeIntoMultiColumnPages({
   } while (remaining.isNotEmpty);
 
   return List.unmodifiable(pages);
+}
+
+/// The [MultiColumnBox] of one multi-column page from its column [fit]
+/// (TS `materializeMultiColumnBody`): column `k` sits at
+/// `k * (trackWidth + columnGap)` (mirrored in RTL), the box is as tall as
+/// its tallest column (at most [pageContentHeight]) and an empty column
+/// spans that height. Columns are keyed `<key>-col-<k>`.
+MultiColumnBox buildMultiColumnPageBox({
+  required ColumnFitResult fit,
+  required double contentInlineSize,
+  required double pageContentHeight,
+  required ColumnConfig columnConfig,
+  required String key,
+  WritingMode writingMode = WritingMode.horizontalTb,
+  Direction direction = Direction.ltr,
+  dynamic computedStyle,
+  dynamic usedStyle,
+}) {
+  final count = columnConfig.columnCount < 1 ? 1 : columnConfig.columnCount;
+  final gap = columnConfig.columnGap;
+  final trackWidth = computeTrackInlineSize(contentInlineSize, columnConfig);
+  final boxHeight = math.min(
+    pageContentHeight,
+    fit.maxColumnHeight > 0 ? fit.maxColumnHeight : 0.0,
+  );
+
+  final colBoxes = <BlockBox>[];
+  for (var k = 0; k < fit.columns.length; k++) {
+    final slice = fit.columns[k];
+    final colX = direction == Direction.rtl
+        ? (count - 1 - k) * (trackWidth + gap)
+        : k * (trackWidth + gap);
+    final colHeight =
+        slice.consumedBlockSize > 0 ? slice.consumedBlockSize : boxHeight;
+    colBoxes.add(BlockBox(
+      key: '$key-col-$k',
+      inlineOffset: k * (trackWidth + gap),
+      blockOffset: 0,
+      inlineSize: trackWidth,
+      blockSize: colHeight,
+      x: colX,
+      y: 0,
+      width: trackWidth,
+      height: colHeight,
+      writingMode: writingMode,
+      direction: direction,
+      computedStyle: computedStyle,
+      usedStyle: usedStyle,
+      children: slice.children,
+    ));
+  }
+
+  return MultiColumnBox(
+    key: key,
+    inlineOffset: 0,
+    blockOffset: 0,
+    inlineSize: contentInlineSize,
+    blockSize: boxHeight,
+    x: 0,
+    y: 0,
+    width: contentInlineSize,
+    height: boxHeight,
+    writingMode: writingMode,
+    direction: direction,
+    computedStyle: computedStyle,
+    usedStyle: usedStyle,
+    columns: List.unmodifiable(colBoxes),
+    columnGap: gap,
+    columnRule: columnConfig.columnRule,
+  );
 }

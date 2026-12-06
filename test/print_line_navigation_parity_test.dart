@@ -31,11 +31,6 @@ import 'package:test/test.dart';
 
 import 'print_cursor_parity_helpers.dart';
 
-const _noVerticalLayout =
-    'Dart layout does not physicalize vertical-rl/vertical-lr writing modes '
-    '(lines keep horizontal-tb geometry), so the vertical block-axis '
-    'navigation fixtures cannot be reproduced';
-
 Position pos(String id, int offset) =>
     Position(blockId: bid(id), offset: offset);
 
@@ -228,49 +223,173 @@ void _lineNavigation() {
     });
   });
 
+  _verticalLineNavigation();
+}
+
+// ---------------------------------------------------------------------------
+// line-navigation.test.ts › P3.6 — vertical-mode line navigation (ArrowUp/Down
+// on the BLOCK axis, goal coord preserved on the INLINE axis)
+// ---------------------------------------------------------------------------
+//
+// "aa bb cc" on a 20px-inline page (PrintPageSize width = inline size,
+// height = block size), page block-size 1000:
+//   vertical-rl: line0 absX=984, line1 absX=968, line2 absX=952 (absY=0 each).
+//   vertical-lr: line0 absX=0,  line1 absX=16,  line2 absX=32  (absY=0 each).
+
+const _vPageConfig = PrintLayoutConfig(
+  pageSize: PrintPageSize(20, 1000),
+  margins: PrintPageMargins(top: 0, bottom: 0, left: 0, right: 0),
+  pageGap: 20,
+);
+
+State _vDoc(String wm) => buildDoc([
+      B('doc', 'document', attrs: {'writingMode': wm}),
+      B('p', 'paragraph',
+          parent: 'doc', attrs: {'writingMode': wm}, inline: txt('aa bb cc')),
+    ]);
+
+List<AbsoluteLineBox> _vLines(List<PageBox> layout) =>
+    getPagesLineIndex(layout).linesOf(bid('p'));
+
+void _verticalLineNavigation() {
   group('line-navigation.test.ts › P3.6 vertical line-navigation — vertical-rl',
       () {
-    test('layout sanity: three lines, descending physical X, absY=0', () {},
-        skip: _noVerticalLayout);
-    test('ArrowDown preserves the inline column (line0 → line1 → line2)', () {},
-        skip: _noVerticalLayout);
-    test('ArrowUp preserves the inline column (line2 → line1 → line0)', () {},
-        skip: _noVerticalLayout);
+    final document = _vDoc('vertical-rl');
+    final layout = layoutPages(document, config: _vPageConfig);
+    final lines = _vLines(layout);
+
+    test('layout sanity: three lines, descending physical X, absY=0', () {
+      expect(lines.length, 3);
+      expect(lines[0].absoluteX, greaterThan(lines[1].absoluteX));
+      expect(lines[1].absoluteX, greaterThan(lines[2].absoluteX));
+      expect(lines[0].absoluteY, 0);
+    });
+
+    test('ArrowDown preserves the inline column (line0 → line1 → line2)', () {
+      final step1 = down(document, pos('p', 1), layout)!;
+      expect(step1.position.blockId, bid('p'));
+      expect(step1.position.offset, 4);
+      expect(step1.targetX, 8);
+      final step2 =
+          down(document, step1.position, layout, targetX: step1.targetX)!;
+      expect(step2.position.blockId, bid('p'));
+      expect(step2.position.offset, 7);
+      expect(step2.targetX, 8);
+    });
+
+    test('ArrowUp preserves the inline column (line2 → line1 → line0)', () {
+      final step1 = up(document, pos('p', 7), layout)!;
+      expect(step1.position.offset, 4);
+      expect(step1.targetX, 8);
+      final step2 =
+          up(document, step1.position, layout, targetX: step1.targetX)!;
+      expect(step2.position.offset, 1);
+      expect(step2.targetX, 8);
+    });
   });
 
   group('line-navigation.test.ts › P3.6 vertical line-navigation — vertical-lr',
       () {
-    test('layout sanity: three lines, ascending physical X, absY=0', () {},
-        skip: _noVerticalLayout);
+    final document = _vDoc('vertical-lr');
+    final layout = layoutPages(document, config: _vPageConfig);
+    final lines = _vLines(layout);
+
+    test('layout sanity: three lines, ascending physical X, absY=0', () {
+      expect(lines.length, 3);
+      expect(lines[0].absoluteX, lessThan(lines[1].absoluteX));
+      expect(lines[1].absoluteX, lessThan(lines[2].absoluteX));
+      expect(lines[0].absoluteY, 0);
+    });
+
     test(
         'ArrowDown preserves the inline column (block axis ascending physical-X)',
-        () {},
-        skip: _noVerticalLayout);
-    test('ArrowUp preserves the inline column', () {}, skip: _noVerticalLayout);
+        () {
+      final step1 = down(document, pos('p', 1), layout)!;
+      expect(step1.position.offset, 4);
+      expect(step1.targetX, 8);
+      final step2 =
+          down(document, step1.position, layout, targetX: step1.targetX)!;
+      expect(step2.position.offset, 7);
+    });
+
+    test('ArrowUp preserves the inline column', () {
+      final step1 = up(document, pos('p', 7), layout)!;
+      expect(step1.position.offset, 4);
+      final step2 =
+          up(document, step1.position, layout, targetX: step1.targetX)!;
+      expect(step2.position.offset, 1);
+    });
   });
 
   group(
       'line-navigation.test.ts › P3.6 vertical line-navigation — goal-coord memory across a short line',
       () {
+    State goalDocument(String wm) => buildDoc([
+          B('doc', 'document', attrs: {'writingMode': wm}),
+          B('p1', 'paragraph',
+              parent: 'doc', attrs: {'writingMode': wm}, inline: txt('aaaa')),
+          B('p2', 'paragraph',
+              parent: 'doc', attrs: {'writingMode': wm}, inline: txt('b')),
+          B('p3', 'paragraph',
+              parent: 'doc', attrs: {'writingMode': wm}, inline: txt('cccc')),
+        ]);
+    const goalConfig = PrintLayoutConfig(
+      pageSize: PrintPageSize(100, 1000),
+      margins: PrintPageMargins(top: 0, bottom: 0, left: 0, right: 0),
+      pageGap: 20,
+    );
+
     test(
         'vertical-rl: column C is restored on the second long line after clamping to the short line',
-        () {},
-        skip: _noVerticalLayout);
+        () {
+      final document = goalDocument('vertical-rl');
+      final layout = layoutPages(document, config: goalConfig);
+      final step1 = down(document, pos('p1', 3), layout)!;
+      expect(step1.position.blockId, bid('p2'));
+      expect(step1.position.offset, 1);
+      expect(step1.targetX, 24);
+      final step2 =
+          down(document, step1.position, layout, targetX: step1.targetX)!;
+      expect(step2.position.blockId, bid('p3'));
+      expect(step2.position.offset, 3);
+      expect(step2.targetX, 24);
+    });
+
     test(
         'vertical-lr: column C is restored symmetrically (ArrowUp through the short line)',
-        () {},
-        skip: _noVerticalLayout);
+        () {
+      final document = goalDocument('vertical-lr');
+      final layout = layoutPages(document, config: goalConfig);
+      final step1 = up(document, pos('p3', 3), layout)!;
+      expect(step1.position.blockId, bid('p2'));
+      expect(step1.position.offset, 1);
+      expect(step1.targetX, 24);
+      final step2 =
+          up(document, step1.position, layout, targetX: step1.targetX)!;
+      expect(step2.position.blockId, bid('p1'));
+      expect(step2.position.offset, 3);
+    });
   });
 
   group(
       'line-navigation.test.ts › P3.6 vertical line-navigation — document edges',
       () {
-    test(
-        'vertical-rl: ArrowUp at the top line returns start-of-document', () {},
-        skip: _noVerticalLayout);
+    test('vertical-rl: ArrowUp at the top line returns start-of-document', () {
+      final document = _vDoc('vertical-rl');
+      final layout = layoutPages(document, config: _vPageConfig);
+      final r = up(document, pos('p', 1), layout)!;
+      expect(r.position.blockId, bid('p'));
+      expect(r.position.offset, 0);
+    });
+
     test('vertical-lr: ArrowDown at the bottom line returns end-of-document',
-        () {},
-        skip: _noVerticalLayout);
+        () {
+      final document = _vDoc('vertical-lr');
+      final layout = layoutPages(document, config: _vPageConfig);
+      final r = down(document, pos('p', 7), layout)!;
+      expect(r.position.blockId, bid('p'));
+      expect(r.position.offset, 8);
+    });
   });
 }
 

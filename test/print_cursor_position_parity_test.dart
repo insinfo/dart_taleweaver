@@ -740,10 +740,6 @@ void main() {
   });
 
   // ─────────────────────── vertical-cursor-position.test.ts ────────────────
-  const verticalSkip =
-      'Dart IFC/LayoutDriver does not physicalize vertical writing modes '
-      '(lines stack along physical Y with horizontal run geometry); '
-      'layout-side gap';
   State verticalDoc(String wm, String text) => buildDoc([
         B('doc', 'document', attrs: {'writingMode': wm}),
         B('p', 'paragraph',
@@ -770,7 +766,7 @@ void main() {
       expect(lines[0].absoluteX, greaterThan(lines[1].absoluteX));
       expect(lines[1].absoluteX, greaterThan(lines[2].absoluteX));
       expect(lines[0].absoluteY, 0);
-    }, skip: verticalSkip);
+    });
 
     test(
         'offset 1 (mid first word): x=inline coord (physical Y), y/lineY=block coord (physical X)',
@@ -781,13 +777,13 @@ void main() {
       expect(r.lineY, lines[0].absoluteX);
       expect(r.height, 16);
       expect(r.lineHeight, 16);
-    }, skip: verticalSkip);
+    });
 
     test("offset 0 (start): x=0 (inline start), y=first line's physical x", () {
       final r = px(s, l, 'p', 0)!;
       expect(r.x, 0);
       expect(r.y, lines[0].absoluteX);
-    }, skip: verticalSkip);
+    });
 
     test(
         "offset 3 (soft-wrap to line 1): x back to inline start, y=line 1's physical x",
@@ -795,7 +791,7 @@ void main() {
       final r = px(s, l, 'p', 3)!;
       expect(r.x, 0);
       expect(r.y, lines[1].absoluteX);
-    }, skip: verticalSkip);
+    });
   });
 
   group(
@@ -816,7 +812,7 @@ void main() {
       expect(lines.length, 3);
       expect(lines[0].absoluteX, lessThan(lines[1].absoluteX));
       expect(lines[1].absoluteX, lessThan(lines[2].absoluteX));
-    }, skip: verticalSkip);
+    });
 
     test(
         'offset 1: x=inline coord (physical Y), y/lineY=block coord (physical X), height=blockSize',
@@ -827,14 +823,14 @@ void main() {
       expect(r.lineY, lines[0].absoluteX);
       expect(r.height, 16);
       expect(r.lineHeight, 16);
-    }, skip: verticalSkip);
+    });
 
     test("offset 4 (mid second word on line 1): x=8, y=line 1's physical x",
         () {
       final r = px(s, l, 'p', 4)!;
       expect(r.x, 8);
       expect(r.y, lines[1].absoluteX);
-    }, skip: verticalSkip);
+    });
   });
 
   group(
@@ -919,7 +915,7 @@ void main() {
         expect(xAt(2), 32);
         expect(xAt(3), 24);
         expect(xAt(4), 16);
-      }, skip: verticalSkip);
+      });
     }
   });
 
@@ -937,7 +933,7 @@ void main() {
       expect(r.x, greaterThanOrEqualTo(lines[0].absoluteY));
       expect(r.x,
           lessThanOrEqualTo(lines[0].absoluteY + lines[0].line.inlineSize));
-    }, skip: verticalSkip);
+    });
   });
 
   pagedSuites();

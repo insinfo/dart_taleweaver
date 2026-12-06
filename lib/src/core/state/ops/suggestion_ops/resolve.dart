@@ -12,11 +12,10 @@ import '../../suggestions.dart';
 import '../../tw_doc.dart';
 
 import 'mark.dart' show mergeAdjacentSameAttrsTextItems;
-import '../../block_schema.dart';
 import '../../break_tags.dart';
 import '../../document_order.dart';
 import '../../paragraph_neighbour.dart';
-import '../merge_blocks.dart' show deleteParagraphMark;
+import '../merge_blocks.dart' show deleteParagraphMark, joinWithNextInTx;
 import 'utils.dart'; // for suggestionIdsOnItem
 
 enum ResolveAction { strip, drop, applyStrip }
@@ -195,8 +194,8 @@ OperationResult _runResolve(
     }
   });
   // The ¶s the resolve deletes (reject insertion / accept deletion), in
-  // REVERSE document order: a merge keeps the earlier block, so every earlier
-  // owner id stays valid.
+  // REVERSE document order: a merge removes only ¶owner's block (the next
+  // paragraph survives), so every earlier owner id stays valid.
   var result = first;
   for (var i = ops.length - 1; i >= 0; i--) {
     final op = ops[i];
@@ -671,72 +670,14 @@ _AllRewrite _rejectAllRun(TextItem item) {
       touched: true, keep: true, item: TextItem(text: item.text, attrs: attrs));
 }
 
+/// Resolve a legacy `block-join-suggestion` / `block-split-suggestion` embed
+/// whose decision merges [blockId] with its next sibling: the paragraph-mark
+/// merge rule ([joinWithNextInTx]) — the NEXT block survives with its id, ¶
+/// and keys, holding [blockId]'s content first and taking its formatting
+/// (unless [blockId] is an empty default paragraph). MUST run inside a
+/// transaction.
 void mergeWithNextSiblingLiveInTx(
     TwDoc doc, BlockId blockId, ResolvedBlockKind kind,
     [Map<String, AttrEqualsFn>? customEquals]) {
-  final leftMap = kind == ResolvedBlockKind.embed
-      ? doc.getEmbedContentMap(blockId.value)
-      : (kind == ResolvedBlockKind.template
-          ? doc.getTemplateContentMap(blockId.value)
-          : doc.getBlockMap(blockId.value));
-  if (leftMap == null) return;
-
-  final rightIdVal = leftMap[BlockFields.nextSiblingId];
-  if (rightIdVal is! String) return;
-  final rightId = BlockId(rightIdVal);
-
-  final rightMap = kind == ResolvedBlockKind.embed
-      ? doc.getEmbedContentMap(rightId.value)
-      : (kind == ResolvedBlockKind.template
-          ? doc.getTemplateContentMap(rightId.value)
-          : doc.getBlockMap(rightId.value));
-  if (rightMap == null) return;
-
-  final leftItems = (leftMap[BlockFields.inlineContent] as InlineContent).items;
-  final rightItems =
-      (rightMap[BlockFields.inlineContent] as InlineContent).items;
-
-  final merged = mergeAdjacentSameAttrsTextItems(
-    [...leftItems, ...rightItems],
-    customEquals,
-  );
-
-  leftMap[BlockFields.inlineContent] = InlineContent(merged);
-  takeBreakSuggestionOf(leftMap, rightMap);
-  final rightNextIdVal = rightMap[BlockFields.nextSiblingId];
-  leftMap[BlockFields.nextSiblingId] = rightNextIdVal;
-  doc.markDirty(blockId.value);
-
-  if (rightNextIdVal is String) {
-    final nextMap = kind == ResolvedBlockKind.embed
-        ? doc.getEmbedContentMap(rightNextIdVal)
-        : (kind == ResolvedBlockKind.template
-            ? doc.getTemplateContentMap(rightNextIdVal)
-            : doc.getBlockMap(rightNextIdVal));
-    if (nextMap != null) {
-      nextMap[BlockFields.prevSiblingId] = blockId.value;
-      doc.markDirty(rightNextIdVal);
-    }
-  } else {
-    final parentIdVal = leftMap[BlockFields.parentId];
-    if (parentIdVal is String) {
-      final parentMap = kind == ResolvedBlockKind.embed
-          ? doc.getEmbedContentMap(parentIdVal)
-          : (kind == ResolvedBlockKind.template
-              ? doc.getTemplateContentMap(parentIdVal)
-              : doc.getBlockMap(parentIdVal));
-      if (parentMap != null) {
-        parentMap[BlockFields.lastChildId] = blockId.value;
-        doc.markDirty(parentIdVal);
-      }
-    }
-  }
-
-  if (kind == ResolvedBlockKind.main) {
-    doc.deleteBlock(rightId.value);
-  } else if (kind == ResolvedBlockKind.embed) {
-    doc.deleteEmbedContent(rightId.value);
-  } else if (kind == ResolvedBlockKind.template) {
-    doc.deleteTemplateContent(rightId.value);
-  }
+  joinWithNextInTx(doc, blockId, kind, customEquals: customEquals);
 }

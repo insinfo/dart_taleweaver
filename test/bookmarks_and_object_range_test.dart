@@ -224,7 +224,8 @@ void main() {
       expect(pSel.anchor, Position(blockId: pBefore, offset: 0));
       expect(pSel.focus, Position(blockId: tableId, offset: 0));
 
-      // deleteRange spanning across table deletes table whole and merges text.
+      // deleteRange spanning across table deletes table whole and merges
+      // text into the FOCUS block (TS: the end block survives).
       doc = deleteRange(
         doc,
         Span(
@@ -234,9 +235,9 @@ void main() {
       ).document;
       expect(getBlock(doc, tableId), isNull);
       expect(getBlock(doc, cellPara), isNull);
-      expect(getBlock(doc, pAfter), isNull);
+      expect(getBlock(doc, pBefore), isNull);
       expect(
-        (getBlock(doc, pBefore)!.inlineContent!.items.single as TextItem).text,
+        (getBlock(doc, pAfter)!.inlineContent!.items.single as TextItem).text,
         'befter',
       );
     });

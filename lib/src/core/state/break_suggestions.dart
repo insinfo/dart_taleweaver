@@ -263,20 +263,3 @@ void setBreakSuggestionTagInTx(
   }
   doc.markDirty(blockId.value);
 }
-
-/// Make [survivor]'s ¶ keys those of [source]'s ¶ (raw block maps, inside an
-/// open transaction): used when ¶survivor is deleted by a merge and the joined
-/// paragraph ends with ¶source. Clears [survivor]'s keys when [source] has none.
-void takeBreakSuggestionOf(
-  Map<String, dynamic> survivor,
-  Map<String, dynamic> source,
-) {
-  final moved = breakSuggestionFromMap(source);
-  survivor.remove(insertionTagKey);
-  survivor.remove(deletionTagKey);
-  if (moved == null) {
-    survivor.remove(BlockFields.breakSuggestion);
-  } else {
-    survivor[BlockFields.breakSuggestion] = moved;
-  }
-}

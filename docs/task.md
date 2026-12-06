@@ -1,5 +1,29 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-05 (g):
+- **Merge no modelo TS**: merge e delete entre blocos mantêm o bloco da
+  DIREITA (id, ¶, keys de sugestão); formatação de L gravada em R salvo
+  parágrafo padrão vazio; caret no seam; `position_mapping` reconhece
+  merges; `replaceWithSuggestedFragment` n>1 no formato de split do TS
+  (`splitOffTailInTx` removido).
+- **Footnotes**: slot em seções multicoluna (colunas re-balanceadas acima do
+  slot); continuação dividida em largura cheia; `prev: RenderOutput` no
+  `LayoutDriver`/`VirtualLayoutTree` (render incremental com reuso de
+  âncoras, FN-8).
+- **Quebras (fit-core.ts)**: `break-before/after: page`, `break-inside:
+  avoid`, orphans/widows, palavra hifenizada; parágrafo que cruza o fim da
+  página é dividido.
+- **Modos verticais**: `physicalize_vertical.dart` aplicado nos dois
+  drivers; canvas desenha texto vertical girado, caret horizontal, bordas
+  lógicas; 52 testes de paridade reativados. Cabeçalho/rodapé passam pelo
+  cascade (estilos do template agora aplicados).
+- **Pendente**: `mergeSectionWithPrevious` ainda junta na seção anterior (TS
+  junta na seguinte); `PrintPageSize` em documento vertical (largura/altura
+  lógicas) e empilhamento de páginas em x no `print_editor_controller`;
+  transforms e posicionamento absoluto; APIs Yjs v14.
+- **Validação**: format, analyze (0), `dart test` (1970 passed, 27 skipped),
+  Chrome (201 passed), `dart compile js -O2` verdes.
+
 Checkpoint 2026-12-05 (f):
 - **Drivers**: plano de páginas no `VirtualLayoutTree` (`pageSpanOfBlock`,
   `pageIndexOf*`, materialização O(1) para o caret via `CursorPagePlanIndex`);

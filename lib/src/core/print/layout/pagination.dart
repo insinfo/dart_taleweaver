@@ -2,9 +2,11 @@ library;
 
 import 'dart:math' as math;
 
+import 'column_fit.dart';
 import 'layout_box.dart';
 import 'page_box.dart';
 import 'page_config.dart';
+import 'section_column_config.dart';
 import 'field_convergence.dart';
 import 'layout_field_convergence.dart' show LazyPageSpanIndex;
 import 'page_of_field_target.dart' show pageSpanIndexFromPages;
@@ -14,10 +16,11 @@ import '../../cascade/cascade_pass.dart';
 import '../../layout/hyphenator.dart';
 import '../../layout/text_shaper.dart';
 import '../../render/render_node.dart';
-import '../../render/render.dart';
+import '../../render/render_pipeline.dart';
 import '../../components/component_registry.dart';
 import '../../state/state.dart';
 import '../../styles/computed_style.dart';
+import '../../styles/style.dart';
 import '../../footnotes/numbering.dart';
 import '../../footnotes/policy.dart';
 import '../../footnotes/types.dart';
@@ -191,9 +194,8 @@ List<PageBox> paginateBlockWithStateTemplateSlots({
   BlockBox? Function(int, int)? factory(BlockId? id) => id == null
       ? null
       : (page, count) => layoutTemplateRenderNode(
-          root: renderTemplateBody(state, id, registry,
-                  pageNumber: page, pageCount: count)
-              .root,
+          root: renderCascadedTemplateBody(state, id, registry,
+              pageNumber: page, pageCount: count),
           shaper: shaper,
           inlineSize: config.contentWidth,
           fallbackStyle: fallbackStyle,
@@ -352,9 +354,12 @@ ConvergedBlockPagination paginateBlockWithFieldConvergence({
 ///
 /// Each page maps one document-flow offset (the top of its first box) to the
 /// content top, so the relative geometry of the boxes on a page (sibling
-/// gaps, side-by-side floats) is preserved. Blocks taller than a page are
-/// fragmented at child (line) boundaries and tables at row boundaries; a
-/// fragment's children are re-based so they start at the fragment's origin.
+/// gaps, side-by-side floats) is preserved. A block that does not fit in
+/// what is left of a page is fragmented at child (line) boundaries and a
+/// table at row boundaries; a fragment's children are re-based so they start
+/// at the fragment's origin. `break-before` / `break-after: page`,
+/// `break-inside: avoid` and orphans / widows apply as in TS `fit-core.ts`
+/// (see [_fitPage]).
 ///
 /// With [footnotes] carrying anchors, pagination runs the footnote pass
 /// ([sweepFootnotePages]): each page reserves a [PageBox.footnoteSlot] for
@@ -467,12 +472,28 @@ class _PageFit {
 /// content top ([top]) and the content inline start ([contentLeft]).
 ///
 /// The first unit (a whole child, a line of a fragmented block or a table
-/// row) is always placed, so a fit makes progress. Blocks taller than
-/// [pageHeight] are fragmented at child (line) boundaries and tables at row
-/// boundaries (repeating header rows); a fragment's children are re-based so
-/// they start at the fragment's origin. [stopBefore] caps the page before
-/// that top-level child index (the footnote atomic-block rule); it never
-/// empties a page.
+/// row) is always placed, so a fit makes progress. A block that does not fit
+/// in what is left of the page is fragmented at child (line) boundaries and
+/// a table at row boundaries (repeating header rows); a fragment's children
+/// are re-based so they start at the fragment's origin. [stopBefore] caps
+/// the page before that top-level child index (the footnote atomic-block
+/// rule); it never empties a page.
+///
+/// The CSS Fragmentation rules of TS `fit-core.ts` apply to the top-level
+/// children ([ComputedStyle] of each box):
+///
+/// * `break-before: page` forces a break before a child that is not the
+///   first on the page; `break-after: page` forces one after a child when
+///   more children follow;
+/// * `break-inside: avoid` pushes a child that would fragment whole to the
+///   next page (first on the page it fragments anyway: "avoid is preferred
+///   but not mandatory");
+/// * a paragraph (a block of line boxes) keeps at least `orphans` lines on
+///   the page and carries at least `widows` lines to the next one, and never
+///   breaks between the two lines of a hyphenated word (TS
+///   `fitLinesInIFC`); when no valid split exists the whole paragraph moves
+///   on. First on the page the greedy split stands, so a fit always makes
+///   progress.
 _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
     double contentLeft, double top,
     {int? stopBefore}) {
@@ -495,14 +516,29 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
   final kids = block.children;
   var ci = at.childIndex;
   var sub = at.fragmentStart;
+  // `true` when a forced `break-after: page` ends the page.
+  bool breakAfter(LayoutBox child) =>
+      _styleOf(child)?.breakAfter == BreakAfter.page && ci < kids.length;
   while (ci < kids.length) {
     if (sub == 0 && stopBefore != null && ci >= stopBefore && out.isNotEmpty) {
       break;
     }
     final child = kids[ci];
-    if (child is BlockBox &&
-        child.children.length > 1 &&
-        (sub > 0 || child.blockSize > pageHeight)) {
+    final style = _styleOf(child);
+    if (sub == 0 && out.isNotEmpty) {
+      // break-before: page — a forced break cannot precede the first piece
+      // of content on a page.
+      if (style?.breakBefore == BreakBefore.page) break;
+    }
+    final fits = extentWith(child.y, child.y + child.blockSize) <= pageHeight;
+    if (sub == 0 &&
+        !fits &&
+        out.isNotEmpty &&
+        style?.breakInside == BreakInside.avoid) {
+      // break-inside: avoid — never fragment; move the whole child on.
+      break;
+    }
+    if (child is BlockBox && child.children.length > 1 && (sub > 0 || !fits)) {
       final lines = child.children;
       final n = lines.length;
       final start = sub;
@@ -521,6 +557,16 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
           extentWith(child.y + origin, child.y + bottomAt(end + 1)) <=
               pageHeight) {
         end++;
+      }
+      if (end < n && lines[start] is LineBox) {
+        final placed = _fitLines(lines, start, end - start,
+            orphans: style?.orphans ?? 2, widows: style?.widows ?? 2);
+        if (placed == 0) {
+          // No valid split: push the paragraph (remainder) whole.
+          if (out.isNotEmpty) break;
+        } else {
+          end = start + placed;
+        }
       }
       final height = bottomAt(end) - origin;
       put(BlockBox(
@@ -549,6 +595,7 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
       }
       ci++;
       sub = 0;
+      if (breakAfter(child)) break;
       continue;
     }
     if (child is TableBox && child.children.length > 1) {
@@ -626,18 +673,101 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
       }
       ci++;
       sub = 0;
+      if (breakAfter(child)) break;
       continue;
     }
-    if (out.isNotEmpty &&
-        extentWith(child.y, child.y + child.blockSize) > pageHeight) {
-      break;
-    }
+    if (out.isNotEmpty && !fits) break;
     put(child);
     started.add(ci);
     ci++;
     sub = 0;
+    if (breakAfter(child)) break;
   }
   return _PageFit(out, FlowBreak(ci, sub), started);
+}
+
+/// The [ComputedStyle] a laid-out box carries, if any.
+ComputedStyle? _styleOf(LayoutBox box) {
+  final style = box.computedStyle;
+  return style is ComputedStyle ? style : null;
+}
+
+/// Line-level fit of a paragraph fragment: of the [greedy] lines starting
+/// at [start] that fit, how many may stay on the page (see
+/// [constrainPlacedLines]); `0` = push the paragraph whole.
+int _fitLines(List<LayoutBox> lines, int start, int greedy,
+        {required int orphans, required int widows}) =>
+    constrainPlacedLines(greedy, lines.length - start,
+        orphans: orphans, widows: widows, endsWithHyphen: (i) {
+      final line = lines[start + i];
+      return line is LineBox && line.endsWithHyphen;
+    });
+
+/// The orphans / widows / hyphen-pair rules of TS `fitLinesInIFC` applied
+/// to a greedy fit of [placed] of the [suffix] remaining lines of a
+/// paragraph: at least [orphans] lines stay on this fragment, at least
+/// [widows] lines carry to the next, and no break falls after a line that
+/// ends a hyphenated word ([endsWithHyphen] of a suffix-relative line
+/// index). Returns the number of lines to place; `0` = no valid break
+/// (push the whole paragraph).
+int constrainPlacedLines(int placed, int suffix,
+    {required int orphans,
+    required int widows,
+    bool Function(int suffixIndex)? endsWithHyphen}) {
+  if (placed <= 0) return 0;
+  if (placed < suffix && placed < orphans) return 0;
+  while (placed > 0 && placed < suffix && suffix - placed < widows) {
+    placed--;
+  }
+  if (placed < suffix && placed < orphans) return 0;
+  while (placed > 0 &&
+      placed < suffix &&
+      endsWithHyphen != null &&
+      endsWithHyphen(placed - 1)) {
+    placed--;
+  }
+  if (placed < suffix && placed < orphans) return 0;
+  return placed;
+}
+
+/// Result of [fitLinesInIfc].
+typedef FitLinesResult = ({int placedLineCount, int? resumeAtLine});
+
+/// How many lines of a paragraph, resumed at [startLine], fit in
+/// [remainingBlockSize] honoring orphans / widows / hyphen-pair back-off
+/// (TS `fitLinesInIFC`). "Push the whole paragraph" is
+/// `(placedLineCount: 0, resumeAtLine: startLine)`; a full fit resumes at
+/// `null`.
+FitLinesResult fitLinesInIfc(
+  List<double> lineBlockSizes,
+  List<bool>? lineEndsWithHyphen,
+  int orphans,
+  int widows,
+  double remainingBlockSize,
+  int startLine,
+) {
+  final suffix = math.max(0, lineBlockSizes.length - startLine);
+  var used = 0.0;
+  var greedy = 0;
+  for (var i = 0; i < suffix; i++) {
+    final h = lineBlockSizes[startLine + i];
+    if (used + h > remainingBlockSize) break;
+    used += h;
+    greedy++;
+  }
+  final placed = constrainPlacedLines(greedy, suffix,
+      orphans: orphans,
+      widows: widows,
+      endsWithHyphen: lineEndsWithHyphen == null
+          ? null
+          : (i) =>
+              startLine + i < lineEndsWithHyphen.length &&
+              lineEndsWithHyphen[startLine + i]);
+  if (placed == 0) return (placedLineCount: 0, resumeAtLine: startLine);
+  return (
+    placedLineCount: placed,
+    resumeAtLine: placed < suffix ? startLine + placed : null,
+  );
 }
 
 double _add(double a, double b) => a + b;
@@ -1061,9 +1191,10 @@ class FootnoteSweep {
 /// page's body area shrinks by the slot (convergence: slot ⇄ which blocks
 /// fit; a self-evicting anchor block travels with its footnote — the atomic
 /// block rule). A body that does not fit splits at a line boundary and its
-/// tail carries to the next page's slot top; when the body flow ends with
-/// carries pending, continuation-only pages drain them (unless [drain] is
-/// `false`, in which case they are returned in [FootnoteSweep.outbound]).
+/// tail carries to the next page's slot top, re-laid out at the full slot
+/// width; when the body flow ends with carries pending, continuation-only
+/// pages drain them (unless [drain] is `false`, in which case they are
+/// returned in [FootnoteSweep.outbound]).
 ///
 /// [inbound] seeds the first page's continuations (a previous section's
 /// carries).
@@ -1075,12 +1206,252 @@ FootnoteSweep sweepFootnotePages({
   required FootnoteFlow flow,
   List<FootnoteCarry> inbound = const [],
   bool drain = true,
+}) =>
+    _sweepFootnotes(
+      _SingleColumnFlow(block, config.margins.left, topInset),
+      config: config,
+      topInset: topInset,
+      bottomInset: bottomInset,
+      direction: block.direction,
+      flow: flow,
+      inbound: inbound,
+      drain: drain,
+    );
+
+/// The footnote layout pass over a MULTI-COLUMN section (TS
+/// `resolveFootnotes` multicol branch, `fitBody` → `fitColumnsOnPage`):
+/// [boxes] are the section's top-level flow boxes laid out at the column
+/// track width. Each page distributes the flow across the columns at the
+/// slot-reduced height — the footnote slot spans the full page content width
+/// below the columns — and the section's FINAL page balances its columns at
+/// that height (`column-fill: balance`) when [balanceLastPage] is set.
+///
+/// Each page's body child is one [MultiColumnBox] at the page-relative
+/// content origin; continuation-only pages carry no body child. Anchors map
+/// to [boxes] indexes through [FootnoteFlow.topLevelIndexOf]; [inbound] /
+/// [drain] / [FootnoteSweep.outbound] behave as in [sweepFootnotePages].
+FootnoteSweep sweepMultiColumnFootnotePages({
+  required List<LayoutBox> boxes,
+  required PrintLayoutConfig config,
+  required double topInset,
+  required double bottomInset,
+  required ColumnConfig columnConfig,
+  required FootnoteFlow flow,
+  List<FootnoteCarry> inbound = const [],
+  bool drain = true,
+  bool balanceLastPage = true,
+  String keyPrefix = 'multicol',
+  WritingMode writingMode = WritingMode.horizontalTb,
+  Direction direction = Direction.ltr,
+  dynamic computedStyle,
+}) =>
+    _sweepFootnotes(
+      _MultiColumnFlow(
+        boxes: boxes,
+        contentLeft: config.margins.left,
+        top: topInset,
+        contentInlineSize: config.contentWidth,
+        columnConfig: columnConfig,
+        balanceLastPage: balanceLastPage,
+        keyPrefix: keyPrefix,
+        writingMode: writingMode,
+        direction: direction,
+        computedStyle: computedStyle,
+      ),
+      config: config,
+      topInset: topInset,
+      bottomInset: bottomInset,
+      direction: direction,
+      flow: flow,
+      inbound: inbound,
+      drain: drain,
+    );
+
+/// One page's body fit of a footnote-bearing flow.
+class _FlowPageFit<C> {
+  /// Page-relative body children.
+  final List<LayoutBox> children;
+
+  /// Where the next page resumes.
+  final C next;
+
+  /// Top-level child indexes whose FIRST fragment is placed on this page.
+  final List<int> started;
+  const _FlowPageFit(this.children, this.next, this.started);
+}
+
+/// The body fitter of a footnote sweep (TS `fitBody`): single-column
+/// ([_SingleColumnFlow], TS `fitOnePage`) or multi-column
+/// ([_MultiColumnFlow], TS `fitColumnsOnPage`). [C] is the resume cursor.
+abstract class _BodyFlow<C> {
+  /// Number of top-level children.
+  int get length;
+
+  /// Cursor at the start of the flow.
+  C get start;
+
+  /// First top-level child index not fully placed ([length] at the end).
+  int childIndexOf(C at);
+
+  /// Whether the child at [childIndexOf] was already started (a fragment
+  /// continues on the next page).
+  bool resumesInside(C at);
+
+  /// Fits sweep page [pageIndex] at body [height], capped before top-level
+  /// child [cap] (never emptying the page).
+  _FlowPageFit<C> fit(C at, double height, int? cap, int pageIndex);
+}
+
+class _SingleColumnFlow implements _BodyFlow<FlowBreak> {
+  final BlockBox block;
+  final double contentLeft;
+  final double top;
+  const _SingleColumnFlow(this.block, this.contentLeft, this.top);
+
+  @override
+  int get length => block.children.length;
+
+  @override
+  FlowBreak get start => const FlowBreak(0);
+
+  @override
+  int childIndexOf(FlowBreak at) => at.childIndex;
+
+  @override
+  bool resumesInside(FlowBreak at) => at.fragmentStart > 0;
+
+  @override
+  _FlowPageFit<FlowBreak> fit(
+      FlowBreak at, double height, int? cap, int pageIndex) {
+    final fit = _fitPage(block, at, height, contentLeft, top, stopBefore: cap);
+    return _FlowPageFit(fit.children, fit.next, fit.started);
+  }
+}
+
+/// Multi-column resume cursor (TS `ColumnBreakToken`): the boxes still to
+/// distribute (the first possibly a split tail), their top-level indexes,
+/// and whether the first one was already started.
+class _ColumnCursor {
+  final List<LayoutBox> queue;
+  final List<int> indexes;
+  final bool continues;
+  const _ColumnCursor(this.queue, this.indexes, this.continues);
+}
+
+class _MultiColumnFlow implements _BodyFlow<_ColumnCursor> {
+  final List<LayoutBox> boxes;
+  final double contentLeft;
+  final double top;
+  final double contentInlineSize;
+  final ColumnConfig columnConfig;
+  final bool balanceLastPage;
+  final String keyPrefix;
+  final WritingMode writingMode;
+  final Direction direction;
+  final dynamic computedStyle;
+
+  const _MultiColumnFlow({
+    required this.boxes,
+    required this.contentLeft,
+    required this.top,
+    required this.contentInlineSize,
+    required this.columnConfig,
+    required this.balanceLastPage,
+    required this.keyPrefix,
+    required this.writingMode,
+    required this.direction,
+    this.computedStyle,
+  });
+
+  @override
+  int get length => boxes.length;
+
+  @override
+  _ColumnCursor get start =>
+      _ColumnCursor(boxes, [for (var i = 0; i < boxes.length; i++) i], false);
+
+  @override
+  int childIndexOf(_ColumnCursor at) =>
+      at.indexes.isEmpty ? boxes.length : at.indexes.first;
+
+  @override
+  bool resumesInside(_ColumnCursor at) => at.continues;
+
+  @override
+  _FlowPageFit<_ColumnCursor> fit(
+      _ColumnCursor at, double height, int? cap, int pageIndex) {
+    if (at.queue.isEmpty) return _FlowPageFit(const [], at, const []);
+    final count = columnConfig.columnCount < 1 ? 1 : columnConfig.columnCount;
+    // TS `fitColumnsOnPage` `effectiveEnd`: a cap only binds past the
+    // page's first child.
+    var take = at.queue.length;
+    if (cap != null && cap > childIndexOf(at)) {
+      take = 0;
+      while (take < at.indexes.length && at.indexes[take] < cap) {
+        take++;
+      }
+    }
+    final head = at.queue.sublist(0, take);
+    var fit =
+        fitColumnsOnPage(boxes: head, columnHeight: height, columnCount: count);
+    // The section's final page (everything left fits, no footnote cap)
+    // balances its columns at the (slot-reduced) height; balance only
+    // redistributes, so the placed set is unchanged.
+    if (!fit.hasOverflow &&
+        take == at.queue.length &&
+        balanceLastPage &&
+        count > 1) {
+      final balanced = balanceColumnHeight(
+          boxes: head, columnCount: count, maxColumnHeight: height);
+      fit = fitColumnsOnPage(
+          boxes: head, columnHeight: balanced, columnCount: count);
+    }
+    // The overflow is the unplaced suffix of `head`, its first entry
+    // possibly replaced by the split tail of a partially placed box.
+    final left = fit.overflow.length;
+    final firstLeft = head.length - left;
+    final partial = left > 0 && !identical(fit.overflow.first, head[firstLeft]);
+    final placedEnd = partial ? firstLeft + 1 : firstLeft;
+    final started = [
+      for (var i = at.continues ? 1 : 0; i < placedEnd; i++) at.indexes[i],
+    ];
+    final mc = buildMultiColumnPageBox(
+      fit: fit,
+      contentInlineSize: contentInlineSize,
+      pageContentHeight: height,
+      columnConfig: columnConfig,
+      key: '$keyPrefix-p$pageIndex',
+      writingMode: writingMode,
+      direction: direction,
+      computedStyle: computedStyle,
+    );
+    return _FlowPageFit(
+      [translateLayoutBox(mc, contentLeft, top)],
+      _ColumnCursor(
+        [...fit.overflow, ...at.queue.sublist(take)],
+        at.indexes.sublist(firstLeft),
+        partial,
+      ),
+      started,
+    );
+  }
+}
+
+FootnoteSweep _sweepFootnotes<C>(
+  _BodyFlow<C> body, {
+  required PrintLayoutConfig config,
+  required double topInset,
+  required double bottomInset,
+  required Direction direction,
+  required FootnoteFlow flow,
+  required List<FootnoteCarry> inbound,
+  required bool drain,
 }) {
-  final n = block.children.length;
+  final n = body.length;
   final contentHeight =
       math.max(0.0, config.pageSize.height - topInset - bottomInset);
   final contentWidth = config.contentWidth;
-  final rtl = block.direction == Direction.rtl;
+  final rtl = direction == Direction.rtl;
 
   // Anchors of this flow, in document order, with their top-level index.
   final anchorIndex = <({BlockId id, int index})>[];
@@ -1112,7 +1483,7 @@ FootnoteSweep sweepFootnotePages({
 
   final pages = <FootnotePageSlice>[];
   final anchorPages = <BlockId, int>{};
-  var at = const FlowBreak(0);
+  var at = body.start;
   var carries = inbound;
   // Defensive page bound: every page places body content or drains at least
   // one footnote line (forced on continuation-only pages).
@@ -1128,15 +1499,15 @@ FootnoteSweep sweepFootnotePages({
   final maxPages = n * 2 + bodyHeight.ceil() + 2;
 
   while (pages.length <= maxPages) {
-    final atEnd = at.childIndex >= n;
+    final atEnd = body.childIndexOf(at) >= n;
     if (atEnd && (carries.isEmpty || !drain) && pages.isNotEmpty) break;
 
     _SlotLayout slotFor(List<BlockId> fresh) =>
         _computeSlotLayout(carries, fresh, layBody, contentHeight,
             force: atEnd);
-    _PageFit fitAt(double height, int? cap) =>
-        _fitPage(block, at, height, config.margins.left, topInset,
-            stopBefore: cap);
+    final pageIndex = pages.length;
+    _FlowPageFit<C> fitAt(double height, int? cap) =>
+        body.fit(at, height, cap, pageIndex);
 
     // Seed the candidate set from a no-slot fit, then iterate
     // collect → slot → re-fit → re-collect until the assigned set is stable.
@@ -1157,20 +1528,19 @@ FootnoteSweep sweepFootnotePages({
         // with its footnote.
         final placed = fit.started.toSet();
         final union = {...ids, ...recollected};
+        final first = body.childIndexOf(at);
         int? contested;
         for (final a in anchorIndex) {
           if (!union.contains(a.id) || placed.contains(a.index)) continue;
-          if (a.index > at.childIndex &&
-              (contested == null || a.index < contested)) {
+          if (a.index > first && (contested == null || a.index < contested)) {
             contested = a.index;
           }
         }
         if (contested != null &&
             (footnoteCap == null || contested < footnoteCap)) {
           footnoteCap = contested;
-          final first =
-              at.fragmentStart > 0 ? at.childIndex + 1 : at.childIndex;
-          ids = collect([for (var i = first; i < contested; i++) i]);
+          final from = body.resumesInside(at) ? first + 1 : first;
+          ids = collect([for (var i = from; i < contested; i++) i]);
           slot = slotFor(ids);
           fit = fitAt(contentHeight - slot.height, footnoteCap);
         }
@@ -1195,10 +1565,10 @@ FootnoteSweep sweepFootnotePages({
     ));
     carries = slot.outbound;
     at = fit.next;
-    if (at.childIndex >= n && (carries.isEmpty || !drain)) break;
+    if (body.childIndexOf(at) >= n && (carries.isEmpty || !drain)) break;
   }
   return FootnoteSweep(
-      pages, at.childIndex >= n ? carries : const [], anchorPages);
+      pages, body.childIndexOf(at) >= n ? carries : const [], anchorPages);
 }
 
 double _footnoteGutter(ComputedStyle? style, bool fresh) {
@@ -1264,8 +1634,19 @@ _SlotLayout _computeSlotLayout(
     items.add(FootnoteSlotItem(id, head, isFresh));
     if (isFresh) started.add(id);
     remaining -= head.blockSize;
-    if (split.tail != null) {
-      outbound.add(FootnoteCarry(id, split.tail));
+    var tail = split.tail;
+    if (tail != null) {
+      if (isFresh) {
+        // A continuation repeats no number: no marker gutter, so the tail is
+        // re-laid out at the FULL slot width (TS lays a continuation with
+        // `fullWidthCtx`), resuming where the narrowed head stopped.
+        final full = layBody(id, false);
+        if (full != null && full.inlineSize != box.inlineSize) {
+          tail = _continuationAtFullWidth(full, box, split.resume!) ??
+              translateLayoutBox(tail, -tail.x, 0) as BlockBox;
+        }
+      }
+      outbound.add(FootnoteCarry(id, tail));
       overflowed = true;
     }
   }
@@ -1277,20 +1658,29 @@ _SlotLayout _computeSlotLayout(
   return _SlotLayout(sum + footnoteSeparatorHeight, items, started, outbound);
 }
 
+/// Where a split footnote body resumes (the Dart slice of TS
+/// `BlockBreakToken`): the child [index] the tail starts at and, when that
+/// child itself split, its [inner] resume point.
+class _BodyResume {
+  final int index;
+  final _BodyResume? inner;
+  const _BodyResume(this.index, [this.inner]);
+}
+
 /// Split [box] (block origin `0`) so its head fits [available]: whole
 /// children that fit stay in the head and the first overflowing nested block
 /// is split recursively at a line boundary. The tail is re-based to start at
-/// its own origin. A `null` head means nothing fits; [force] places at least
-/// the first leaf.
-({BlockBox? head, BlockBox? tail, double consumed}) _splitFootnoteBody(
-    BlockBox box, double available,
-    {bool force = false}) {
+/// its own origin; [resume] locates it in [box]. A `null` head means nothing
+/// fits; [force] places at least the first leaf.
+({BlockBox? head, BlockBox? tail, double consumed, _BodyResume? resume})
+    _splitFootnoteBody(BlockBox box, double available, {bool force = false}) {
   if (box.blockSize <= available) {
-    return (head: box, tail: null, consumed: box.blockSize);
+    return (head: box, tail: null, consumed: box.blockSize, resume: null);
   }
   final kids = box.children;
   final headKids = <LayoutBox>[];
   LayoutBox? splitTail;
+  _BodyResume? innerResume;
   var i = 0;
   var cut = 0.0;
   for (; i < kids.length; i++) {
@@ -1307,6 +1697,7 @@ _SlotLayout _computeSlotLayout(
         headKids.add(translateLayoutBox(inner.head!, 0, k.y));
         if (inner.tail != null) {
           splitTail = inner.tail;
+          innerResume = inner.resume;
           cut = k.y + inner.consumed;
         }
         i++;
@@ -1319,10 +1710,12 @@ _SlotLayout _computeSlotLayout(
     }
     break;
   }
-  if (headKids.isEmpty) return (head: null, tail: box, consumed: 0.0);
+  if (headKids.isEmpty) {
+    return (head: null, tail: box, consumed: 0.0, resume: null);
+  }
   final rest = kids.sublist(i);
   if (splitTail == null && rest.isEmpty) {
-    return (head: box, tail: null, consumed: box.blockSize);
+    return (head: box, tail: null, consumed: box.blockSize, resume: null);
   }
   var headSize = 0.0;
   for (final k in headKids) {
@@ -1339,7 +1732,60 @@ _SlotLayout _computeSlotLayout(
     head: _withChildren(box, headKids, headSize),
     tail: _withChildren(box, tailKids, math.max(0.0, box.blockSize - shift)),
     consumed: shift,
+    resume:
+        splitTail != null ? _BodyResume(i - 1, innerResume) : _BodyResume(i),
   );
+}
+
+/// The continuation of a footnote body split at [at] in its gutter-narrowed
+/// layout [narrow], rebuilt from its full-width layout [full] (TS re-lays a
+/// continuation at the full slot width): every block after the split point
+/// comes from [full]; the remaining lines of a paragraph split mid-way keep
+/// their wrap (line boxes do not correspond across widths, so no text is
+/// skipped or repeated) and move to the full-width box. Block origin `0`;
+/// `null` when the two layouts' block structures disagree.
+BlockBox? _continuationAtFullWidth(
+    BlockBox full, BlockBox narrow, _BodyResume at) {
+  final fk = full.children;
+  final nk = narrow.children;
+  if (at.index >= nk.length) return null;
+  if (nk[at.index] is LineBox) {
+    // Inside a paragraph: its remaining lines, re-based to the top and
+    // re-aligned to the wider inline end in RTL.
+    final origin = nk[at.index].y;
+    final dx = narrow.direction == Direction.rtl
+        ? full.inlineSize - narrow.inlineSize
+        : 0.0;
+    return _withChildren(
+        translateLayoutBox(full, 0, -full.y) as BlockBox,
+        [
+          for (var i = at.index; i < nk.length; i++)
+            translateLayoutBox(nk[i], dx, -origin),
+        ],
+        math.max(0.0, narrow.blockSize - origin));
+  }
+  if (fk.length != nk.length) return null;
+  final kids = <LayoutBox>[];
+  double shift;
+  var from = at.index;
+  final inner = at.inner;
+  if (inner != null) {
+    final f = fk[at.index];
+    final n = nk[at.index];
+    if (f is! BlockBox || n is! BlockBox) return null;
+    final head = _continuationAtFullWidth(f, n, inner);
+    if (head == null) return null;
+    kids.add(translateLayoutBox(head, 0, -head.y));
+    shift = head.blockSize - (f.y + f.blockSize);
+    from = at.index + 1;
+  } else {
+    shift = -fk[at.index].y;
+  }
+  for (var i = from; i < fk.length; i++) {
+    kids.add(translateLayoutBox(fk[i], 0, shift));
+  }
+  return _withChildren(translateLayoutBox(full, 0, -full.y) as BlockBox, kids,
+      math.max(0.0, full.blockSize + shift));
 }
 
 BlockBox _withChildren(BlockBox box, List<LayoutBox> children, double size) =>

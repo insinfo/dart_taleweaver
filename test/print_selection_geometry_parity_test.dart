@@ -51,12 +51,6 @@ State transformedParagraph(String text, String transform) => buildDoc([
 List<AbsoluteLineBox> pLines(List<PageBox> pages) =>
     getPagesLineIndex(pages).linesOf(bid('p'));
 
-const _noVerticalLayout =
-    'TS-only layout: the Dart IFC/pagination does not physicalize vertical '
-    'writing modes (lines stack along physical Y with horizontal run geometry '
-    'and the hanging space wraps onto its own line), so the vertical '
-    'projection fixtures (3 lines mirrored along physical X) cannot be built';
-
 void main() {
   group('selection-geometry.test.ts › computeSelectionRects (new)', () {
     test('returns one rect for a single-block single-line span', () {
@@ -316,7 +310,7 @@ void main() {
     final mirrored = wm == 'vertical-rl';
     group(
         'selection-geometry.test.ts › P3.5c vertical SelectionRect projection — $wm',
-        skip: _noVerticalLayout, () {
+        () {
       late State state;
       late List<PageBox> pages;
       late List<AbsoluteLineBox> lines;
@@ -382,7 +376,7 @@ void main() {
 
   group(
       'selection-geometry.test.ts › P3.7 vertical bidi SelectionRect — range crossing an LTR↔RTL boundary on inline-Y',
-      skip: _noVerticalLayout, () {
+      () {
     const wide = PrintLayoutConfig(
         pageSize: PrintPageSize(800, 1000),
         margins: PrintPageMargins(top: 0, right: 0, bottom: 0, left: 0),

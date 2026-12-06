@@ -395,9 +395,11 @@ void main() {
       x = _range(x, ids[0], 1, ids[1], 2);
       x = reduceEditor(x, const SplitNodeAction(), _direct);
       expect(_read(x.state), ['a', 'f']);
-      // The seam block (the Dart delete's survivor) keeps its id on the tail.
-      expect(_text(x.state, ids[0]), 'f');
-      expect(x.selection.focus, Position(blockId: ids[0], offset: 0));
+      // The cross-block delete keeps the END block (ids[1], the seam's
+      // home); the split then leaves its id on the tail.
+      expect(getBlock(x.state, ids[0]), isNull);
+      expect(_text(x.state, ids[1]), 'f');
+      expect(x.selection.focus, Position(blockId: ids[1], offset: 0));
     });
   });
 
@@ -418,14 +420,16 @@ void main() {
       final (:editor, :p1) = paste('X\nY');
       final seq = _leaves(editor.state);
       expect(_read(editor.state), ['abcX', 'Y', 'def']);
-      expect(seq[0], p1);
-      expect(endMarkOf(editor.state, p1)?.kind, BoundaryMarkKind.split);
-      expect(_keys(editor.state, p1)?.insertionId,
+      // TS split shape: the new HEAD ends with the keyed ¶; p1 keeps its id,
+      // its ¶ and the last line.
+      expect(seq[1], p1);
+      expect(endMarkOf(editor.state, seq[0])?.kind, BoundaryMarkKind.split);
+      expect(_keys(editor.state, seq[0])?.insertionId,
           getSuggestions(editor.state).single.id);
-      expect(_keys(editor.state, seq[1]), isNull);
+      expect(_keys(editor.state, p1), isNull);
       expect(_kinds(editor.state), ['insertion']);
       expect(_hasEmbeds(editor.state), isFalse);
-      expect(editor.selection.focus, Position(blockId: seq[1], offset: 1));
+      expect(editor.selection.focus, Position(blockId: p1, offset: 1));
 
       final accepted = reduceEditor(
           paste('X\nY').editor, const AcceptAllSuggestionsAction());
@@ -479,7 +483,11 @@ void main() {
         'CROSS-block selection + 2-line paste: accept yields "aX" | "Yf"; '
         'reject restores', () {
       final (:editor, :p1) = paste('X\nY', cross: (1, 2));
-      expect(endMarkOf(editor.state, p1)?.kind, BoundaryMarkKind.split);
+      // The new head ("aX") ends with the keyed insertion ¶; p1 keeps the
+      // last line, the struck tail and its own (deletion-keyed) ¶.
+      final head = getBlock(editor.state, p1)!.prevSiblingId!;
+      expect(endMarkOf(editor.state, head)?.kind, BoundaryMarkKind.split);
+      expect(endMarkOf(editor.state, p1)?.kind, BoundaryMarkKind.join);
       expect(_hasEmbeds(editor.state), isFalse);
       expect(
           _read(reduceEditor(editor, const AcceptAllSuggestionsAction()).state),
@@ -609,7 +617,9 @@ void main() {
       var e = reduceEditor(editor, const DeleteBackwardAction(), _direct);
       expect(_sectionCount(e.state), 1);
       expect(_read(e.state), ['one', 'AB', 'two']);
-      expect(e.selection.focus, Position(blockId: ids[1], offset: 1));
+      // The paragraphs join into the next section's first one (survivor R).
+      expect(getBlock(e.state, ids[1]), isNull);
+      expect(e.selection.focus, Position(blockId: ids[2], offset: 1));
       expect(getSuggestions(e.state), isEmpty);
 
       e = reduceEditor(e, const UndoAction());
@@ -623,7 +633,7 @@ void main() {
           _at(editor, ids[0], 1), const DeleteForwardAction(), _direct);
       expect(_sectionCount(e.state), 1);
       expect(_read(e.state), ['AB']);
-      expect(e.selection.focus, Position(blockId: ids[0], offset: 1));
+      expect(e.selection.focus, Position(blockId: ids[1], offset: 1));
     });
 
     test('an empty section-end paragraph goes with the break', () {

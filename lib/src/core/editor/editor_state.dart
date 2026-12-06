@@ -651,36 +651,75 @@ class _ResolveRebase {
     }
   }
 
-  /// [p] in [next]: clamped when its block survives; when it was merged away,
-  /// mapped into the nearest preceding surviving text block at the same
-  /// distance from its end (a merge appends the lost block's tail), else to
-  /// the start of the next surviving text block.
+  /// [p] in [next]. A merge joins a paragraph into the FOLLOWING one, which
+  /// holds its content first (`joinWithNext`), so [p] moves by the length of
+  /// the run of text blocks merged away right before it: kept in its block
+  /// when that survives (clamped), else mapped into the nearest following
+  /// surviving text block, else to the end of the nearest preceding one.
   Position map(State next, Position p) {
+    final i = _index[p.blockId];
+    var head = p.offset;
+    if (i != null) {
+      for (var j = i - 1; j >= 0; j--) {
+        final (id, len) = _order[j];
+        if (getBlock(next, id) != null) break;
+        head += len;
+      }
+    }
     final live = getBlock(next, p.blockId);
     if (live != null) {
       final len = live.inlineContent == null
           ? 0
           : inlineContentLength(live.inlineContent!);
-      return p.offset <= len ? p : Position(blockId: p.blockId, offset: len);
+      final offset = head.clamp(0, len);
+      return offset == p.offset
+          ? p
+          : Position(blockId: p.blockId, offset: offset);
     }
-    final i = _index[p.blockId];
     if (i == null) return p;
-    var tail = _order[i].$2 - p.offset;
-    for (var j = i - 1; j >= 0; j--) {
-      final (id, len) = _order[j];
+    for (var j = i + 1; j < _order.length; j++) {
+      final id = _order[j].$1;
       final survivor = getBlock(next, id);
       if (survivor != null && survivor.inlineContent != null) {
         final now = inlineContentLength(survivor.inlineContent!);
-        return Position(blockId: id, offset: (now - tail).clamp(0, now));
+        return Position(blockId: id, offset: head.clamp(0, now));
       }
-      tail += len;
     }
-    for (var j = i + 1; j < _order.length; j++) {
+    for (var j = i - 1; j >= 0; j--) {
       final id = _order[j].$1;
-      if (getBlock(next, id) != null) return Position(blockId: id, offset: 0);
+      final survivor = getBlock(next, id);
+      if (survivor != null && survivor.inlineContent != null) {
+        return Position(
+            blockId: id, offset: inlineContentLength(survivor.inlineContent!));
+      }
     }
     return p;
   }
+}
+
+/// Where an insert replacing [span] goes after the direct [deleteRange] of
+/// it: [fallback] (the caret) for a collapsed span, else the delete's seam
+/// ([deleteRangeSeam] on the PRE-delete [state] — a cross-block delete keeps
+/// the END block).
+Position _deleteSeamOr(State state, Span span, Position fallback) {
+  if (isCollapsed(span)) return fallback;
+  return deleteRangeSeam(state, span) ?? fallback;
+}
+
+/// Whether [_deleteRangeOrSuggest] soft-deletes [range] (a suggesting author
+/// and an editing context at the span's document-order START block) rather
+/// than deleting it for real.
+bool _isSuggestingDelete(State state, Span range, EditorConfig config) =>
+    config.suggestingAuthor != null &&
+    selectionContextOf(state, spanStart(state, range).blockId) != null;
+
+/// [caret] (a position in [prev]) in [next]: itself while its block lives,
+/// else rebased through the paragraphs the edit merged away (a suggesting
+/// delete removing the author's own pending ¶ joins its paragraph into the
+/// next one).
+Position _liveCaret(State prev, State next, Position caret) {
+  if (resolveBlock(next, caret.blockId) != null) return caret;
+  return _ResolveRebase(prev).map(next, caret);
 }
 
 OperationResult _deleteRangeOrSuggest(
@@ -1290,7 +1329,7 @@ EditorState reduceEditor(
       // ignore: avoid_print
       var preparedState = editor.state;
       final dirtyIds = <BlockId>{};
-      var insertionPoint = normalized.anchor;
+      var insertionPoint = _deleteSeamOr(editor.state, span, normalized.anchor);
       if (!isCollapsed(span)) {
         OperationResult deleted;
         try {
@@ -1302,7 +1341,6 @@ EditorState reduceEditor(
         }
         preparedState = deleted.state;
         dirtyIds.addAll(deleted.dirtyIds);
-        insertionPoint = normalized.anchor;
       }
       final inserted = insertInlineImage(
           preparedState,
@@ -1359,7 +1397,7 @@ EditorState reduceEditor(
           selectionBefore: span, coalesceKey: 'command', timestampMs: now);
       var preparedState = editor.state;
       final dirtyIds = <BlockId>{};
-      var insertionPoint = normalized.anchor;
+      var insertionPoint = _deleteSeamOr(editor.state, span, normalized.anchor);
       if (!isCollapsed(span)) {
         final deleted = deleteRange(preparedState, span);
         preparedState = deleted.state;
@@ -1418,8 +1456,10 @@ EditorState reduceEditor(
           return editor;
         }
       }
-      final inserted =
-          insertFootnote(prepared, normalized.anchor, productionAllocator);
+      final inserted = insertFootnote(
+          prepared,
+          _deleteSeamOr(editor.state, span, normalized.anchor),
+          productionAllocator);
       dirty.addAll(inserted.dirtyIds.map(BlockId.new));
       final next = Position(blockId: inserted.firstParagraphId, offset: 0);
       final nextSelection = Selection(anchor: next, focus: next);
@@ -1464,8 +1504,12 @@ EditorState reduceEditor(
           return editor;
         }
       }
-      final created = createTable(prepared, normalized.anchor, action.rows,
-          action.cols, productionAllocator);
+      final created = createTable(
+          prepared,
+          _deleteSeamOr(editor.state, span, normalized.anchor),
+          action.rows,
+          action.cols,
+          productionAllocator);
       dirty.addAll(created.result.dirtyIds);
       final next = created.caretInto;
       final nextSelection = Selection(anchor: next, focus: next);
@@ -1516,7 +1560,7 @@ EditorState reduceEditor(
           selectionBefore: span, coalesceKey: 'command', timestampMs: now);
       var prepared = editor.state;
       final dirty = <BlockId>{};
-      final point = normalized.anchor;
+      final point = _deleteSeamOr(editor.state, span, normalized.anchor);
       if (!isCollapsed(span)) {
         try {
           final deleted = deleteRange(prepared, span);
@@ -1571,7 +1615,7 @@ EditorState reduceEditor(
           selectionBefore: span, coalesceKey: 'command', timestampMs: now);
       var prepared = editor.state;
       final dirty = <BlockId>{};
-      final point = normalized.anchor;
+      final point = _deleteSeamOr(editor.state, span, normalized.anchor);
       if (!isCollapsed(span)) {
         try {
           final deleted = deleteRange(prepared, span);
@@ -2762,13 +2806,14 @@ EditorState reduceEditor(
     if (isCollapsed(norm)) return editor;
     final suggesting = config.suggestingAuthor != null &&
         selectionContextOf(state, spanStart(state, norm).blockId) != null;
-    final collapsed = suggesting
+    final planned = suggesting
         ? clipSpanToText(state, norm).anchor
         : _expandedSpanCollapsePoint(state, norm) ?? spanStart(state, norm);
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
     final result = _deleteRangeOrSuggest(state, norm, config, now);
     if (identical(result.state, state)) return editor;
+    final collapsed = _liveCaret(state, result.state, planned);
     editor.history
         .commit(selectionAfter: Selection(anchor: collapsed, focus: collapsed));
     return EditorState(
@@ -2921,11 +2966,21 @@ EditorState reduceEditor(
         range.anchor.offset == range.focus.offset) return editor;
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'delete', timestampMs: now);
+    // A direct delete collapses to the seam (a cross-block delete keeps the
+    // END block: Backspace at (N, 0) / Delete at (P, len) leave the caret at
+    // (N, len(P)) — port of `mergeAdjacentBlocks`' survivor R).
+    final suggesting = _isSuggestingDelete(editor.state, range, config);
+    final seam = suggesting ? null : deleteRangeSeam(editor.state, range);
     final result = _deleteRangeOrSuggest(editor.state, range, config, now);
     if (identical(result.state, editor.state)) return editor;
-    final collapse = isCollapsed(span) || action is DeleteBackwardAction
-        ? range.anchor
-        : range.focus;
+    final collapse = _liveCaret(
+      editor.state,
+      result.state,
+      seam ??
+          (isCollapsed(span) || action is DeleteBackwardAction
+              ? range.anchor
+              : range.focus),
+    );
     final nextSelection = Selection(anchor: collapse, focus: collapse);
     editor.history.commit(selectionAfter: nextSelection);
     return EditorState(
@@ -2955,12 +3010,18 @@ EditorState reduceEditor(
         range.anchor.offset == range.focus.offset) return editor;
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'delete', timestampMs: now);
+    final suggesting = _isSuggestingDelete(editor.state, range, config);
+    final seam = suggesting ? null : deleteRangeSeam(editor.state, range);
     final result = _deleteRangeOrSuggest(editor.state, range, config, now);
     if (identical(result.state, editor.state)) return editor;
-    final collapse =
-        config.suggestingAuthor != null && action.direction == 'forward'
-            ? range.focus
-            : range.anchor;
+    final collapse = _liveCaret(
+      editor.state,
+      result.state,
+      seam ??
+          (suggesting && action.direction == 'forward'
+              ? range.focus
+              : range.anchor),
+    );
     final nextSelection = Selection(anchor: collapse, focus: collapse);
     editor.history.commit(selectionAfter: nextSelection);
     return EditorState(

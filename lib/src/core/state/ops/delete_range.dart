@@ -10,12 +10,12 @@ import '../block_id.dart';
 import '../block_position.dart';
 import '../block_schema.dart';
 import '../bookmarks.dart';
-import '../break_suggestions.dart';
 import '../embed_content_cascade.dart';
 import '../inline_content.dart';
 import '../span_iteration.dart';
 import '../state.dart';
 import '../tw_doc.dart';
+import 'merge_blocks.dart' show applyJoinFormattingInTx;
 
 // ---------------------------------------------------------------------------
 // Plan
@@ -43,8 +43,9 @@ class SameBlockDeletePlan extends DeleteRangePlan {
 class CrossBlockDeletePlan extends DeleteRangePlan {
   final ResolvedBlockKind kind;
 
-  /// Surviving block ID when at least one endpoint is a text block (anchor when
-  /// anchor is text; focus when anchor is an object and focus is text). Null
+  /// Surviving block ID when at least one endpoint is a text block: the FOCUS
+  /// when it is text (Word: the last ¶ the span needs — ¶A and the crossed ¶s
+  /// are deleted), else the anchor (an object end has no text side). Null
   /// when both endpoints are object blocks and all covered blocks are removed.
   final BlockId? survivorId;
   final BlockId? prevSurvivorId;
@@ -54,10 +55,14 @@ class CrossBlockDeletePlan extends DeleteRangePlan {
   final List<BlockId> deleteIds;
   final Set<BlockId> embedContentIds;
 
-  /// The text block whose ¶ ends the merged survivor (text-to-text spans: the
-  /// focus block). The survivor takes its tracked-change keys
-  /// (`Block.breakSuggestion`), as the anchor's own ¶ is deleted.
-  final BlockId? breakSourceId;
+  /// Text-to-text spans: the anchor, whose ¶ is deleted — the merge-formatting
+  /// rule ([applyJoinFormattingInTx]) writes its type + attrs + `markAttrs`
+  /// onto the surviving focus unless the anchor is left an empty DEFAULT
+  /// paragraph ([joinedAnchorLength] 0). The focus keeps its own ¶ keys.
+  final BlockId? joinedAnchorId;
+
+  /// The anchor's remaining length (`[0, anchor.offset)`) after the cut.
+  final int joinedAnchorLength;
 
   /// Backwards-compatible getters for anchor/focus/intervening.
   BlockId get anchorId => survivorId ?? deleteIds.first;
@@ -72,7 +77,8 @@ class CrossBlockDeletePlan extends DeleteRangePlan {
     required this.mergedItems,
     required this.deleteIds,
     required this.embedContentIds,
-    this.breakSourceId,
+    this.joinedAnchorId,
+    this.joinedAnchorLength = 0,
   });
 }
 
@@ -82,9 +88,15 @@ class CrossBlockDeletePlan extends DeleteRangePlan {
 
 /// Delete the content within [span].
 ///
-/// Preserves anchor survivor polarity for text-to-text spans, supports object
-/// endpoints (`isObjectBlock`) and intervening containers/tables (deleting
-/// their entire subtrees), and keeps partially-covered bookmarks intact.
+/// Cross-block text-to-text spans delete ¶A and every crossed ¶: the FOCUS
+/// block survives (its id, ¶ and tracked-change keys) holding
+/// `anchor[0, anchor.offset) ⊕ focus[focus.offset..)`, and the merge-formatting
+/// rule runs once — the anchor's type + attrs + `markAttrs` are written onto
+/// the focus unless the anchor is left an empty DEFAULT paragraph (Google
+/// Docs / Quill; port of `deleteRange`, `delete-range.ts`). Supports object
+/// endpoints (`isObjectBlock`: removed whole, no join) and intervening
+/// containers/tables (deleting their entire subtrees), and keeps
+/// partially-covered bookmarks intact.
 OperationResult deleteRange(
   State state,
   Span span, {
@@ -105,7 +117,13 @@ OperationResult deleteRange(
   });
 }
 
-/// Compute the caret seam position where the caret lands after deleting [span].
+/// Where a direct [deleteRange] of [span] leaves the caret — the seam, where
+/// the surviving text joins: within one block the span start; cross-block
+/// (end block, start offset) — the end block survives; an OBJECT endpoint
+/// (removed whole) has no text side, so an object start gives (end block, 0),
+/// an object end the start position, two object endpoints the first text block
+/// after the span. A removed bookmark's marker just before the cut goes with
+/// it. Null only when two object endpoints have no text block after them.
 Position? deleteRangeSeam(State state, Span span) {
   final normalized = normalizeSpan(state, span);
   final anchor = resolveBlock(state, normalized.anchor.blockId)?.block;
@@ -137,6 +155,19 @@ Position? deleteRangeSeam(State state, Span span) {
     );
   }
 
+  if (anchor.inlineContent != null && focus.inlineContent != null) {
+    // The focus survives; the seam follows the anchor's remaining prefix.
+    var offset = normalized.anchor.offset;
+    try {
+      final plan = planDeleteRange(state, normalized);
+      if (plan is CrossBlockDeletePlan && plan.joinedAnchorId != null) {
+        offset = plan.joinedAnchorLength;
+      }
+    } on StateError {
+      // An undeletable span: the caller refuses it; the plain offset stands.
+    }
+    return Position(blockId: focus.id, offset: offset);
+  }
   if (anchor.inlineContent != null) {
     return Position(blockId: anchor.id, offset: normalized.anchor.offset);
   }
@@ -172,11 +203,12 @@ void deleteRangeInTx(TwDoc doc, DeleteRangePlan plan) {
         } else {
           survivorMap.remove(BlockFields.nextSiblingId);
         }
-        final breakSource = plan.breakSourceId == null
+        final joinedAnchor = plan.joinedAnchorId == null
             ? null
-            : _getMap(doc, plan.breakSourceId!, plan.kind);
-        if (breakSource != null) {
-          takeBreakSuggestionOf(survivorMap, breakSource);
+            : _getMap(doc, plan.joinedAnchorId!, plan.kind);
+        if (joinedAnchor != null) {
+          applyJoinFormattingInTx(survivorMap, joinedAnchor,
+              leftLength: plan.joinedAnchorLength);
         }
         doc.markDirty(plan.survivorId!.value);
       }
@@ -458,7 +490,8 @@ DeleteRangePlan? planDeleteRange(
   final focusIsText = focusBlock.inlineContent != null;
 
   if (anchorIsText && focusIsText) {
-    // Anchor survives with merged [anchorRemaining, focusRemaining].
+    // The FOCUS survives holding [anchorRemaining, focusRemaining]: ¶A and
+    // the crossed ¶s are deleted (port of `deleteRangeInTx` + `joinWithNext`).
     final aItems = anchorBlock.inlineContent!.items;
     final aLen = inlineContentLength(anchorBlock.inlineContent!);
     final aRes = deleteKeepingBookmarksItems(
@@ -478,7 +511,7 @@ DeleteRangePlan? planDeleteRange(
         state, InlineContent(aRes.deleted), embedContentIds);
     collectEmbedContentSubtreeFromInlineContent(
         state, InlineContent(fRes.deleted), embedContentIds);
-    deleteIds.add(focusBlock.id);
+    deleteIds.add(anchorBlock.id);
 
     final mergedItems = mergeAdjacentTextItems(
       [...aRes.remaining, ...fRes.remaining],
@@ -486,14 +519,15 @@ DeleteRangePlan? planDeleteRange(
     );
     return CrossBlockDeletePlan(
       kind: anchorResolved.kind,
-      survivorId: anchorBlock.id,
+      survivorId: focusBlock.id,
       prevSurvivorId: anchorBlock.prevSiblingId,
       nextSurvivorId: focusBlock.nextSiblingId,
       parentId: parentId,
       mergedItems: mergedItems,
       deleteIds: deleteIds,
       embedContentIds: embedContentIds,
-      breakSourceId: focusBlock.id,
+      joinedAnchorId: anchorBlock.id,
+      joinedAnchorLength: inlineContentLength(InlineContent(aRes.remaining)),
     );
   }
 

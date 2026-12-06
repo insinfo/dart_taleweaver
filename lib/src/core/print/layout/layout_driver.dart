@@ -5,7 +5,6 @@ library;
 
 import '../../components/component_registry.dart';
 import '../../editor/block_parent_lookup.dart';
-import '../../footnotes/collect_anchors.dart';
 import '../../footnotes/policy.dart';
 import '../../footnotes/types.dart';
 import '../../layout/hyphenator.dart';
@@ -28,6 +27,7 @@ import 'page_box.dart';
 import 'page_config.dart';
 import 'page_of_field_target.dart';
 import 'pagination.dart';
+import 'physicalize_vertical.dart';
 import 'resolve_page_fields.dart';
 import 'substitute_layout_fields.dart';
 import 'template_layout.dart';
@@ -71,7 +71,7 @@ class _CachedBlockLayout {
 class LayoutDriver {
   final LayoutConfig config;
 
-  RenderNode? _prevRender;
+  RenderOutput? _prevOutput;
   RenderNode? _prevCascaded;
   final Map<String, _CachedBlockLayout> _blockCache = {};
   List<PageBox> _pages = const [];
@@ -91,6 +91,12 @@ class LayoutDriver {
   /// The most recently computed cascaded render tree, if any.
   RenderNode? get lastCascaded => _prevCascaded;
 
+  /// The most recent render cycle's full output (main tree, footnote bodies,
+  /// anchors + numbers). The next incremental [layout] renders against it
+  /// (`renderStateIncremental(prev: …)`), so a footnote-bearing document
+  /// reuses the cached anchor list when no anchor can have changed (FN-8).
+  RenderOutput? get lastRenderOutput => _prevOutput;
+
   /// Cumulative block-level layout cache hits across [layout] calls.
   int get cacheHits => _cacheHits;
 
@@ -99,7 +105,7 @@ class LayoutDriver {
 
   /// Clear all render and block-level layout caches.
   void invalidateAll() {
-    _prevRender = null;
+    _prevOutput = null;
     _prevCascaded = null;
     _blockCache.clear();
     _footnotePageNumbers = null;
@@ -117,12 +123,17 @@ class LayoutDriver {
     if (dirtyIds != null && dirtyIds.isEmpty && _pages.isNotEmpty) {
       return _pages;
     }
-    final anchors = collectFootnoteAnchors(state);
     final policy = documentFootnotePolicy(state);
+    if (policy.reset != 'restart-per-page') _footnotePageNumbers = null;
+    final pages = _layoutPass(state, dirtyIds, policy);
+    // The render cycle's anchor list (reused from the previous cycle when no
+    // anchor can have changed — FN-8), not a fresh O(N) walk.
+    final anchors = _prevOutput!.footnoteAnchors;
     final perPage = anchors.isNotEmpty && policy.reset == 'restart-per-page';
-    if (!perPage) _footnotePageNumbers = null;
-    final pages = _layoutPass(state, dirtyIds, anchors, policy);
-    if (!perPage) return pages;
+    if (!perPage) {
+      _footnotePageNumbers = null;
+      return pages;
+    }
 
     // restart-per-page: the call markers' numbers depend on the pages their
     // anchors land on. Re-render the anchor hosts once with the resolved
@@ -131,8 +142,7 @@ class LayoutDriver {
     final hostPages = _anchorHostPages(state, anchors);
     if (_samePages(hostPages, _footnotePageNumbers)) return pages;
     _footnotePageNumbers = hostPages;
-    return _layoutPass(
-        state, {for (final a in anchors) a.blockId}, anchors, policy);
+    return _layoutPass(state, {for (final a in anchors) a.blockId}, policy);
   }
 
   /// Anchor host → first page of its top-level block on [_pages].
@@ -156,37 +166,24 @@ class LayoutDriver {
     return out;
   }
 
-  List<PageBox> _layoutPass(State state, Set<BlockId>? dirtyIds,
-      List<FootnoteAnchorRef> anchors, FootnoteNumberingPolicy policy) {
-    final pageNumbers = _footnotePageNumbers;
-    final rendered = dirtyIds != null && _prevRender != null
-        ? renderStateIncremental(
-            state,
-            config.registry,
-            prevRoot: _prevRender,
-            dirtyIds: dirtyIds,
-            suggestionView: config.suggestionView,
-            pageNumbers: pageNumbers,
-          )
-        : renderState(
-            state,
-            config.registry,
-            suggestionView: config.suggestionView,
-            pageNumbers: pageNumbers,
-          );
-    final rawNext = rendered.root;
-
-    final cascaded = renderCascadedIncremental(
+  List<PageBox> _layoutPass(
+      State state, Set<BlockId>? dirtyIds, FootnoteNumberingPolicy policy) {
+    // One render + cascade per pass, incremental against the previous cycle
+    // (its full output threads the FN-8 footnote anchor reuse).
+    final cycle = renderCascadedCycle(
       state: state,
       registry: config.registry,
-      oldRender: _prevRender,
-      oldCascaded: _prevCascaded,
+      prev: _prevOutput,
+      prevCascaded: _prevCascaded,
       dirtyIds: dirtyIds,
       suggestionView: config.suggestionView,
-      pageNumbers: pageNumbers,
+      pageNumbers: _footnotePageNumbers,
     );
+    final rendered = cycle.output;
+    final cascaded = cycle.cascaded;
+    final anchors = rendered.footnoteAnchors;
 
-    _prevRender = rawNext;
+    _prevOutput = rendered;
     _prevCascaded = cascaded;
 
     final contentWidth = config.pageConfig.contentWidth;
@@ -381,7 +378,7 @@ class LayoutDriver {
 
     // Late binding: page-mode cross-references (body, TOC, templates) and
     // page fields take their values from the converged pagination.
-    _pages = substituteFieldRuns(
+    _pages = physicalizeVerticalPages(substituteFieldRuns(
       pages,
       layoutFieldRunResolver(
         plan: index,
@@ -390,7 +387,7 @@ class LayoutDriver {
         globalFieldValues: globalFieldValues,
       ),
       shaper: config.shaper,
-    );
+    ));
     return _pages;
   }
 

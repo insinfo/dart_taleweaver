@@ -297,12 +297,14 @@ void main() {
         ),
       );
 
+      // TS merge convention: ¶first goes, the paragraph after it survives
+      // holding [...first, ...second]; the caret goes to the seam there.
       expect(res.removedBoundary, isNotNull);
-      expect(res.removedBoundary!.survivorId, firstId);
+      expect(res.removedBoundary!.survivorId, secondId);
       expect(res.removedBoundary!.offset, 5);
-      expect(getBlock(res.state, secondId), isNull);
+      expect(getBlock(res.state, firstId), isNull);
       expect(
-        (getBlock(res.state, firstId)!.inlineContent!.items.single as TextItem)
+        (getBlock(res.state, secondId)!.inlineContent!.items.single as TextItem)
             .text,
         'HelloWorld',
       );

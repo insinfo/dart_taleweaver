@@ -1,6 +1,6 @@
 /// Merge two adjacent leaf siblings into one block.
 ///
-/// Port of `ops/merge-blocks.ts`.
+/// Port of `ops/merge-blocks.ts` (+ `joinWithNext`, `flow-ops.ts`).
 library;
 
 import '../assert_same_tree.dart';
@@ -21,19 +21,28 @@ import 'remove_block.dart';
 // Plan
 // ---------------------------------------------------------------------------
 
+/// Pre-computed mutation plan for [mergeAdjacentBlocksInTx] (plain data): the
+/// two blocks + their tree.
 class MergeBlocksPlan {
   final BlockId leftId;
   final BlockId rightId;
   final ResolvedBlockKind kind;
-  final BlockId parentId;
-  final BlockId? rightNextId;
 
   const MergeBlocksPlan({
     required this.leftId,
     required this.rightId,
     required this.kind,
-    required this.parentId,
-    this.rightNextId,
+  });
+}
+
+/// [mergeAdjacentBlocks]' result: the surviving block R (the caret's home).
+class MergeBlocksResult extends OperationResult {
+  final BlockId survivorId;
+
+  const MergeBlocksResult({
+    required super.state,
+    required super.dirtyIds,
+    required this.survivorId,
   });
 }
 
@@ -41,65 +50,155 @@ class MergeBlocksPlan {
 // Operation
 // ---------------------------------------------------------------------------
 
-/// Merge two adjacent leaf siblings into one block. Left wins.
-OperationResult mergeAdjacentBlocks(
+/// Merge two adjacent leaf siblings (Word): delete ¶L. The survivor is R —
+/// the paragraph whose ¶ now ends the joined content `[...L, ...R]`; L leaves
+/// the read model. L's type + attrs + ¶ character props (`markAttrs`) are
+/// written onto R as a key-wise diff (Google Docs / Quill: the first
+/// paragraph's formatting wins — which also covers an empty R), except when L
+/// is an EMPTY DEFAULT paragraph: it is removed and R keeps its formatting.
+/// R keeps its id, its ¶ and the ¶'s tracked-change keys
+/// (`Block.breakSuggestion`); ¶L's keys go with it.
+///
+/// Throws if either block does not exist, `leftId == rightId`, either is a
+/// container, they have different parents, or they are not adjacent siblings.
+///
+/// Composition: [mergeAdjacentBlocksInTx] runs inside a caller's transaction.
+MergeBlocksResult mergeAdjacentBlocks(
   State state,
   BlockId leftId,
   BlockId rightId, {
   Map<String, AttrEqualsFn>? customEquals,
 }) {
   final plan = planMergeAdjacentBlocks(state, leftId, rightId);
-  return applyOperation(state, (doc) {
+  final r = applyOperation(state, (doc) {
     mergeAdjacentBlocksInTx(doc, plan, customEquals: customEquals);
   });
+  return MergeBlocksResult(
+    state: r.state,
+    dirtyIds: r.dirtyIds,
+    survivorId: plan.rightId,
+  );
 }
 
+/// Applies a pre-computed [MergeBlocksPlan] inside an already-open
+/// transaction (it does NOT open one). Reads both blocks' LIVE entries, so it
+/// composes after prior in-tx ops on either block.
 void mergeAdjacentBlocksInTx(
   TwDoc doc,
   MergeBlocksPlan plan, {
   Map<String, AttrEqualsFn>? customEquals,
 }) {
-  final leftMap = _getMap(doc, plan.leftId, plan.kind);
-  final rightMap = _getMap(doc, plan.rightId, plan.kind);
-  if (leftMap == null || rightMap == null) return;
+  joinWithNextInTx(doc, plan.leftId, plan.kind, customEquals: customEquals);
+}
 
-  final leftItems = (leftMap[BlockFields.inlineContent] as InlineContent).items;
-  final rightItems =
-      (rightMap[BlockFields.inlineContent] as InlineContent).items;
+/// MERGE [leftId] with the text block after it (port of `joinWithNext`,
+/// `flow-ops.ts`, on the Dart block tree): delete ¶L. The survivor is R, L's
+/// next sibling, holding `[...L, ...R]` (adjacent equal-attrs runs read as
+/// one); L is removed from its tree and R takes L's place in the sibling
+/// chain. The merge-formatting rule ([applyJoinFormattingInTx]) writes L's
+/// type + attrs + `markAttrs` onto R unless L is an EMPTY DEFAULT paragraph.
+/// R keeps its ¶'s tracked-change keys. Returns R's id, or null when nothing
+/// merged (L is not a text leaf, or no text leaf follows it in its parent).
+/// MUST run inside a transaction.
+BlockId? joinWithNextInTx(
+  TwDoc doc,
+  BlockId leftId,
+  ResolvedBlockKind kind, {
+  Map<String, AttrEqualsFn>? customEquals,
+}) {
+  final leftMap = _getMap(doc, leftId, kind);
+  final leftContent = leftMap?[BlockFields.inlineContent];
+  if (leftMap == null || leftContent is! InlineContent) return null;
+  final rightIdVal = leftMap[BlockFields.nextSiblingId];
+  if (rightIdVal is! String) return null;
+  final rightId = BlockId(rightIdVal);
+  final rightMap = _getMap(doc, rightId, kind);
+  final rightContent = rightMap?[BlockFields.inlineContent];
+  if (rightMap == null ||
+      rightContent is! InlineContent ||
+      rightMap[BlockFields.firstChildId] is String) {
+    return null;
+  }
 
-  final merged = mergeAdjacentTextItems(
-    [...leftItems, ...rightItems],
+  rightMap[BlockFields.inlineContent] = InlineContent(mergeAdjacentTextItems(
+    [...leftContent.items, ...rightContent.items],
     customEquals: customEquals,
-  );
+  ));
+  applyJoinFormattingInTx(rightMap, leftMap,
+      leftLength: inlineContentLength(leftContent));
+  doc.markDirty(rightId.value);
 
-  leftMap[BlockFields.inlineContent] = InlineContent(merged);
-  leftMap[BlockFields.nextSiblingId] = plan.rightNextId?.value;
-  // ¶L is deleted (its tracked-change keys with it); the merged paragraph ends
-  // with ¶R, so the survivor takes R's keys.
-  takeBreakSuggestionOf(leftMap, rightMap);
-  doc.markDirty(plan.leftId.value);
-
-  if (plan.rightNextId != null) {
-    final nextMap = _getMap(doc, plan.rightNextId!, plan.kind);
-    if (nextMap != null) {
-      nextMap[BlockFields.prevSiblingId] = plan.leftId.value;
-      doc.markDirty(plan.rightNextId!.value);
+  // R takes L's place in the sibling chain.
+  final prevId = leftMap[BlockFields.prevSiblingId];
+  if (prevId is String) {
+    rightMap[BlockFields.prevSiblingId] = prevId;
+    final prevMap = _getMap(doc, BlockId(prevId), kind);
+    if (prevMap != null) {
+      prevMap[BlockFields.nextSiblingId] = rightId.value;
+      doc.markDirty(prevId);
     }
   } else {
-    final parentMap = _getMap(doc, plan.parentId, plan.kind);
-    if (parentMap != null) {
-      parentMap[BlockFields.lastChildId] = plan.leftId.value;
-      doc.markDirty(plan.parentId.value);
+    rightMap.remove(BlockFields.prevSiblingId);
+    final parentId = leftMap[BlockFields.parentId];
+    if (parentId is String) {
+      final parentMap = _getMap(doc, BlockId(parentId), kind);
+      if (parentMap != null) {
+        parentMap[BlockFields.firstChildId] = rightId.value;
+        doc.markDirty(parentId);
+      }
     }
   }
 
-  _deleteFromTree(doc, plan.rightId, plan.kind);
+  _deleteFromTree(doc, leftId, kind);
+  return rightId;
+}
+
+/// The merge-formatting rule of a join (port of `joinWithNext`'s `lWins`,
+/// Google Docs / Quill): the FIRST paragraph's formatting wins — L's type,
+/// attrs and ¶ character props (`markAttrs`) are written onto the survivor
+/// (raw block maps, inside an open transaction) key-wise, the survivor's keys
+/// L lacks cleared — except when L is an EMPTY DEFAULT paragraph (a plain
+/// `paragraph` with no block attrs and [leftLength] 0): then the survivor
+/// keeps its own formatting. The survivor's ¶ keys are never touched.
+void applyJoinFormattingInTx(
+  Map<String, dynamic> survivor,
+  Map<String, dynamic> left, {
+  required int leftLength,
+}) {
+  final lType = left[BlockFields.type];
+  final lAttrs = _attrsRecord(left[BlockFields.attrs]);
+  final lWins = leftLength > 0 ||
+      (lType ?? 'paragraph') != 'paragraph' ||
+      lAttrs.isNotEmpty;
+  if (!lWins) return;
+  if (lType is String && survivor[BlockFields.type] != lType) {
+    survivor[BlockFields.type] = lType;
+  }
+  survivor[BlockFields.attrs] = lAttrs;
+  final lMark = _attrsRecord(left[BlockFields.markAttrs]);
+  if (lMark.isEmpty) {
+    survivor.remove(BlockFields.markAttrs);
+  } else {
+    survivor[BlockFields.markAttrs] = Map<String, dynamic>.unmodifiable(lMark);
+  }
+}
+
+/// A raw attrs bag as a plain record (null values dropped, as
+/// `diffWriteAttrs`).
+Map<String, dynamic> _attrsRecord(Object? raw) {
+  if (raw is! Map) return <String, dynamic>{};
+  return <String, dynamic>{
+    for (final e in raw.entries)
+      if (e.value != null) e.key as String: e.value,
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Planner
 // ---------------------------------------------------------------------------
 
+/// Validate the requested merge against the pre-mutation [state] and produce
+/// a [MergeBlocksPlan]. Throws on every condition [mergeAdjacentBlocks] lists.
 MergeBlocksPlan planMergeAdjacentBlocks(
   State state,
   BlockId leftId,
@@ -132,11 +231,13 @@ MergeBlocksPlan planMergeAdjacentBlocks(
   }
 
   if (left.parentId != right.parentId) {
-    throw StateError('mergeAdjacentBlocks: blocks have different parents');
+    throw StateError('mergeAdjacentBlocks: blocks "$leftId" and "$rightId" '
+        'have different parents ("${left.parentId}" vs "${right.parentId}")');
   }
 
   if (left.nextSiblingId != rightId || right.prevSiblingId != leftId) {
-    throw StateError('mergeAdjacentBlocks: blocks are not adjacent siblings');
+    throw StateError('mergeAdjacentBlocks: blocks "$leftId" and "$rightId" '
+        'are not adjacent siblings');
   }
 
   if (left.parentId == null) {
@@ -145,13 +246,7 @@ MergeBlocksPlan planMergeAdjacentBlocks(
 
   assertSameTree(state, leftId, rightId, opName: 'mergeAdjacentBlocks');
 
-  return MergeBlocksPlan(
-    leftId: leftId,
-    rightId: rightId,
-    kind: kind,
-    parentId: left.parentId!,
-    rightNextId: right.nextSiblingId,
-  );
+  return MergeBlocksPlan(leftId: leftId, rightId: rightId, kind: kind);
 }
 
 // ---------------------------------------------------------------------------
@@ -305,8 +400,10 @@ class ParagraphMarkRemoval {
 }
 
 /// Delete ¶[ownerId] for real (port of `deleteParagraphMarkInTx`): the merge
-/// rule when a paragraph follows (the survivor keeps [ownerId], takes the next
-/// paragraph's ¶ and its keys); an EMPTY paragraph before an object that does
+/// rule when a paragraph follows ([joinWithNextInTx]: the NEXT paragraph
+/// survives with its id, ¶ and keys, holding [ownerId]'s content first, and
+/// takes [ownerId]'s formatting unless that is an empty default paragraph);
+/// an EMPTY paragraph before an object that does
 /// not follow an object is removed; a section-end ¶ removes the section break
 /// (the sections merge). The Dart section break never splits a paragraph, so
 /// undoing a suggested break (an insertion reject, the author's own pending
@@ -362,7 +459,7 @@ ParagraphMarkRemoval deleteParagraphMark(
         dirtyIds: {...sectionsOnly.result.dirtyIds, ...joined.dirtyIds},
       ),
       deleted: true,
-      survivorId: left.id,
+      survivorId: joined.survivorId,
       offset: inlineContentLength(left.inlineContent!),
     );
   }
@@ -378,7 +475,7 @@ ParagraphMarkRemoval deleteParagraphMark(
     return ParagraphMarkRemoval(
       result: r,
       deleted: true,
-      survivorId: owner.id,
+      survivorId: r.survivorId,
       offset: joinOffset,
     );
   }
