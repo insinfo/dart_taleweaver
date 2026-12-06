@@ -143,7 +143,7 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
     Iterable<DecorationPaintRect> decorations = const [],
     String selectionColor = 'rgba(80, 140, 255, 0.28)',
     String caretColor = '#1d4ed8',
-    String footnoteSeparatorColor = '#94a3b8'}) {
+    String? footnoteSeparatorColor}) {
   context.save();
   try {
     _paintHighlightBand(context, suggestionHighlights, suggestionHighlightFill,
@@ -162,7 +162,9 @@ void paintPage(web.CanvasRenderingContext2D context, PageBox page,
       }
       context.restore();
     }
-    if (page.footnoteSlot != null) {
+    // TS no longer paints a footnote separator rule (the slot just reserves
+    // the gap); a host may opt back in by passing [footnoteSeparatorColor].
+    if (page.footnoteSlot != null && footnoteSeparatorColor != null) {
       _paintFootnoteSeparator(
         context,
         page.x + page.footnoteSlot!.x,
@@ -202,7 +204,7 @@ void paintCanvas(web.HTMLCanvasElement canvas, Iterable<PageBox> pages,
     Iterable<DecorationPaintRect> decorations = const [],
     String selectionColor = 'rgba(80, 140, 255, 0.28)',
     String caretColor = '#1d4ed8',
-    String footnoteSeparatorColor = '#94a3b8'}) {
+    String? footnoteSeparatorColor}) {
   final context = canvas.getContext('2d');
   if (context is! web.CanvasRenderingContext2D) {
     throw StateError('CanvasRenderingContext2D is unavailable');
@@ -270,6 +272,18 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
   }
   if (style is ComputedStyle && box is! TextRunBox && box is! LineBox) {
     _paintBorders(context, x, y, box.width, box.height, style);
+  }
+  if (box is MarkerBox) {
+    // TS marker arm: a generated glyph (footnote body number, list marker)
+    // painted as text in its own style. Boundary marks (¶ / section-break
+    // labels) are drawn by the decoration/boundary-mark painters instead.
+    if (box.isBoundaryMark || box.text.isEmpty) return;
+    if (style is ComputedStyle) {
+      context.fillStyle = style.color.toJS;
+      context.font = buildCssFontStringFromComputed(style);
+    }
+    context.fillText(box.text, x, y + box.height);
+    return;
   }
   if (box is TextRunBox) {
     if (style is ComputedStyle) {

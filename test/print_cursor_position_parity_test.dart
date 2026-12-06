@@ -11,7 +11,6 @@ import 'dart:math' as math;
 
 import 'package:taleweaver/src/core/footnotes/collect_anchors.dart';
 import 'package:taleweaver/src/core/print/cursor/line_navigation.dart';
-import 'package:taleweaver/src/core/print/layout/pagination.dart';
 import 'package:taleweaver/src/core/print/layout/virtual_layout_tree.dart';
 import 'package:taleweaver/src/core/state/ops/create_table.dart';
 import 'package:taleweaver/src/core/state/ops/insert_footnote.dart'
@@ -40,15 +39,6 @@ PixelPosition? px(State s, Object layout, String id, int offset,
         {int? hint, String? affinity}) =>
     resolvePixelPosition(s, pos(id, offset), layout,
         shaper: mockShaper, caretPageHint: hint, caretAffinity: affinity);
-
-const _hangSkip =
-    'Dart IFC wraps an over-long run of trailing spaces onto continuation '
-    'lines instead of hanging them on one line clamped at the content edge '
-    '(TS #338/#340 hang+clamp model); layout-side gap';
-
-const _collapse =
-    'Dart IFC does not implement white-space:normal collapsing (leading/'
-    'inter-word spaces keep their advance); TS-only layout feature';
 
 void main() {
   group('cursor-position.test.ts: resolvePixelPosition (new)', () {
@@ -93,7 +83,7 @@ void main() {
       expect(px(s, l, 'p', 3)!.x, 0);
       expect(px(s, l, 'p', 4)!.x, 8);
       expect(px(s, l, 'p', 8)!.x, 40);
-    }, skip: _collapse);
+    });
 
     test(
         '#308: caret at every offset of an all-whitespace paragraph under normal lands at x=0',
@@ -103,7 +93,7 @@ void main() {
       for (final off in [0, 1, 2, 3]) {
         expect(px(s, l, 'p', off)!.x, 0);
       }
-    }, skip: _collapse);
+    });
 
     test(
         "offset inside a collapsed inter-word whitespace tail clamps to the run's right edge",
@@ -114,7 +104,7 @@ void main() {
       expect(px(s, l, 'p', 18)!.x, 144);
       expect(px(s, l, 'p', 19)!.x, 144);
       expect(px(s, l, 'p', 27)!.x, 208);
-    }, skip: _collapse);
+    });
 
     String twoHundred() => List.filled(20, 'abcdefghi ').join();
 
@@ -214,9 +204,7 @@ void main() {
       expect(px(s, l, 'p', 0)!.x, 0);
       expect(px(s, l, 'p', 1)!.x, 8);
       expect(px(s, l, 'p', 2)!.x, 24);
-    },
-        skip: 'Dart span IFC (ifc.dart) does not apply text-transform to runs '
-            '(no display string / sourceDisplayLengths); layout-side gap');
+    });
 
     test(
         'leaves the caret unchanged for a 1:1 transform (uppercase, no length change)',
@@ -444,7 +432,7 @@ void main() {
       for (var off = 4; off <= 4 + n; off++) {
         expect(px(s, l, 'p', off)!.x, lessThanOrEqualTo(edge + eps));
       }
-    }, skip: _hangSkip);
+    });
 
     test(
         'the END offset (after all N spaces) resolves exactly to the content edge',
@@ -452,7 +440,7 @@ void main() {
       final s = singleParagraph('word${' ' * n}');
       final l = layoutPages(s, inlineSize: 80);
       expect(px(s, l, 'p', 4 + n)!.x, closeTo(contentEdgeOf(l), 1e-6));
-    }, skip: _hangSkip);
+    });
 
     test('NO-REGRESSION: a normal word caret (no clamp needed) is unchanged',
         () {
@@ -477,7 +465,7 @@ void main() {
           shaper: mockShaper)!;
       expect(hit.position.blockId, bid('p'));
       expect(hit.position.offset, 4 + n);
-    }, skip: _hangSkip);
+    });
   });
 
   group(
@@ -514,7 +502,7 @@ void main() {
       final r = px(s, l, 'p', 22)!;
       expect(r.x, greaterThanOrEqualTo(left - eps));
       expect(r.x, lessThanOrEqualTo(right + eps));
-    }, skip: _hangSkip);
+    });
   });
 
   group(
@@ -547,7 +535,7 @@ void main() {
       for (var off = lead.length + 4; off <= total; off++) {
         expect(px(s, l, 'p', off)!.x, lessThanOrEqualTo(edge + eps));
       }
-    }, skip: _hangSkip);
+    });
 
     test(
         'the END offset (after all inline trailing spaces) resolves to the content edge',
@@ -555,7 +543,7 @@ void main() {
       final s = doc();
       final l = layoutPages(s, inlineSize: 72);
       expect(px(s, l, 'p', total)!.x, closeTo(contentEdgeOf(l), 1e-6));
-    }, skip: _hangSkip);
+    });
   });
 
   // ───────────────────────── soft-hyphen-caret.test.ts ─────────────────────
@@ -955,11 +943,13 @@ void main() {
   pagedSuites();
 }
 
-const _driverCountSkip =
-    'Dart VirtualLayoutTree exposes no page plan and no getPage driver '
-    'counter (TS __getGetPageDriverCountForTest); CursorPagePlan derives '
-    'block spans by materializing every page, so a materialization-count '
-    'assertion is not representable';
+/// Page materializations [body] drives on [tree] (TS
+/// `__getGetPageDriverCountForTest` around the call).
+int drivenPages(VirtualLayoutTree tree, void Function() body) {
+  final before = tree.materializationCount;
+  body();
+  return tree.materializationCount - before;
+}
 
 /// Field-wise view of a [PixelPosition] (TS `toEqual` on the plain object).
 Map<String, num>? pxFields(PixelPosition? p) => p == null
@@ -974,28 +964,6 @@ Map<String, num>? pxFields(PixelPosition? p) => p == null
         'lineMarginBottom': p.lineMarginBottom,
         'pageIndex': p.pageIndex,
       };
-
-/// A BlockBox wrapping driver-laid [children] (zero-margin, horizontal-tb).
-BlockBox wrapBlock(String key, List<LayoutBox> children, double width) {
-  var h = 0.0;
-  for (final c in children) {
-    h = math.max(h, c.blockOffset + c.blockSize);
-  }
-  return BlockBox(
-      key: key,
-      inlineOffset: 0,
-      blockOffset: 0,
-      inlineSize: width,
-      blockSize: h,
-      x: 0,
-      y: 0,
-      width: width,
-      height: h,
-      writingMode: WritingMode.horizontalTb,
-      direction: Direction.ltr,
-      children: children,
-      ownerBlockId: bid(key));
-}
 
 /// The same page with no content and no slots: every plan resolver misses
 /// (TS `withUnmappedPlan`).
@@ -1124,11 +1092,21 @@ void pagedSuites() {
       'cursor-position-virtual.test.ts: resolvePixelPosition (virtual tree) — materializes only the cursor page',
       () {
     test('a caret on a single-page block positions exactly ONE page (not all)',
-        () {},
-        skip: _driverCountSkip);
+        () {
+      final texts = [for (var i = 0; i < 30; i++) 'para $i'];
+      final b = vBuild(texts);
+      final totalPages = b.v.pageCount;
+      expect(totalPages, greaterThan(3));
+      final lastBlock = 'p${texts.length - 1}';
+      final targetPage = b.v.pageIndexOfBlock(bid(lastBlock));
+      expect(targetPage, greaterThan(0));
+      PixelPosition? got;
+      final driven = drivenPages(b.v, () => got = px(b.s, b.v, lastBlock, 2));
+      expect(got, isNotNull);
+      expect(driven, 1);
+      expect(driven, lessThan(totalPages));
+    });
 
-    // Part (1) (oracle equivalence + page span) is ported; part (2) (fresh
-    // driver counts) is not representable — see [_driverCountSkip].
     test(
         "a caret on a block whose FIRST page is N>0 materializes only the block's own page(s) — never pages 0..N-1",
         () {
@@ -1149,12 +1127,36 @@ void pagedSuites() {
         final oracle = px(b.s, positioned, lastBlock, offset);
         expect(pxFields(got), pxFields(oracle), reason: 'offset $offset');
       }
+
+      // (2) Driver count on a FRESH tree: exactly the block's own page(s),
+      // never pages 0..N-1.
+      for (final offset in [0, lastOffset]) {
+        final fresh = vBuild(texts);
+        final span = fresh.v.pageSpanOfBlock(bid(lastBlock));
+        expect(span, isNotNull);
+        final ownPageCount = span!.last - span.first + 1;
+        PixelPosition? got;
+        final driven = drivenPages(
+            fresh.v, () => got = px(fresh.s, fresh.v, lastBlock, offset));
+        expect(got, isNotNull);
+        expect(driven, ownPageCount, reason: 'offset $offset driver count');
+        expect(driven, lessThanOrEqualTo(span.first));
+      }
     });
 
     test(
         'a multi-page-spanning block resolves a near-end caret by materializing few pages (NOT all)',
-        () {},
-        skip: _driverCountSkip);
+        () {
+      final totalSpan = spanning(600).v.pageCount;
+      expect(totalSpan, greaterThan(2));
+      final fresh = spanning(600);
+      PixelPosition? got;
+      final driven =
+          drivenPages(fresh.v, () => got = px(fresh.s, fresh.v, 'p0', 595));
+      expect(got, isNotNull);
+      expect(driven, 1);
+      expect(driven, lessThan(totalSpan));
+    });
   });
 
   // ---------------------------------------------------------------------
@@ -1358,41 +1360,12 @@ void pagedSuites() {
   // ---------------------------------------------------------------------
   // cursor-footnote-page.test.ts
   //
-  // Dart's LayoutDriver / VirtualLayoutTree produce no footnote slots; the
-  // only footnote-slot producer is `paginateBlockWithFootnotes`, fed here
-  // with driver-laid body / footnote-body boxes. The pages are wrapped in a
-  // [PageListSource] so the cursor runs its PAGED (per-page plan) path.
+  // Built through the PRODUCTION footnote producer: a [VirtualLayoutTree]
+  // reserves the footnote slots (TS `resolveFootnotes`) and the cursor runs
+  // its per-page plan path ([VirtualTreePageSource]).
   // ---------------------------------------------------------------------
   final fnCfg =
       pageConfigWith(width: 320, height: 400, top: 60, bottom: 60, pageGap: 24);
-
-  /// Lay [blocks] (children of a synthetic root) at [width] and wrap the
-  /// resulting top-level boxes as one BlockBox keyed [key].
-  BlockBox laidOut(String key, List<B> children, double width) {
-    final s = buildDoc([const B('__root', 'document'), ...children]);
-    final page = layoutPages(s, inlineSize: width).single;
-    return wrapBlock(key, page.children, width);
-  }
-
-  List<PageBox> paginateWithFootnotes(
-      State s, PrintLayoutConfig cfg, Map<String, List<B>> fnBodies) {
-    final width = cfg.pageSize.width - cfg.margins.left - cfg.margins.right;
-    final page = layoutPages(s, inlineSize: width).single;
-    return paginateBlockWithFootnotes(
-        block: wrapBlock('doc', page.children, width),
-        config: cfg,
-        anchors: collectFootnoteAnchors(s),
-        bodies: {
-          for (final e in fnBodies.entries)
-            bid(e.key): laidOut(
-                e.key,
-                [
-                  for (final b in e.value)
-                    B(b.id, b.type, parent: '__root', inline: b.inline)
-                ],
-                width),
-        });
-  }
 
   InlineItem fnAnchor(String body) => EmbedItem(
       embedType: footnoteAnchorEmbedType, properties: {'contentBlockId': body});
@@ -1411,13 +1384,8 @@ void pagedSuites() {
     ]);
     expect(collectFootnoteAnchors(s).map((a) => a.contentBlockId.value),
         ['fn-body']);
-    final pages = paginateWithFootnotes(s, fnCfg, {
-      'fn-body': [
-        B('fn-body-p', 'paragraph',
-            parent: 'fn-body', inline: txt(footnoteText))
-      ],
-    });
-    return (s: s, source: PageListSource(pages));
+    final tree = VirtualLayoutTree(state: s, driver: driverFor(fnCfg));
+    return (s: s, source: VirtualTreePageSource(tree));
   }
 
   group(
@@ -1497,8 +1465,8 @@ void pagedSuites() {
       expect(collectFootnoteAnchors(s).map((a) => a.contentBlockId.value),
           [fnSplit]);
       final splitCfg = pageConfigWith(width: 600, height: 64, pageGap: 20);
-      final source = PageListSource(
-          paginateWithFootnotes(s, splitCfg, {fnSplit: fnParas}));
+      final source = VirtualTreePageSource(
+          VirtualLayoutTree(state: s, driver: driverFor(splitCfg)));
       List<int> pagesCarrying(String id) => [
             for (var i = 0; i < source.pageCount; i++)
               if (getLineIndex(source.getPage(i)).linesOf(bid(id)).isNotEmpty) i
@@ -1687,8 +1655,13 @@ void pagedSuites() {
 
     test(
         'drives exactly one page for a slot-root caret (fast path, never the whole doc)',
-        () {},
-        skip: _driverCountSkip);
+        () {
+      final b = headerDoc(bodyText: 'body', headerText: 'header');
+      PixelPosition? got;
+      final driven = drivenPages(b.v, () => got = px(b.s, b.v, 'hdr-p', 2));
+      expect(got, isNotNull);
+      expect(driven, 1);
+    });
   });
 
   group(
@@ -1739,8 +1712,8 @@ void pagedSuites() {
   //
   // The footer is tagged through `section` attrs (see header-slot note).
   // `footerCarriesFromPage: 1` is modelled with a leading footer-less
-  // section exactly filling page 0. Driver-count assertions are dropped
-  // ([_driverCountSkip]); the page/offset assertions are kept.
+  // section exactly filling page 0. Driver counts read
+  // [VirtualLayoutTree.materializationCount] ([drivenPages]).
   // ---------------------------------------------------------------------
   final ftrCfg =
       pageConfigWith(width: 320, height: 160, top: 24, bottom: 24, pageGap: 24);
@@ -1808,8 +1781,15 @@ void pagedSuites() {
     });
 
     test('uses getPage (NOT the whole document): the driver count stays small',
-        () {},
-        skip: _driverCountSkip);
+        () {
+      final b = footerDoc(bodyParagraphs: 20, footerText: 'Page footer');
+      PixelPosition? got;
+      final driven =
+          drivenPages(b.v, () => got = px(b.s, b.v, 'ftr-root', 2, hint: 1));
+      expect(got, isNotNull);
+      expect(driven, lessThanOrEqualTo(2));
+      expect(driven, lessThan(b.v.pageCount));
+    });
   });
 
   group(
@@ -1819,10 +1799,13 @@ void pagedSuites() {
         'caret on the footer PARAGRAPH child + hint=1 resolves on page 1 via the parent-walk',
         () {
       final b = footerDoc(bodyParagraphs: 20, footerText: 'Page footer');
-      final got = px(b.s, b.v, 'ftr-para', 3, hint: 1);
+      PixelPosition? got;
+      final driven =
+          drivenPages(b.v, () => got = px(b.s, b.v, 'ftr-para', 3, hint: 1));
       expect(got, isNotNull);
       expect(got!.pageIndex, 1);
-      expect(got.x, closeTo(24, 1e-5));
+      expect(got!.x, closeTo(24, 1e-5));
+      expect(driven, lessThan(b.v.pageCount));
     });
 
     test(
@@ -1842,31 +1825,41 @@ void pagedSuites() {
         'moveToLine (Down) on a page-2 footer stays on page 2 (single-line footer no-op, resolved on the hinted page)',
         () {
       final b = footerDoc(bodyParagraphs: 10, footerText: 'Page footer');
-      expect(
-          moveToLine(b.s, pos('ftr-para', 0), b.v, 'down',
-              caretPageHint: 2, shaper: mockShaper),
-          isNull);
+      final driven = drivenPages(
+          b.v,
+          () => expect(
+              moveToLine(b.s, pos('ftr-para', 0), b.v, 'down',
+                  caretPageHint: 2, shaper: mockShaper),
+              isNull));
+      expect(driven, lessThan(b.v.pageCount));
     });
 
     test(
         'moveToLine (Up) on a page-2 footer stays put (no-op) without positioning the whole doc',
         () {
       final b = footerDoc(bodyParagraphs: 10, footerText: 'Page footer');
-      expect(
-          moveToLine(b.s, pos('ftr-para', 0), b.v, 'up',
-              caretPageHint: 2, shaper: mockShaper),
-          isNull);
+      final driven = drivenPages(
+          b.v,
+          () => expect(
+              moveToLine(b.s, pos('ftr-para', 0), b.v, 'up',
+                  caretPageHint: 2, shaper: mockShaper),
+              isNull));
+      expect(driven, lessThan(b.v.pageCount));
     });
 
     test(
         "moveToLineBoundary (End) on a page-2 footer resolves the footer paragraph's end on page 2",
         () {
       final b = footerDoc(bodyParagraphs: 10, footerText: 'Page footer');
-      final got = moveToLineBoundary(b.s, pos('ftr-para', 0), b.v, 'end',
-          caretPageHint: 2);
+      LineMoveResult? got;
+      final driven = drivenPages(
+          b.v,
+          () => got = moveToLineBoundary(b.s, pos('ftr-para', 0), b.v, 'end',
+              caretPageHint: 2));
+      expect(driven, lessThan(b.v.pageCount));
       expect(got, isNotNull);
       expect(got!.position.blockId, bid('ftr-para'));
-      expect(got.position.offset, 'Page footer'.length);
+      expect(got!.position.offset, 'Page footer'.length);
     });
   });
 

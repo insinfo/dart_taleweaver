@@ -451,7 +451,8 @@ class _SubstContext {
         baseline: line.baseline,
         ownerBlockId: line.ownerBlockId,
         offsetStart: line.offsetStart,
-        endsWithHyphen: line.endsWithHyphen);
+        endsWithHyphen: line.endsWithHyphen,
+        isBlockBoundaryLine: line.isBlockBoundaryLine);
   }
 }
 

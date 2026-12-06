@@ -98,8 +98,10 @@ void main() {
         ),
       ));
 
-      final followingId =
-          getBlock(editor.editorState.state, firstId)!.nextSiblingId!;
+      // The tail (starting the new page) keeps the split block's id.
+      final followingId = firstId;
+      expect(getBlock(editor.editorState.state, firstId)!.prevSiblingId,
+          isNotNull);
       expect(
           getBlock(editor.editorState.state, followingId)!.attrs['breakBefore'],
           'page');
@@ -353,8 +355,10 @@ void main() {
       _button(editor.root, 'tw-ribbon-tab-insert').click();
       _command(editor.root, 'page-break').click();
 
-      final followingId =
-          getBlock(editor.editorState.state, firstId)!.nextSiblingId!;
+      // The tail (starting the new page) keeps the split block's id.
+      final followingId = firstId;
+      expect(getBlock(editor.editorState.state, firstId)!.prevSiblingId,
+          isNotNull);
       final following = getBlock(editor.editorState.state, followingId)!;
       expect(following.attrs['breakBefore'], 'page');
       expect(

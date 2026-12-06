@@ -99,14 +99,20 @@ void main() {
         createTestAllocator('sp2'),
       );
       final next = splitRes.document;
-      final rightId = getBlock(next, pId)!.nextSiblingId!;
+      // Upstream split: the text before the cut moves into the NEW head; the
+      // block keeps its id and the tail.
+      final headId = getBlock(next, pId)!.prevSiblingId!;
       final m = createPositionMapping(prev, next, splitRes.dirtyIds);
 
       expect(m.restructured(pId), isTrue);
       expect(m.map(Position(blockId: pId, offset: 1)).position,
-          Position(blockId: pId, offset: 1));
+          Position(blockId: headId, offset: 1));
       expect(m.map(Position(blockId: pId, offset: 5)).position,
-          Position(blockId: rightId, offset: 2));
+          Position(blockId: pId, offset: 2));
+      expect(m.map(Position(blockId: pId, offset: 3)).position,
+          Position(blockId: pId, offset: 0));
+      expect(m.map(Position(blockId: pId, offset: 3), Assoc.before).position,
+          Position(blockId: headId, offset: 3));
     });
   });
 

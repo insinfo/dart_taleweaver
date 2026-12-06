@@ -100,7 +100,9 @@ void main() {
       )),
     );
     editor = reduceEditor(editor, const PageBreakAction());
-    final followingId = getBlock(editor.state, firstId)!.nextSiblingId!;
+    // The tail (starting the new page) keeps the split block's id.
+    final followingId = firstId;
+    expect(getBlock(editor.state, firstId)!.prevSiblingId, isNotNull);
 
     final dom = renderDocumentToDom(
       editor.state,

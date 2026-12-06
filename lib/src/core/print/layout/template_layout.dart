@@ -259,7 +259,8 @@ LayoutBox _offsetInline(LayoutBox source, double delta) {
         baseline: source.baseline,
         ownerBlockId: source.ownerBlockId,
         offsetStart: source.offsetStart,
-        endsWithHyphen: source.endsWithHyphen);
+        endsWithHyphen: source.endsWithHyphen,
+        isBlockBoundaryLine: source.isBlockBoundaryLine);
   }
   if (source is TextRunBox) {
     return source.copyWith(
@@ -697,7 +698,8 @@ LayoutBox _place(LayoutBox box, double x, double y) {
         baseline: box.baseline,
         ownerBlockId: box.ownerBlockId,
         offsetStart: box.offsetStart,
-        endsWithHyphen: box.endsWithHyphen),
+        endsWithHyphen: box.endsWithHyphen,
+        isBlockBoundaryLine: box.isBlockBoundaryLine),
     TableBox() => TableBox(
         key: box.key,
         inlineOffset: box.inlineOffset + dx,

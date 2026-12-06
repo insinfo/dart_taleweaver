@@ -157,9 +157,11 @@ CreateTablePlan planCreateTable(
     afterId = caretPosition.blockId;
     beforeId = block.nextSiblingId;
   } else {
+    // The split's new block is the HEAD (the caret block keeps the tail):
+    // the table goes between them.
     split = planSplitBlockAtPosition(state, caretPosition, allocator);
-    afterId = caretPosition.blockId;
-    beforeId = split.newBlockId;
+    afterId = split.newBlockId;
+    beforeId = caretPosition.blockId;
   }
 
   final subtree = buildTableSubtreePlan(rows, cols, allocator);

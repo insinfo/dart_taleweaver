@@ -229,11 +229,14 @@ void main() {
       final p = e.selection.focus.blockId;
       e = _at(e, p, 3);
       e = reduceEditor(e, const SplitNodeAction(), _suggesting());
-      final tail = getBlock(e.state, p)!.nextSiblingId!;
+      // The split's new block is the head (ended by the pending ¶).
+      final head = getBlock(e.state, p)!.prevSiblingId!;
       expect(_kinds(e.state), ['insertion']);
-      final s = markDeletion(e.state, _span(p, 1, tail, 1), _mint('d')).state;
+      final s = markDeletion(e.state, _span(head, 1, p, 1), _mint('d')).state;
       expect(_read(s), ['abcdef']);
-      expect(_keys(s, p), isNull);
+      for (final id in _leaves(s)) {
+        expect(_keys(s, id), isNull);
+      }
       expect(_kinds(s), ['deletion']);
       expect(_read(acceptSuggestion(s, SuggestionId('d')).state), ['aef']);
     });
@@ -290,17 +293,18 @@ void main() {
       final seq = _leaves(editor.state);
       expect(seq, hasLength(3));
       expect(seq[0], p1);
-      expect(seq[1], p2);
-      // p1 ("a" + struck "bc", ¶ suggested for deletion) | p2 (struck "de", ¶
-      // inserted — the break lands AFTER the struck selection) | the tail "f".
+      // E (p2) keeps its id on the tail; the split's new block is the head.
+      expect(seq[2], p2);
+      // p1 ("a" + struck "bc", ¶ suggested for deletion) | the new head (struck
+      // "de", ¶ inserted — the break lands AFTER the struck selection) | p2 "f".
       expect(_read(editor.state), ['abc', 'de', 'f']);
       expect(_keys(editor.state, p1)?.deletionId, isNotNull);
       expect(_keys(editor.state, p1)?.insertionId, isNull);
-      expect(_keys(editor.state, p2)?.insertionId, isNotNull);
-      expect(_keys(editor.state, p2)?.deletionId, isNull);
-      expect(_keys(editor.state, seq[2]), isNull);
-      expect(endMarkOf(editor.state, p2)?.kind, BoundaryMarkKind.split);
-      expect(editor.selection.focus, Position(blockId: seq[2], offset: 0));
+      expect(_keys(editor.state, seq[1])?.insertionId, isNotNull);
+      expect(_keys(editor.state, seq[1])?.deletionId, isNull);
+      expect(_keys(editor.state, p2), isNull);
+      expect(endMarkOf(editor.state, seq[1])?.kind, BoundaryMarkKind.split);
+      expect(editor.selection.focus, Position(blockId: p2, offset: 0));
       expect(_hasEmbeds(editor.state), isFalse);
     });
 
@@ -335,10 +339,11 @@ void main() {
         ed = reduceEditor(ed, const SplitNodeAction(), _direct);
         ed = reduceEditor(ed, const SetHeadingLevelAction(2));
         ed = reduceEditor(ed, const InsertTextAction('Sub'));
-        final e = getBlock(ed.state, s)!.nextSiblingId!;
-        ed = _range(ed, s, 2, e, 3);
+        // The tail keeps the id: `s` is now "Sub", the head "Title" is new.
+        final first = getBlock(ed.state, s)!.prevSiblingId!;
+        ed = _range(ed, first, 2, s, 3);
         ed = reduceEditor(ed, const SplitNodeAction(), _suggesting());
-        return (editor: ed, e: e);
+        return (editor: ed, e: s);
       }
 
       List<List<Object>> view(State s) => [
@@ -347,9 +352,9 @@ void main() {
           ];
 
       final (:editor, :e) = mkHeadings();
-      final tail = getBlock(editor.state, e)!.nextSiblingId!;
-      expect(getBlock(editor.state, tail)!.type, 'paragraph');
-      expect(editor.selection.focus, Position(blockId: tail, offset: 0));
+      // E keeps its id on the (empty) tail, which takes the follow-on type.
+      expect(getBlock(editor.state, e)!.type, 'paragraph');
+      expect(editor.selection.focus, Position(blockId: e, offset: 0));
 
       final accepted = reduceEditor(editor, const AcceptAllSuggestionsAction());
       expect(view(accepted.state), [
@@ -390,8 +395,9 @@ void main() {
       x = _range(x, ids[0], 1, ids[1], 2);
       x = reduceEditor(x, const SplitNodeAction(), _direct);
       expect(_read(x.state), ['a', 'f']);
-      final tail = getBlock(x.state, ids[0])!.nextSiblingId!;
-      expect(x.selection.focus, Position(blockId: tail, offset: 0));
+      // The seam block (the Dart delete's survivor) keeps its id on the tail.
+      expect(_text(x.state, ids[0]), 'f');
+      expect(x.selection.focus, Position(blockId: ids[0], offset: 0));
     });
   });
 
@@ -583,11 +589,15 @@ void main() {
       final (:editor, :li) = listDoc('abc', level: 1);
       final e =
           reduceEditor(_at(editor, li, 3), const SplitNodeAction(), _direct);
-      final next = getBlock(e.state, li)!.nextSiblingId!;
-      final b = getBlock(e.state, next)!;
+      // The new block is the head ("abc"); the item keeps its id on the tail.
+      final head = getBlock(e.state, li)!.prevSiblingId!;
+      final b = getBlock(e.state, head)!;
       expect(b.type, 'list-item');
+      expect(_text(e.state, head), 'abc');
       expect(b.attrs['listId'], getBlock(e.state, li)!.attrs['listId']);
       expect(b.attrs['listLevel'], 1);
+      expect(getBlock(e.state, li)!.attrs['listLevel'], 1);
+      expect(e.selection.focus, Position(blockId: li, offset: 0));
     });
   });
 

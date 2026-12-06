@@ -10,7 +10,10 @@ import '../../styles/computed_style.dart';
 import '../../styles/length.dart';
 import '../../styles/style.dart';
 import 'block_margins.dart';
+import '../../layout/text_intrinsic.dart' show IntrinsicSizesCache;
+import '../../state/inline_content.dart' show hardBreakEmbedType;
 import 'collect_page_fields.dart' show isCrossRefPageAtom, isPageFieldAtom;
+import 'intrinsic_sizes_pass.dart' show computeBlockContainerIntrinsicSizes;
 import 'ifc.dart';
 import 'layout_box.dart';
 
@@ -75,7 +78,10 @@ BlockBox layoutBlockInline({
   Hyphenator? hyphenator,
   Map<String, double>? fieldWidths,
 }) {
-  final spans = _collectInlineSpans(node, style, shaper, fieldWidths);
+  final spans = _collectInlineSpans(node, style, shaper,
+      fieldWidths: fieldWidths,
+      hyphenator: hyphenator,
+      containingInlineSize: inlineSize);
   final lines = layoutInlineSpans(
     spans: spans,
     ownerBlockId: ownerBlockId,
@@ -233,7 +239,8 @@ BlockBox layoutBlockTree({
     cursorY += margins.trailing();
     contentHeight = cursorY - contentOriginY;
   } else {
-    final spans = _collectInlineSpans(root, style, shaper);
+    final spans = _collectInlineSpans(root, style, shaper,
+        hyphenator: hyphenator, containingInlineSize: contentInlineSize);
     final lines = layoutInlineSpans(
       spans: spans,
       ownerBlockId: BlockId(root.key),
@@ -263,6 +270,7 @@ BlockBox layoutBlockTree({
         ownerBlockId: line.ownerBlockId,
         offsetStart: line.offsetStart,
         endsWithHyphen: line.endsWithHyphen,
+        isBlockBoundaryLine: line.isBlockBoundaryLine,
       ));
       contentHeight += line.blockSize;
     }
@@ -309,9 +317,11 @@ BlockBox layoutBlockTree({
 List<StyledInlineSpan> _collectInlineSpans(
   ElementBox parent,
   ComputedStyle fallbackStyle,
-  TextShaper shaper, [
+  TextShaper shaper, {
   Map<String, double>? fieldWidths,
-]) {
+  Hyphenator? hyphenator,
+  double containingInlineSize = 0,
+}) {
   final out = <StyledInlineSpan>[];
   void walk(RenderNode node, ComputedStyle inherited) {
     if (node is TextBox) {
@@ -328,8 +338,37 @@ List<StyledInlineSpan> _collectInlineSpans(
         out.add(StyledInlineSpan(text: '\t', style: s, isTab: true));
         return;
       }
+      // A `<br>` / hard-break embed is a FORCED line break (TS: the IFC
+      // recognizes `metadata.embedType` and emits a LINE_BREAK-shaped unit —
+      // width 0, one offset unit), never an atomic token.
+      if (node.metadata?.embedType == hardBreakEmbedType) {
+        out.add(StyledInlineSpan(text: '', style: s, isHardBreak: true));
+        return;
+      }
       final display = _displayOf(node);
       if (display == Display.none) return;
+      // An inline-block with BLOCK-level children establishes its own BFC
+      // (TS `collectInlineTokens` lays every inline-block out with
+      // `layoutBlock`): lay it out at its resolved inline size and carry the
+      // result so its nested lines exist in the line tree. Still ONE atomic
+      // token = one offset unit in the parent IFC.
+      if (display == Display.inlineBlock &&
+          node.metadata?.embedType == null &&
+          node.children.any((c) => c is ElementBox && _isBlockLevel(c))) {
+        final nested = _layoutInlineBlockBfc(
+            node, s, shaper, hyphenator, containingInlineSize);
+        out.add(StyledInlineSpan(
+          text: '',
+          style: s,
+          isAtomic: true,
+          atomicInlineSize: nested.inlineSize,
+          atomicBlockSize: nested.blockSize,
+          metadata: node.metadata,
+          embedKey: node.key,
+          nestedBlock: nested.box,
+        ));
+        return;
+      }
       // An inline-block (e.g. the footnote call marker) or a child-less
       // embed is ONE atomic token = one cursor/offset unit, regardless of
       // its children — the TS IFC rule. Its text stays visible (display
@@ -356,6 +395,47 @@ List<StyledInlineSpan> _collectInlineSpans(
     walk(child, fallbackStyle);
   }
   return out;
+}
+
+/// Lays out an inline-block [node] with block children as its own BFC (TS
+/// `collectInlineTokens` inline-block branch): a definite px `inline-size`
+/// wins; otherwise the shrink-to-fit width `min(max-content,
+/// max(min-content, available))` (CSS Sizing 3 §10.3.5). A definite px
+/// `block-size` overrides the laid-out block extent.
+({BlockBox box, double inlineSize, double blockSize}) _layoutInlineBlockBfc(
+  ElementBox node,
+  ComputedStyle style,
+  TextShaper shaper,
+  Hyphenator? hyphenator,
+  double available,
+) {
+  final explicit = style.inlineSize;
+  double resolved;
+  if (explicit is num && explicit > 0) {
+    resolved = explicit.toDouble();
+  } else {
+    final intrinsic = computeBlockContainerIntrinsicSizes(
+        node, shaper, IntrinsicSizesCache(),
+        fallbackStyle: style);
+    resolved = available > 0
+        ? math.min(
+            intrinsic.maxContent, math.max(intrinsic.minContent, available))
+        : intrinsic.maxContent;
+  }
+  final layoutSize = resolved > 0 ? resolved : 100.0;
+  final box = layoutBlockTree(
+    root: node,
+    shaper: shaper,
+    inlineSize: layoutSize,
+    fallbackStyle: style,
+    hyphenator: hyphenator,
+  );
+  final inlineSize = resolved > 0 ? resolved : box.width;
+  final explicitBlock = style.blockSize;
+  final blockSize = explicitBlock is num && explicitBlock > 0
+      ? explicitBlock.toDouble()
+      : box.height;
+  return (box: box, inlineSize: inlineSize, blockSize: blockSize);
 }
 
 /// Whether [node] is a layout-dependent field atom (a page field or a

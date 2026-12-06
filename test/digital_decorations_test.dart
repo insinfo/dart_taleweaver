@@ -136,7 +136,9 @@ void main() {
         tracker.marked,
         {afterBlocks[0].id, afterBlocks[1].id, afterBlocks[2].id},
       );
-      expect(delta.added, contains(afterBlocks[2].id));
+      // The split's NEW block is the head ("be"); "ta" keeps beta's id.
+      expect(afterBlocks[2].id, blocks[1].id);
+      expect(delta.added, contains(afterBlocks[1].id));
     });
 
     test('blocksBetween respects maxSteps budget', () {

@@ -1,5 +1,29 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-05 (f):
+- **Drivers**: plano de páginas no `VirtualLayoutTree` (`pageSpanOfBlock`,
+  `pageIndexOf*`, materialização O(1) para o caret via `CursorPagePlanIndex`);
+  slot de footnotes no `LayoutDriver`/`VirtualLayoutTree` (port de
+  `resolveFootnotes`/`computeSlotLayout`: reserva, carry, split, políticas
+  continuous/por seção/por página, símbolos).
+- **IFC**: colapso de espaços por `white-space`, `text-transform` com
+  `sourceDisplayLengths`, `hard-break` como quebra forçada, espaços finais
+  pendurados e cortados (TS #338/#340), `isBlockBoundaryLine`, inline-block
+  com BFC própria; desvio intencional: espaço após palavra de outro span
+  permanece visível.
+- **Editor core**: split no modelo TS (bloco novo = head, original mantém id
+  e ¶); spans invertidos normalizados; DELETE_RANGE sugerido; TOGGLE_STYLE
+  remove attr; `lastDirtyIds` preciso no undo; reuso de âncoras de footnote;
+  par de comentários invertido = órfão.
+- **Pintura**: `MarkerBox` (número da footnote) no canvas e no PDF; separador
+  de footnotes opcional (TS removeu).
+- **Pendente**: convenção de merge do TS (merge/delete entre blocos mantém o
+  bloco da direita); multicoluna sem slot de footnote; continuação de footnote
+  dividida re-diagramada em largura cheia; `prev` no render incremental do
+  pipeline; modos verticais, transforms e posicionamento absoluto.
+- **Validação**: format, analyze (0), `dart test` (1800 passed, 80 skipped),
+  Chrome (198 passed), `dart compile js -O2` verdes.
+
 Checkpoint 2026-12-05 (e):
 - **CI GitHub**: SDK fixado em 3.6.2; jobs `verify` (format, analyze, VM,
   build JS) e `browser` (Chrome pré-instalado no runner); verde no `main`.

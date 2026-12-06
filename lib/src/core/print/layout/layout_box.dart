@@ -157,6 +157,14 @@ class TextRunBox extends LayoutBox {
   /// text runs. Matches the `embedKey` of the layout-field passes.
   final String? embedKey;
 
+  /// Present only when a `text-transform` changed the DISPLAY length of this
+  /// run relative to its SOURCE (state) span (TS
+  /// `TextRunBox.sourceDisplayLengths`, e.g. `ß`→`SS` under `uppercase`):
+  /// entry `i` is the number of display UTF-16 code units produced by source
+  /// code unit `i`, so its length equals [offsetLength] (collapsed-away
+  /// whitespace and forced breaks contribute `0`). `null` for a 1:1 run.
+  final List<int>? sourceDisplayLengths;
+
   const TextRunBox(
       {required super.key,
       required super.inlineOffset,
@@ -178,7 +186,8 @@ class TextRunBox extends LayoutBox {
       this.bidiLevel = 0,
       this.tabLeader,
       this.metadata,
-      this.embedKey})
+      this.embedKey,
+      this.sourceDisplayLengths})
       : super(type: 'text-run');
 
   /// A copy with the given geometry / display text replaced; every other
@@ -214,7 +223,8 @@ class TextRunBox extends LayoutBox {
           bidiLevel: bidiLevel,
           tabLeader: tabLeader,
           metadata: metadata,
-          embedKey: embedKey);
+          embedKey: embedKey,
+          sourceDisplayLengths: sourceDisplayLengths);
 }
 
 /// Replaced inline image box used by the Canvas backend.
@@ -251,6 +261,12 @@ class LineBox extends LayoutBox {
 
   /// Whether wrapping inserted a synthetic hyphen at this line's end.
   final bool endsWithHyphen;
+
+  /// Whether this is the LAST line of its block's inline formatting context
+  /// (TS `LineBox.isBlockBoundaryLine`): the single line of a one-line block,
+  /// the strut line of an empty block, or the final line of a wrapped /
+  /// forced-broken block. Every other line is `false`.
+  final bool isBlockBoundaryLine;
   const LineBox(
       {required super.key,
       required super.inlineOffset,
@@ -269,7 +285,8 @@ class LineBox extends LayoutBox {
       this.baseline = 0,
       this.ownerBlockId,
       this.offsetStart = 0,
-      this.endsWithHyphen = false})
+      this.endsWithHyphen = false,
+      this.isBlockBoundaryLine = false})
       : super(type: 'line');
 }
 
@@ -442,7 +459,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         baseline: box.baseline,
         ownerBlockId: box.ownerBlockId,
         offsetStart: box.offsetStart,
-        endsWithHyphen: box.endsWithHyphen),
+        endsWithHyphen: box.endsWithHyphen,
+        isBlockBoundaryLine: box.isBlockBoundaryLine),
     MultiColumnBox() => MultiColumnBox(
         key: box.key,
         inlineOffset: inlineOffset,

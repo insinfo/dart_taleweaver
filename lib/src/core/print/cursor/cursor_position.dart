@@ -76,8 +76,18 @@ class PageListSource implements CursorPageSource {
   PageBox getPage(int index) => pages[index];
 }
 
-/// [CursorPageSource] over a [VirtualLayoutTree].
-class VirtualTreePageSource implements CursorPageSource {
+/// The page-plan queries of a page source that knows its plan without
+/// materializing pages (TS `PagePlan` index methods).
+abstract interface class CursorPagePlanIndex {
+  ({int first, int last})? pageSpanOfBlock(BlockId blockId);
+  int pageIndexOfTemplateBlock(BlockId blockId);
+  int pageIndexOfFootnoteBlock(BlockId blockId);
+}
+
+/// [CursorPageSource] over a [VirtualLayoutTree]; its plan queries come
+/// from the tree's page plan, so caret resolution materializes only the
+/// pages it reads.
+class VirtualTreePageSource implements CursorPageSource, CursorPagePlanIndex {
   final VirtualLayoutTree tree;
   const VirtualTreePageSource(this.tree);
 
@@ -86,6 +96,18 @@ class VirtualTreePageSource implements CursorPageSource {
 
   @override
   PageBox getPage(int index) => tree.getPage(index);
+
+  @override
+  ({int first, int last})? pageSpanOfBlock(BlockId blockId) =>
+      tree.pageSpanOfBlock(blockId);
+
+  @override
+  int pageIndexOfTemplateBlock(BlockId blockId) =>
+      tree.pageIndexOfTemplateBlock(blockId);
+
+  @override
+  int pageIndexOfFootnoteBlock(BlockId blockId) =>
+      tree.pageIndexOfFootnoteBlock(blockId);
 }
 
 /// Adapt a page-producing layout ([VirtualLayoutTree] or
@@ -98,18 +120,23 @@ CursorPageSource? cursorPageSourceOf(Object layout) => switch (layout) {
 
 /// The page-plan queries the cursor resolvers need (TS `PagePlan` slice).
 ///
-/// Dart's [VirtualLayoutTree] does not expose its slice plan, so this plan is
-/// derived from the materialized pages: top-level body spans via
-/// [pageSpanIndexFromPages], header/footer and footnote carriers by scanning
-/// the named slots.
+/// A source that is a [CursorPagePlanIndex] (a [VirtualLayoutTree]) answers
+/// from its page plan without materializing pages. Any other source (a
+/// materialized page list) derives the plan from its pages: top-level body
+/// spans via [pageSpanIndexFromPages], header/footer and footnote carriers
+/// by scanning the named slots.
 class CursorPagePlan {
   final CursorPageSource source;
+  final CursorPagePlanIndex? _index;
   PageSpanIndex? _spans;
   final Map<BlockId, int> _templateFirstPage = {};
   final Map<BlockId, int> _footnoteFirstPage = {};
   bool _slotsScanned = false;
 
-  CursorPagePlan(this.source);
+  CursorPagePlan(this.source)
+      : _index = source is CursorPagePlanIndex
+            ? source as CursorPagePlanIndex
+            : null;
 
   int get pageCount => source.pageCount;
 
@@ -118,8 +145,9 @@ class CursorPagePlan {
       ]);
 
   /// First/last page a TOP-LEVEL body block occupies, or `null`.
-  ({int first, int last})? pageSpanOfBlock(BlockId blockId) =>
-      _spanIndex.pageSpanOfBlock(blockId.value);
+  ({int first, int last})? pageSpanOfBlock(BlockId blockId) => _index != null
+      ? _index.pageSpanOfBlock(blockId)
+      : _spanIndex.pageSpanOfBlock(blockId.value);
 
   /// The block's whole-block-progress (LAST) page, or `-1` when it is not a
   /// top-level body child.
@@ -158,12 +186,14 @@ class CursorPagePlan {
 
   /// First page whose header/footer slot carries [blockId], or `-1`.
   int pageIndexOfTemplateBlock(BlockId blockId) {
+    if (_index != null) return _index.pageIndexOfTemplateBlock(blockId);
     _scanSlots();
     return _templateFirstPage[blockId] ?? -1;
   }
 
   /// First page whose footnote slot carries [blockId], or `-1`.
   int pageIndexOfFootnoteBlock(BlockId blockId) {
+    if (_index != null) return _index.pageIndexOfFootnoteBlock(blockId);
     _scanSlots();
     return _footnoteFirstPage[blockId] ?? -1;
   }

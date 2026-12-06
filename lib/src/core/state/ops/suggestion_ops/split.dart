@@ -66,6 +66,7 @@ OperationResult splitWithSuggestionOverSelection(
     allocator,
     newType: newBlockInit?['type'] as String?,
     newAttrs: newBlockInit?['attrs'] as Map<String, dynamic>?,
+    initAtAnyOffset: newBlockInit?['initAtAnyOffset'] == true,
   );
 
   return applyOperation(state, (doc) {
@@ -83,10 +84,12 @@ OperationResult splitWithSuggestionOverSelection(
       );
     }
 
-    // The REAL structural split; then key the new ¶ (the head B's, which keeps
-    // the struck selection before the cut) as the suggested split.
+    // The REAL structural split; then key the new ¶ — the new HEAD's, which
+    // keeps the struck selection before the cut (B keeps the clean suffix and
+    // its own ¶) — as the suggested split.
     splitBlockAtPositionInTx(doc, splitPlan);
-    writeBreakTagInTx(doc, blockB, insertionTagKey, input.insertionId);
+    writeBreakTagInTx(
+        doc, splitPlan.newBlockId, insertionTagKey, input.insertionId);
 
     if (delPlan.taggedAny && !delPlan.reusing) {
       writeSuggestionRecordInTx(

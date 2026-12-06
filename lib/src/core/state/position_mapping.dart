@@ -348,6 +348,10 @@ class _DiffPositionMapping implements PositionMapping {
   final Set<BlockId> _dirty;
   final Map<BlockId, List<_EditHunk>> _hunksByBlock;
   final Map<BlockId, ({BlockId targetId, int baseOffset, int splitAt})> _splits;
+
+  /// Blocks split with the upstream shape (the NEW block is the head before
+  /// the cut; the block keeps its id and the tail).
+  final Map<BlockId, ({BlockId headId, int splitAt})> _headSplits;
   final Set<BlockId> _restructured;
   final Set<BlockId> _unknown;
 
@@ -356,11 +360,13 @@ class _DiffPositionMapping implements PositionMapping {
     required Map<BlockId, List<_EditHunk>> hunksByBlock,
     required Map<BlockId, ({BlockId targetId, int baseOffset, int splitAt})>
         splits,
+    Map<BlockId, ({BlockId headId, int splitAt})> headSplits = const {},
     required Set<BlockId> restructured,
     required Set<BlockId> unknown,
   })  : _dirty = dirty,
         _hunksByBlock = hunksByBlock,
         _splits = splits,
+        _headSplits = headSplits,
         _restructured = restructured,
         _unknown = unknown;
 
@@ -368,6 +374,7 @@ class _DiffPositionMapping implements PositionMapping {
   bool get identity =>
       _hunksByBlock.values.every((h) => h.isEmpty) &&
       _splits.isEmpty &&
+      _headSplits.isEmpty &&
       _restructured.isEmpty &&
       _unknown.isEmpty;
 
@@ -381,6 +388,26 @@ class _DiffPositionMapping implements PositionMapping {
     }
     if (_unknown.contains(position.blockId)) {
       return const MappedPosition(position: null, deleted: true);
+    }
+    final headSplit = _headSplits[position.blockId];
+    if (headSplit != null) {
+      // Upstream split shape: the text before the cut moved into the new
+      // HEAD block; the block keeps its id and the tail.
+      if (position.offset < headSplit.splitAt ||
+          (position.offset == headSplit.splitAt && assoc == Assoc.before)) {
+        return MappedPosition(
+          position:
+              Position(blockId: headSplit.headId, offset: position.offset),
+          deleted: false,
+        );
+      }
+      return MappedPosition(
+        position: Position(
+          blockId: position.blockId,
+          offset: position.offset - headSplit.splitAt,
+        ),
+        deleted: false,
+      );
     }
     final split = _splits[position.blockId];
     if (split != null) {
@@ -415,9 +442,10 @@ class _DiffPositionMapping implements PositionMapping {
           _restructured.contains(from.blockId)) {
         return true;
       }
-      final split = _splits[from.blockId];
-      if (split != null) {
-        return split.splitAt > from.offset && split.splitAt < to.offset;
+      final splitAt =
+          _splits[from.blockId]?.splitAt ?? _headSplits[from.blockId]?.splitAt;
+      if (splitAt != null) {
+        return splitAt > from.offset && splitAt < to.offset;
       }
       final hunks = _hunksByBlock[from.blockId];
       return hunks != null && _hunksTouch(hunks, from.offset, to.offset);
@@ -426,7 +454,8 @@ class _DiffPositionMapping implements PositionMapping {
     for (final id in _dirty) {
       if (_unknown.contains(id) ||
           _restructured.contains(id) ||
-          _splits.containsKey(id)) {
+          _splits.containsKey(id) ||
+          _headSplits.containsKey(id)) {
         return true;
       }
       final hunks = _hunksByBlock[id];
@@ -439,7 +468,8 @@ class _DiffPositionMapping implements PositionMapping {
   bool restructured(BlockId id) =>
       _restructured.contains(id) ||
       _unknown.contains(id) ||
-      _splits.containsKey(id);
+      _splits.containsKey(id) ||
+      _headSplits.containsKey(id);
 }
 
 /// Build a [PositionMapping] across `prev → next` for the given [dirtyIds].
@@ -457,6 +487,7 @@ PositionMapping createPositionMapping(
 
   final hunksByBlock = <BlockId, List<_EditHunk>>{};
   final splits = <BlockId, ({BlockId targetId, int baseOffset, int splitAt})>{};
+  final headSplits = <BlockId, ({BlockId headId, int splitAt})>{};
   final restructured = <BlockId>{};
   final unknown = <BlockId>{};
 
@@ -502,6 +533,23 @@ PositionMapping createPositionMapping(
       }
     }
 
+    // The upstream split shape (`splitBlockAtPosition`): newStr is a SUFFIX
+    // of oldStr and the previous sibling is a newly created dirty block
+    // holding the exact prefix (the head took the text before the cut).
+    if (oldStr.endsWith(newStr) && newBlock.prevSiblingId != null) {
+      final headId = newBlock.prevSiblingId!;
+      if (dirtyIds.contains(headId) && peekBlock(prev, headId) == null) {
+        final head = resolveBlock(next, headId)?.block;
+        final cut = oldStr.length - newStr.length;
+        if (head != null &&
+            head.inlineContent != null &&
+            _unitString(head) == oldStr.substring(0, cut)) {
+          headSplits[id] = (headId: headId, splitAt: cut);
+          continue;
+        }
+      }
+    }
+
     hunksByBlock[id] = _diffStrings(oldStr, newStr);
   }
 
@@ -509,6 +557,7 @@ PositionMapping createPositionMapping(
     dirty: Set<BlockId>.unmodifiable(dirtyIds),
     hunksByBlock: hunksByBlock,
     splits: splits,
+    headSplits: headSplits,
     restructured: restructured,
     unknown: unknown,
   );

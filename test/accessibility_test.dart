@@ -227,19 +227,22 @@ void main() {
       () {
     var state = createEmptyDocument();
     final registry = createDefaultComponentRegistry();
-    final p1 = getBlock(state, state.rootId)!.firstChildId!;
-    state = insertText(state, Position(blockId: p1, offset: 0), 'One', const {})
+    // A split keeps the block's id on the (empty) tail; the typed text moves
+    // into the new head before it.
+    final b0 = getBlock(state, state.rootId)!.firstChildId!;
+    state = insertText(state, Position(blockId: b0, offset: 0), 'One', const {})
         .state;
     state = splitBlockAtPosition(
-            state, Position(blockId: p1, offset: 3), productionAllocator)
+            state, Position(blockId: b0, offset: 3), productionAllocator)
         .state;
-    final p2 = getBlock(state, p1)!.nextSiblingId!;
-    state = insertText(state, Position(blockId: p2, offset: 0), 'Sub', const {})
+    final p1 = getBlock(state, b0)!.prevSiblingId!;
+    state = insertText(state, Position(blockId: b0, offset: 0), 'Sub', const {})
         .state;
     state = splitBlockAtPosition(
-            state, Position(blockId: p2, offset: 3), productionAllocator)
+            state, Position(blockId: b0, offset: 3), productionAllocator)
         .state;
-    final p3 = getBlock(state, p2)!.nextSiblingId!;
+    final p2 = getBlock(state, b0)!.prevSiblingId!;
+    final p3 = b0;
     state =
         insertText(state, Position(blockId: p3, offset: 0), 'Bullet', const {})
             .state;
@@ -402,13 +405,14 @@ void main() {
 
   test('text-box and shape blocks map cleanly without throwing', () {
     var state = createEmptyDocument();
-    final p1 = getBlock(state, state.rootId)!.firstChildId!;
-    state = insertText(state, Position(blockId: p1, offset: 0), 'Box', const {})
+    final p2 = getBlock(state, state.rootId)!.firstChildId!;
+    state = insertText(state, Position(blockId: p2, offset: 0), 'Box', const {})
         .state;
     state = splitBlockAtPosition(
-            state, Position(blockId: p1, offset: 3), productionAllocator)
+            state, Position(blockId: p2, offset: 3), productionAllocator)
         .state;
-    final p2 = getBlock(state, p1)!.nextSiblingId!;
+    // The new head holds "Box"; the empty tail keeps the original id.
+    final p1 = getBlock(state, p2)!.prevSiblingId!;
 
     updateBlockField(state.doc, p1, BlockFields.type, 'text-box');
     state = setBlockAttrs(state, p1, const {'label': 'Callout'}).state;

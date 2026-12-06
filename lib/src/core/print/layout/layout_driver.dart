@@ -5,6 +5,9 @@ library;
 
 import '../../components/component_registry.dart';
 import '../../editor/block_parent_lookup.dart';
+import '../../footnotes/collect_anchors.dart';
+import '../../footnotes/policy.dart';
+import '../../footnotes/types.dart';
 import '../../layout/hyphenator.dart';
 import '../../layout/text_shaper.dart';
 import '../../render/render.dart';
@@ -72,6 +75,11 @@ class LayoutDriver {
   RenderNode? _prevCascaded;
   final Map<String, _CachedBlockLayout> _blockCache = {};
   List<PageBox> _pages = const [];
+
+  /// Anchor host block → page its top-level block starts on, from the last
+  /// layout of a `restart-per-page` footnoted document: the page assignment
+  /// the render pass numbers the inline footnote calls with.
+  Map<BlockId, int>? _footnotePageNumbers;
   int _cacheHits = 0;
   int _cacheMisses = 0;
 
@@ -94,30 +102,79 @@ class LayoutDriver {
     _prevRender = null;
     _prevCascaded = null;
     _blockCache.clear();
+    _footnotePageNumbers = null;
   }
 
   /// Render, lay out, and paginate [state] into [List<PageBox>].
   ///
   /// Pass [dirtyIds] from the state operation result to enable incremental
   /// render and block-level layout cache reuse.
+  ///
+  /// Footnoted documents get a [PageBox.footnoteSlot] per page (TS
+  /// `resolveFootnotes`); under `restart-per-page` numbering the inline
+  /// footnote calls are re-rendered once with the resulting page assignment.
   List<PageBox> layout(State state, {Set<BlockId>? dirtyIds}) {
     if (dirtyIds != null && dirtyIds.isEmpty && _pages.isNotEmpty) {
       return _pages;
     }
+    final anchors = collectFootnoteAnchors(state);
+    final policy = documentFootnotePolicy(state);
+    final perPage = anchors.isNotEmpty && policy.reset == 'restart-per-page';
+    if (!perPage) _footnotePageNumbers = null;
+    final pages = _layoutPass(state, dirtyIds, anchors, policy);
+    if (!perPage) return pages;
 
-    final rawNext = dirtyIds != null && _prevRender != null
+    // restart-per-page: the call markers' numbers depend on the pages their
+    // anchors land on. Re-render the anchor hosts once with the resolved
+    // assignment (a renumbering may itself shift content; TS rebuilds after
+    // layout the same way).
+    final hostPages = _anchorHostPages(state, anchors);
+    if (_samePages(hostPages, _footnotePageNumbers)) return pages;
+    _footnotePageNumbers = hostPages;
+    return _layoutPass(
+        state, {for (final a in anchors) a.blockId}, anchors, policy);
+  }
+
+  /// Anchor host → first page of its top-level block on [_pages].
+  Map<BlockId, int> _anchorHostPages(
+      State state, List<FootnoteAnchorRef> anchors) {
+    final spans = pageSpanIndexFromPages(_pages);
+    final parentOf = makeBlockParentLookup(state);
+    final out = <BlockId, int>{};
+    for (final a in anchors) {
+      BlockId? id = a.blockId;
+      var steps = 0;
+      while (id != null && steps++ < 1024) {
+        final span = spans.pageSpanOfBlock(id.value);
+        if (span != null) {
+          out[a.blockId] = span.first;
+          break;
+        }
+        id = parentOf(id);
+      }
+    }
+    return out;
+  }
+
+  List<PageBox> _layoutPass(State state, Set<BlockId>? dirtyIds,
+      List<FootnoteAnchorRef> anchors, FootnoteNumberingPolicy policy) {
+    final pageNumbers = _footnotePageNumbers;
+    final rendered = dirtyIds != null && _prevRender != null
         ? renderStateIncremental(
             state,
             config.registry,
             prevRoot: _prevRender,
             dirtyIds: dirtyIds,
             suggestionView: config.suggestionView,
-          ).root
+            pageNumbers: pageNumbers,
+          )
         : renderState(
             state,
             config.registry,
             suggestionView: config.suggestionView,
-          ).root;
+            pageNumbers: pageNumbers,
+          );
+    final rawNext = rendered.root;
 
     final cascaded = renderCascadedIncremental(
       state: state,
@@ -126,6 +183,7 @@ class LayoutDriver {
       oldCascaded: _prevCascaded,
       dirtyIds: dirtyIds,
       suggestionView: config.suggestionView,
+      pageNumbers: pageNumbers,
     );
 
     _prevRender = rawNext;
@@ -181,6 +239,25 @@ class LayoutDriver {
     }
 
     final rootStyle = cascaded.computedStyle ?? config.fallbackStyle;
+    final parentOf = makeBlockParentLookup(state);
+
+    // Footnote pass inputs (TS `resolveFootnotes`): anchors resolve to their
+    // top-level flow block; bodies are the rendered `embedContents`.
+    final footnotes = anchors.isEmpty
+        ? null
+        : FootnoteFlow(
+            anchors: anchors,
+            topLevelIndexOf: topLevelIndexResolver({
+              for (var i = 0; i < flowNodes.length; i++) flowNodes[i].key: i
+            }, parentOf),
+            bodies: RenderedFootnoteBodies(
+                rendered: rendered.embedContents,
+                shaper: config.shaper,
+                fallbackStyle: config.fallbackStyle,
+                hyphenator: config.hyphenator),
+            policy: policy,
+            measureMarker: fieldMeasurerFromShaper(config.shaper),
+          );
 
     List<PageBox> layoutAndPaginate(Map<String, double> fieldWidths) {
       final bodyChildren = <LayoutBox>[];
@@ -265,16 +342,17 @@ class LayoutDriver {
           fallbackStyle: config.fallbackStyle,
           hyphenator: config.hyphenator,
           computedStyle: rootStyle,
+          footnotes: footnotes,
         );
       }
       return paginateBlock(
         block: documentBox,
         config: config.pageConfig,
         computedStyle: rootStyle,
+        footnotes: footnotes,
       );
     }
 
-    final parentOf = makeBlockParentLookup(state);
     List<PageBox> pages;
     PageSpanIndex index;
     var globalFieldValues = const <String, String>{};
@@ -406,6 +484,14 @@ class LayoutDriver {
       fieldWidths: fieldWidths,
     );
   }
+}
+
+bool _samePages(Map<BlockId, int> a, Map<BlockId, int>? b) {
+  if (b == null || a.length != b.length) return false;
+  for (final e in a.entries) {
+    if (b[e.key] != e.value) return false;
+  }
+  return true;
 }
 
 /// Factory creating a [LayoutDriver] for [config].

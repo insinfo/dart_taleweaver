@@ -29,7 +29,9 @@ const _config = PrintLayoutConfig(
 /// 40 one-line paragraphs ("line 0" … "line 39").
 State _fortyParagraphs() {
   var state = createEmptyDocument();
-  var para = getBlock(state, state.rootId)!.firstChildId!;
+  // A split moves the typed text into a new head; `para` keeps its id on the
+  // empty tail, where the next line is typed.
+  final para = getBlock(state, state.rootId)!.firstChildId!;
   for (var i = 0; i < 40; i++) {
     final text = 'line $i';
     state =
@@ -38,7 +40,6 @@ State _fortyParagraphs() {
     state = splitBlockAtPosition(state,
             Position(blockId: para, offset: text.length), productionAllocator)
         .state;
-    para = getBlock(state, para)!.nextSiblingId!;
   }
   return state;
 }

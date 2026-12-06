@@ -205,7 +205,17 @@ State _insertNodeRecursive(State state, BlockId parentId, BlockInit init,
 EditorState _reducePasteText(
     EditorState editor, String text, EditorConfig config, int now) {
   final selection = editor.selection;
-  final target = isCollapsed(selection) ? selection.anchor : selection.start;
+  final Position target;
+  if (isCollapsed(selection)) {
+    target = selection.anchor;
+  } else if (config.suggestingAuthor != null) {
+    target = spanStart(editor.state, selection);
+  } else {
+    // The seam the direct delete leaves (document order, surviving block).
+    final seam = _expandedSpanCollapsePoint(editor.state, selection);
+    if (seam == null) return editor;
+    target = seam;
+  }
 
   if (config.suggestingAuthor != null) {
     final source = getBlock(editor.state, target.blockId);
@@ -280,8 +290,11 @@ EditorState _reducePasteText(
       final split = splitBlockAtPosition(state, position, productionAllocator);
       state = split.state;
       dirty.addAll(split.dirtyIds);
-      final suffix = getBlock(state, source.id)?.nextSiblingId;
-      if (suffix != null) {
+      // The source keeps its id on the TAIL (the suffix); the head — the
+      // text before the caret plus the first line — is the new block before.
+      final suffix = source.id;
+      final head = getBlock(state, source.id)?.prevSiblingId;
+      if (head != null) {
         final last = firstLine.last;
         if (last.isNotEmpty) {
           final inserted = insertText(
@@ -303,7 +316,7 @@ EditorState _reducePasteText(
             ));
           }
           final inserted =
-              insertBlocksAfter(state, source.id, middle, productionAllocator);
+              insertBlocksAfter(state, head, middle, productionAllocator);
           state = inserted.result.state;
           dirty.addAll(inserted.result.dirtyIds);
         }
@@ -673,7 +686,10 @@ class _ResolveRebase {
 OperationResult _deleteRangeOrSuggest(
     State state, Span range, EditorConfig config, int now) {
   final author = config.suggestingAuthor;
-  final context = selectionContextOf(state, range.anchor.blockId);
+  // Gate on the span's document-order START block (`deleteRangeOrSuggest`).
+  final context = author == null
+      ? null
+      : selectionContextOf(state, spanStart(state, range).blockId);
   if (author == null || context == null) return deleteRange(state, range);
   final id = SuggestionId('delete-$now-${state.doc.suggestions.length}');
   return markDeletion(
@@ -2536,12 +2552,16 @@ EditorState reduceEditor(
       action is SetFontFamilyAction ||
       action is SetTextTransformAction) {
     final attrs = switch (action) {
+      // Toggle ON writes `true`; toggle OFF REMOVES the attr (`null` in a
+      // merge), never `false` (port of `toggle-style.ts`).
       ToggleStyleAction(:final style) => <String, dynamic>{
-          style: isCollapsed(span)
-              ? getTypingAttrsFor(
-                      editor.state, span, editor.storedAttrs)[style] !=
-                  true
-              : !_selectionHasStyle(editor.state, span, style),
+          style: (isCollapsed(span)
+                  ? getTypingAttrsFor(
+                          editor.state, span, editor.storedAttrs)[style] ==
+                      true
+                  : _selectionHasStyle(editor.state, span, style))
+              ? null
+              : true,
         },
       ClearFormattingAction() => <String, dynamic>{
           for (final key in _formattingKeys) key: null,
@@ -2731,10 +2751,24 @@ EditorState reduceEditor(
     );
   }
   if (action is DeleteRangeAction) {
+    // Port of `delete-range.ts`: DELETE_RANGE is public (any caller may pass
+    // an arbitrary span), so the span is NORMALIZED (and grown over any atomic
+    // mark it only partly covers) and the caret collapses to its
+    // document-order start whatever the anchor/focus direction. Suggesting
+    // mode SOFT-deletes (struck text stays; caret at the clipped start);
+    // direct mode lands in the seam the delete leaves.
+    final state = editor.state;
+    final norm = expandSpanOverAtomicMarks(state, action.span);
+    if (isCollapsed(norm)) return editor;
+    final suggesting = config.suggestingAuthor != null &&
+        selectionContextOf(state, spanStart(state, norm).blockId) != null;
+    final collapsed = suggesting
+        ? clipSpanToText(state, norm).anchor
+        : _expandedSpanCollapsePoint(state, norm) ?? spanStart(state, norm);
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
-    final result = deleteRange(editor.state, action.span);
-    final collapsed = action.span.start;
+    final result = _deleteRangeOrSuggest(state, norm, config, now);
+    if (identical(result.state, state)) return editor;
     editor.history
         .commit(selectionAfter: Selection(anchor: collapsed, focus: collapsed));
     return EditorState(
@@ -2749,7 +2783,21 @@ EditorState reduceEditor(
   }
   if (action is InsertTextAction) {
     final text = action.text;
-    final target = isCollapsed(span) ? span.anchor : span.start;
+    // Where the text goes: the caret; over an expanded span the document-order
+    // START (suggesting: the struck text follows the insert) or the seam the
+    // direct delete leaves in the surviving block — a backward (anchor after
+    // focus) or cross-block span inserts at the same place as a forward one.
+    // An undeletable (cross-context / cross-parent) span is refused.
+    final Position target;
+    if (isCollapsed(span)) {
+      target = span.anchor;
+    } else {
+      final seam = _expandedSpanCollapsePoint(editor.state, span);
+      if (seam == null) return editor;
+      target = config.suggestingAuthor == null
+          ? seam
+          : spanStart(editor.state, span);
+    }
     final typingAttrs =
         getTypingAttrsFor(editor.state, span, editor.storedAttrs);
     editor.history.beginCoalescedCapture(
@@ -2965,21 +3013,23 @@ EditorState _reduceSplitNode(
         : followOn == null
             ? null
             : const <String, dynamic>{};
+    // The init lands on the TAIL (the caret's block after the split): the
+    // follow-on type only at the end of the block, the manual page break at
+    // any offset (the tail starts the new page).
     return newBlockAttrs == null
         ? null
         : <String, dynamic>{
             'type': followOn ?? block.type,
             'attrs': newBlockAttrs,
+            if (insertsManualPageBreak) 'initAtAnyOffset': true,
           };
   }
 
   EditorState done(OperationResult result, BlockId splitBlockId) {
-    // The caret goes to the start of the block AFTER the new ¶ (the tail:
-    // a Dart split keeps the original id on the head).
-    final newBlockId =
-        resolveBlock(result.state, splitBlockId)?.block.nextSiblingId;
-    if (newBlockId == null) return editor;
-    final caret = Position(blockId: newBlockId, offset: 0);
+    // The caret goes to the start of the block AFTER the new ¶: the caret's
+    // own block, which keeps the tail + its ¶ (the head is the new block).
+    if (resolveBlock(result.state, splitBlockId) == null) return editor;
+    final caret = Position(blockId: splitBlockId, offset: 0);
     final nextSelection = Selection(anchor: caret, focus: caret);
     editor.history.commit(selectionAfter: nextSelection);
     return EditorState(
@@ -3129,7 +3179,8 @@ EditorState _reduceSplitNode(
         )
       : splitBlockAtPosition(state, at, productionAllocator,
           newType: init?['type'] as String?,
-          newAttrs: init?['attrs'] as Map<String, dynamic>?);
+          newAttrs: init?['attrs'] as Map<String, dynamic>?,
+          initAtAnyOffset: init?['initAtAnyOffset'] == true);
   if (identical(result.state, editor.state)) return editor;
   return done(
     OperationResult(
@@ -3277,10 +3328,6 @@ bool _selectionHasStyle(State state, Span span, String key) {
     }
   }
   return saw && all;
-}
-
-extension on Span {
-  Position get start => anchor.offset <= focus.offset ? anchor : focus;
 }
 
 AttrRegistry? _fallbackEditorAttrRegistry;

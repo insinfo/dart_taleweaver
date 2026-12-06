@@ -95,23 +95,26 @@ void main() {
 
       _pressEnter(m);
 
+      // The new block is the head (ended by the keyed ¶); p keeps its id on
+      // the tail, which receives the caret.
       final ids = _leaves(m.state);
       expect(ids, hasLength(2));
-      expect(ids.first, p);
+      expect(ids.last, p);
+      final head = ids.first;
       final record = getSuggestions(m.state).single;
       expect(record.kind, 'insertion');
       expect(record.author, 'alice');
 
-      final anchor = m.mark(p);
+      final anchor = m.mark(head);
       expect(anchor, isNotNull);
       expect(anchor!.getAttribute('data-tw-break-kind'), 'split');
       expect(anchor.getAttribute('data-tw-suggestion-id'), record.id.value);
       expect(anchor.querySelector('.tw-break-mark-glyph')?.textContent, '¶');
-      expect(m.mark(ids[1]), isNull);
-      expect(m.el(p).textContent, contains('He'));
-      expect(m.el(ids[1]).textContent, contains('llo'));
-      expect(m.host.editorState.selection.focus,
-          Position(blockId: ids[1], offset: 0));
+      expect(m.mark(p), isNull);
+      expect(m.el(head).textContent, contains('He'));
+      expect(m.el(p).textContent, contains('llo'));
+      expect(
+          m.host.editorState.selection.focus, Position(blockId: p, offset: 0));
     });
 
     test('accepting removes the glyph; rejecting merges the paragraphs', () {
@@ -122,17 +125,22 @@ void main() {
       final id = getSuggestions(m.state).single.id.value;
       m.host.dispatch(AcceptSuggestionAction(id));
       expect(_leaves(m.state), hasLength(2));
-      expect(m.mark(p), isNull);
+      for (final leaf in _leaves(m.state)) {
+        expect(m.mark(leaf), isNull);
+      }
 
-      // A second suggested split, rejected: one paragraph again.
+      // A second suggested split of "llo" (p), rejected: one paragraph again.
       m.host.dispatch(_caret(p, 1));
       _pressEnter(m);
-      expect(m.mark(p)?.getAttribute('data-tw-break-kind'), 'split');
+      final head = getBlock(m.state, p)!.prevSiblingId!;
+      expect(m.mark(head)?.getAttribute('data-tw-break-kind'), 'split');
       final rid = getSuggestions(m.state).single.id.value;
       m.host.dispatch(RejectSuggestionAction(rid));
-      expect(_leaves(m.state), hasLength(2));
-      expect(m.mark(p), isNull);
-      expect(m.el(p).textContent, contains('He'));
+      final leaves = _leaves(m.state);
+      expect(leaves, hasLength(2));
+      expect(m.mark(leaves.last), isNull);
+      expect(m.el(leaves.first).textContent, contains('He'));
+      expect(m.el(leaves.last).textContent, contains('llo'));
     });
 
     test('a block-start Backspace draws a join ¶ instead of merging', () {

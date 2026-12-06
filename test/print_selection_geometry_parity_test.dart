@@ -51,11 +51,6 @@ State transformedParagraph(String text, String transform) => buildDoc([
 List<AbsoluteLineBox> pLines(List<PageBox> pages) =>
     getPagesLineIndex(pages).linesOf(bid('p'));
 
-const _noTextTransform =
-    'TS-only layout: the Dart span IFC does not apply text-transform display '
-    'strings (no ß→SS expansion / sourceDisplayLengths); "aß" renders as 2 '
-    'glyphs, so the transformed geometry cannot be produced';
-
 const _noVerticalLayout =
     'TS-only layout: the Dart IFC/pagination does not physicalize vertical '
     'writing modes (lines stack along physical Y with horizontal run geometry '
@@ -209,7 +204,7 @@ void main() {
 
     test(
         "selects the full 'SS' for a length-changing transform (ß→SS), not half",
-        skip: _noTextTransform, () {
+        () {
       final state = transformedParagraph('aß', 'uppercase');
       final rects = rectsOf(state, span(pos('p', 1), pos('p', 2)),
           layoutPages(state, inlineSize: 800));

@@ -80,6 +80,7 @@ LayoutBox _positionAtBlockOffset(LayoutBox box, double y) {
       ownerBlockId: box.ownerBlockId,
       offsetStart: box.offsetStart,
       endsWithHyphen: box.endsWithHyphen,
+      isBlockBoundaryLine: box.isBlockBoundaryLine,
     );
   }
   if (box is TableBox) {

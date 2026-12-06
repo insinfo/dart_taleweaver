@@ -68,22 +68,46 @@ class _RenderContext implements RenderContext {
   final int? pageCount;
   List<OutlineEntry>? _outlineCache;
 
-  _RenderContext(
+  /// [reusedFootnotes] — the previous cycle's anchor list + numbering map,
+  /// reused verbatim when no edit could have changed them
+  /// ([_footnoteAnchorsUnchanged]); otherwise the anchors are collected
+  /// (one walk) and numbered.
+  factory _RenderContext(
+    State state,
+    SuggestionView suggestionView,
+    Map<BlockId, int>? pageNumbers, {
+    int? pageNumber,
+    int? pageCount,
+    Map<BlockId, FootnoteNumber>? footnoteNumbersOverride,
+    RenderOutput? reusedFootnotes,
+  }) {
+    final anchors = reusedFootnotes?.footnoteAnchors ??
+        List<FootnoteAnchorRef>.unmodifiable(collectFootnoteAnchors(state));
+    final numbers = footnoteNumbersOverride ??
+        reusedFootnotes?.footnoteNumbers ??
+        Map<BlockId, FootnoteNumber>.unmodifiable(
+            _computeFootnoteNumbers(state, anchors, pageNumbers));
+    return _RenderContext._(
+      state,
+      suggestionView,
+      pageNumbers,
+      anchors,
+      numbers,
+      pageNumber: pageNumber,
+      pageCount: pageCount,
+    );
+  }
+
+  _RenderContext._(
     this.state,
     this.suggestionView,
-    this.pageNumbers, {
+    this.pageNumbers,
+    this._footnoteAnchors,
+    this._footnoteNumbers, {
     this.pageNumber,
     this.pageCount,
-    Map<BlockId, FootnoteNumber>? footnoteNumbersOverride,
   })  : _counters = _buildCounters(state),
-        _footnoteAnchors = collectFootnoteAnchors(state),
-        _bookmarks = collectBookmarks(state),
-        _footnoteNumbers = footnoteNumbersOverride ??
-            _computeFootnoteNumbers(
-              state,
-              collectFootnoteAnchors(state),
-              pageNumbers,
-            );
+        _bookmarks = collectBookmarks(state);
 
   List<OutlineEntry> get outline => _outlineCache ??=
       getOutline(state, OutlineOptions(suggestionView: suggestionView));
@@ -222,8 +246,8 @@ RenderOutput renderState(
     root,
     embedContents: Map.unmodifiable(embedContents),
     templateContents: Map.unmodifiable(templateContents),
-    footnoteAnchors: List.unmodifiable(context._footnoteAnchors),
-    footnoteNumbers: Map.unmodifiable(context._footnoteNumbers),
+    footnoteAnchors: context._footnoteAnchors,
+    footnoteNumbers: context._footnoteNumbers,
     outlineSignature: outlineSignature,
     suggestionView: suggestionView,
   );
@@ -233,16 +257,23 @@ RenderOutput renderState(
 /// [prevRoot] for every block not in the expanded invalidation set
 /// (`dirtyIds ∪ ancestors(dirtyIds) ∪ descendants(dirtyIds)` plus affected TOC
 /// and cross-reference host blocks).
+///
+/// [prev] — the previous cycle's full [RenderOutput] (its `root` is the
+/// default [prevRoot]). With it, a footnote-bearing document REUSES the cached
+/// footnote anchors + numbers (FN-8) when no dirty block can have changed the
+/// anchor list, skipping the O(N_blocks) anchor walk and the renumber diff.
 RenderOutput renderStateIncremental(
   State state,
   ComponentRegistry registry, {
-  required RenderNode? prevRoot,
+  RenderNode? prevRoot,
+  RenderOutput? prev,
   required Set<BlockId> dirtyIds,
   SuggestionView suggestionView = SuggestionView.suggesting,
   Map<BlockId, int>? pageNumbers,
   AttrRegistry? attrs,
   Map<BlockId, FootnoteNumber>? footnoteNumbersOverride,
 }) {
+  prevRoot ??= prev?.root;
   if (prevRoot == null) {
     return renderState(
       state,
@@ -255,17 +286,28 @@ RenderOutput renderStateIncremental(
   }
 
   final resolvedAttrs = attrs ?? attrRegistry;
+  // Page-dependent numbering (restart-per-page with a page map) can shift
+  // without any anchor change, so it is never reused.
+  final reuseFootnotes = prev != null &&
+      pageNumbers == null &&
+      _footnoteAnchorsUnchanged(state, dirtyIds, prev);
   final context = _RenderContext(
     state,
     suggestionView,
     pageNumbers,
     footnoteNumbersOverride: footnoteNumbersOverride,
+    reusedFootnotes: reuseFootnotes ? prev : null,
   );
 
   final prevByKey = <String, RenderNode>{};
   _indexRenderNodesByKey(prevRoot, prevByKey);
   final invalidated = _expandInvalidatedBlocks(state, dirtyIds, suggestionView,
-      context: context, prevByKey: prevByKey);
+      context: context,
+      prevByKey: prevByKey,
+      // Reused anchors (and no override) ⇒ identical numbers ⇒ no call
+      // marker can be stale: the renumber diff is skipped.
+      checkFootnoteRenumber:
+          !reuseFootnotes || footnoteNumbersOverride != null);
 
   final root = _renderTreeBlockIncremental(
     state,
@@ -312,11 +354,52 @@ RenderOutput renderStateIncremental(
     root,
     embedContents: Map.unmodifiable(embedContents),
     templateContents: Map.unmodifiable(templateContents),
-    footnoteAnchors: List.unmodifiable(context._footnoteAnchors),
-    footnoteNumbers: Map.unmodifiable(context._footnoteNumbers),
+    footnoteAnchors: context._footnoteAnchors,
+    footnoteNumbers: context._footnoteNumbers,
     outlineSignature: outlineSignature,
     suggestionView: suggestionView,
   );
+}
+
+/// Whether the previous cycle's cached footnote anchors (and so its
+/// numbering) are still exact for this incremental cycle (port of
+/// `footnoteAnchorsUnchanged`, `render-footnotes.ts`).
+///
+/// Reuse requires that [prev] cached anchors, that the policy-bearing root is
+/// not dirty, and that no dirty block carries a footnote anchor in the new
+/// state OR carried one in the previous cycle (its host is in
+/// `prev.footnoteAnchors`), nor is a `section` (a section change can rescope
+/// an anchor). The Dart incremental render has no previous document, so a
+/// dirty main-tree id that no longer resolves (a removed block) conservatively
+/// forces a re-walk.
+bool _footnoteAnchorsUnchanged(
+    State state, Set<BlockId> dirtyIds, RenderOutput prev) {
+  if (prev.footnoteAnchors.isEmpty || !docHasFootnotes(state)) return false;
+  if (dirtyIds.contains(state.rootId)) return false;
+  final prevHosts = {for (final a in prev.footnoteAnchors) a.blockId};
+  for (final id in dirtyIds) {
+    if (prevHosts.contains(id)) return false;
+    final resolved = resolveBlock(state, id);
+    if (resolved == null) return false;
+    if (resolved.kind != ResolvedBlockKind.main) continue;
+    final block = resolved.block;
+    if (block.type == 'section' || _blockHasFootnoteAnchor(block)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// True if [block] carries a footnote-anchor embed.
+bool _blockHasFootnoteAnchor(Block block) {
+  final content = block.inlineContent;
+  if (content == null) return false;
+  for (final item in content.items) {
+    if (item is EmbedItem && item.embedType == footnoteAnchorEmbedType) {
+      return true;
+    }
+  }
+  return false;
 }
 
 Set<BlockId> _expandInvalidatedBlocks(
@@ -325,6 +408,7 @@ Set<BlockId> _expandInvalidatedBlocks(
   SuggestionView suggestionView, {
   _RenderContext? context,
   Map<String, RenderNode>? prevByKey,
+  bool checkFootnoteRenumber = true,
 }) {
   final invalidated = <BlockId>{};
 
@@ -407,7 +491,7 @@ Set<BlockId> _expandInvalidatedBlocks(
   // marker RenderNode would show a stale number. The previous number is read
   // back from the cached marker itself, so no previous numbering map is
   // needed; footnote-free documents skip the check entirely.
-  if (context != null && prevByKey != null) {
+  if (checkFootnoteRenumber && context != null && prevByKey != null) {
     for (final anchor in context._footnoteAnchors) {
       if (invalidated.contains(anchor.blockId)) continue;
       final host = prevByKey[anchor.blockId.value];

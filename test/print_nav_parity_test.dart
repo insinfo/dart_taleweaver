@@ -573,13 +573,7 @@ void lineBoundaryAffinitySuite() {
       expect(ctx.editor.caretAffinity, isNotNull);
       ctx = dispatch(ctx, const InsertTextAction('x'));
       expect(ctx.editor.caretAffinity, isNull);
-    },
-        skip:
-            'Dart editor bug (editor_state.dart INSERT_TEXT): over an expanded '
-            'span it inserts at `span.start`, an offset-only compare (private '
-            'Span.start extension) instead of document order, so a backward '
-            'cross-block span inserts into the deleted block -> "insertText: '
-            'block ... not found".');
+    });
   });
 }
 
@@ -889,13 +883,9 @@ PixelPosition caretPixel(NavCtx ctx) {
 
 // ── hard-break-navigation.test.ts ───────────────────────────────────────────
 void hardBreakNavigationSuite() {
-  // The Dart print layout has no forced line break for hard-break embeds:
-  // bfc.dart `_collectInlineSpans` lowers EVERY embed (incl. `hard-break`)
-  // to one atomic inline token, so `AB<br>CD` lays out as ONE line.
-  const noForcedBreak =
-      'Dart layout gap (print/layout/bfc.dart _collectInlineSpans): a '
-      'hard-break embed is lowered to an ordinary atomic inline token, not a '
-      'forced line break, so "AB<br>CD" is one visual line (TS: two lines).';
+  // bfc.dart `_collectInlineSpans` lowers a `hard-break` embed to a FORCED
+  // line break (one offset unit owned by the line it ends), so `AB<br>CD`
+  // lays out as two visual lines like TS.
   const charW = 8.0;
   const lineH = 16.0;
 
@@ -931,7 +921,7 @@ void hardBreakNavigationSuite() {
       expect(startOfCD.lineY - endOfAB.lineY, closeTo(lineH, 1e-5));
       expect(startOfCD.x, closeTo(0, 1e-5));
       expect(endOfAB.x, closeTo(2 * charW, 1e-5));
-    }, skip: noForcedBreak);
+    });
   });
 
   group(
@@ -982,7 +972,7 @@ void hardBreakNavigationSuite() {
       expect(px.x, closeTo(2 * charW, 1e-5));
       final startOfCD = caretPixel(caretAt(ctx, para, 3));
       expect(px.lineY, lessThan(startOfCD.lineY));
-    }, skip: noForcedBreak);
+    });
 
     test(
         'Home on line 1 (caret in CD) → start of CD (offset 3), NOT start of block — and renders at the start of line 1',
@@ -995,7 +985,7 @@ void hardBreakNavigationSuite() {
       expect(px.x, closeTo(0, 1e-5));
       final endOfAB = caretPixel(caretAt(ctx, para, 2));
       expect(px.lineY, greaterThan(endOfAB.lineY));
-    }, skip: noForcedBreak);
+    });
 
     test('End on line 1 → end of block (offset 5)', () {
       final (:ctx, :para) = hardBreakCtx();
@@ -1019,7 +1009,7 @@ void hardBreakNavigationSuite() {
       final after = caretPixel(moved);
       expect(after.lineY, greaterThan(before.lineY));
       expect(after.x, closeTo(before.x, 1e-5));
-    }, skip: noForcedBreak);
+    });
 
     test('ArrowUp from line 1 returns to line 0 at the corresponding x', () {
       final (:ctx, :para) = hardBreakCtx();
@@ -1030,7 +1020,7 @@ void hardBreakNavigationSuite() {
       final after = caretPixel(moved);
       expect(after.lineY, lessThan(before.lineY));
       expect(after.x, closeTo(before.x, 1e-5));
-    }, skip: noForcedBreak);
+    });
   });
 
   group(
@@ -1596,12 +1586,6 @@ void deleteLineSuggestingSuite() {
     return null;
   }
 
-  const hardDeleteInSuggesting =
-      'Dart editor gap (editor/editor_state.dart DeleteRangeAction): '
-      'DELETE_RANGE calls deleteRange directly instead of '
-      '_deleteRangeOrSuggest, so in suggesting mode the line/selection is '
-      'HARD-deleted (no deletionSuggestionId, no record) instead of struck.';
-
   NavCtx seed(String text) =>
       typeText(makeNavEditor(containerWidth: 200), text);
 
@@ -1645,7 +1629,7 @@ void deleteLineSuggestingSuite() {
       expect(next.editor.selection.anchor, next.editor.selection.focus);
       expect(next.editor.selection.focus.blockId, paraId);
       expect(next.editor.selection.focus.offset, 0);
-    }, skip: hardDeleteInSuggesting);
+    });
 
     test(
         'is undoable: UNDO reverts a suggesting line-delete (no deletion id, no record)',
@@ -1695,7 +1679,7 @@ void deleteLineSuggestingSuite() {
       expect(next.editor.selection.anchor, next.editor.selection.focus);
       expect(next.editor.selection.focus.blockId, paraId);
       expect(next.editor.selection.focus.offset, 1);
-    }, skip: hardDeleteInSuggesting);
+    });
   });
 }
 
@@ -1759,20 +1743,15 @@ void footnoteAnchorReuseSuite() {
       renderState(document, componentRegistry, attrs: attrs);
 
   /// TS `render(document, …, {prev, prevDocument, dirtyIds, suggestionView})`;
-  /// the Dart incremental render takes no `prevDocument`.
+  /// the Dart incremental render takes the previous [RenderOutput] (`prev`)
+  /// but no `prevDocument` (a prev anchor host is read off `prev`).
   RenderOutput renderIncrementalCycle(
           State document, RenderOutput prev, Set<BlockId> dirtyIds) =>
       renderStateIncremental(document, componentRegistry,
-          prevRoot: prev.root,
+          prev: prev,
           dirtyIds: dirtyIds,
           suggestionView: prev.suggestionView,
           attrs: attrs);
-
-  const noAnchorReuse =
-      'Dart gap (render/render.dart renderStateIncremental): FN-8 anchor '
-      'reuse not ported — every incremental render re-runs '
-      'collectFootnoteAnchors (fresh list), it takes no prev RenderOutput / '
-      'prevDocument to reuse the cached anchors by reference.';
 
   void caret(Editor editor, BlockId id, int offset) =>
       editor.dispatch(SetSelectionAction(
@@ -1794,7 +1773,7 @@ void footnoteAnchorReuseSuite() {
       final rendered = renderIncrementalCycle(
           editor.document, prev, editor.lastDirtyIds ?? <BlockId>{});
       expect(identical(rendered.footnoteAnchors, prev.footnoteAnchors), isTrue);
-    }, skip: noAnchorReuse);
+    });
 
     test('RE-WALKS (fresh anchor array) when an edit ADDS a footnote', () {
       final editor = newEditor();
@@ -1903,7 +1882,7 @@ void footnoteAnchorReuseSuite() {
           .toList()
         ..sort();
       expect(formatted, ['1', '2']);
-    }, skip: noAnchorReuse);
+    });
   });
 }
 
@@ -2114,12 +2093,7 @@ void lineNavigationVirtualSuite() {
         expect(result, isNotNull);
         expect(tree.materializedPageCount - before, lessThanOrEqualTo(3),
             reason: 'pageCount=${tree.pageCount}');
-      },
-          skip: 'Dart perf gap (print/cursor/cursor_position.dart '
-              'CursorPagePlan._spanIndex): the block→page span index is built '
-              'by materializing EVERY page (pageSpanIndexFromPages over all '
-              'getPage(i)), so one moveToLine on a 40-page doc materializes 40 '
-              'pages (TS: ≤ 3, span index from the layout plan).');
+      });
     });
   });
 
@@ -2424,11 +2398,13 @@ void editorFlowsSuite() {
     return firstLeafBlock(doc, getBlock(doc, doc.rootId)!);
   }
 
-  const splitIdConvention =
-      'Dart core divergence (editor SPLIT_NODE / merge): the ORIGINAL block '
-      'id stays on the HEAD and the caret lands in a NEW tail block (TS keeps '
-      'the id on the tail/caret block), so `secondId == firstId` fails; a '
-      'backward merge likewise keeps the head id.';
+  const mergeIdConvention =
+      'Dart core divergence (merge survivor): a cross-block delete / '
+      'merge (state/ops/delete_range.dart, merge_blocks.dart) keeps the '
+      'LEFT (anchor) block id, whereas TS keeps the RIGHT (focus) block — '
+      'the paragraph whose ¶ survives — so after Backspace at the start of '
+      'the second paragraph `secondId` is gone. (The split side of this '
+      'convention — the tail keeps the id — is ported.)';
 
   String blockText(Editor editor, BlockId blockId) {
     final content = getBlock(editor.document, blockId)?.inlineContent;
@@ -2489,7 +2465,7 @@ void editorFlowsSuite() {
       expect(firstBlock?.nextSiblingId, secondId);
       expect(secondBlock?.prevSiblingId, headId);
       expect(firstBlock?.parentId, secondBlock?.parentId);
-    }, skip: splitIdConvention);
+    });
   });
 
   group('editor-flows: editor flow: cross-block backspace merges paragraphs',
@@ -2511,7 +2487,7 @@ void editorFlowsSuite() {
       expect(blockText(ctx.editor, secondId), 'abcdef');
       expect(getBlock(ctx.editor.document, headId), isNull);
       expect(ctx.editor.selection.focus, pos(secondId, 3));
-    }, skip: splitIdConvention);
+    }, skip: mergeIdConvention);
   });
 
   group('editor-flows: editor flow: selection replacement with INSERT_TEXT',
@@ -2592,10 +2568,7 @@ void editorFlowsSuite() {
         expect(item, isA<TextItem>());
         expect(item.attrs['strikethrough'], isNull);
       }
-    },
-        skip: 'Dart core divergence (TOGGLE_STYLE toggle-off): removing '
-            'strikethrough writes `strikethrough: false` instead of deleting the '
-            'attr (TS: attr undefined).');
+    });
   });
 
   group('editor-flows: editor flow: undo / redo', () {
@@ -2639,7 +2612,7 @@ void editorFlowsSuite() {
       ctx = right(ctx);
       expect(ctx.editor.selection.focus, pos(secondId, 0));
       expect(ctx.editor.selection.anchor, ctx.editor.selection.focus);
-    }, skip: splitIdConvention);
+    });
   });
 
   group('editor-flows: editor flow: EXPAND_WORD selects the surrounding word',
@@ -2726,10 +2699,6 @@ void editorFlowsSuite() {
       expect(afterRoot, isA<ElementBox>());
       final firstChildAfter = firstBodyChild(ctx.editor.document, afterRoot);
       expect(identical(firstChildAfter, firstChildBefore), isTrue);
-    },
-        skip:
-            'Dart core divergence (UNDO lastDirtyIds): undoing the INSERT_TEXT '
-            'reports {root, head, tail} dirty although only the tail changed, so '
-            'the unchanged first paragraph is re-rendered (not ref-equal).');
+    });
   });
 }

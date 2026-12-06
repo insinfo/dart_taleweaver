@@ -11,14 +11,11 @@ import 'package:taleweaver/src/core/print/cursor/line_flatten.dart';
 import 'package:taleweaver/src/core/print/cursor/position_from_pixel.dart';
 import 'package:taleweaver/src/core/print/layout/page_box.dart';
 import 'package:taleweaver/src/core/footnotes/collect_anchors.dart';
-import 'package:taleweaver/src/core/print/layout/bfc.dart';
 import 'package:taleweaver/src/core/print/layout/layout_box.dart';
-import 'package:taleweaver/src/core/print/layout/pagination.dart';
 import 'package:taleweaver/src/core/state/block_compare.dart'
     show selectionContextOf;
 import 'package:taleweaver/src/core/state/ops/insert_footnote.dart'
     show footnoteAnchorEmbedType;
-import 'package:taleweaver/src/core/styles/property_meta.dart';
 import 'package:taleweaver/src/core/print/layout/page_config.dart';
 import 'package:taleweaver/src/core/state/block_id.dart';
 import 'package:taleweaver/src/core/state/block_position.dart';
@@ -56,9 +53,6 @@ List<AbsoluteLineBox> linesOf(List<PageBox> pages, String id) =>
 const _verticalSkip = 'Dart layout does not physicalize vertical writing '
     'modes: vertical-rl/lr LineBoxes keep horizontal-tb geometry (stacked on '
     'physical Y, no block-axis mirror) — layout-side gap';
-
-const _collapseSkip = 'Dart IFC has no white-space:normal collapsing yet: '
-    'collapsed spaces keep their advance (layout-side gap)';
 
 void main() {
   group('hit-test.test.ts: resolvePositionFromPixel (new)', () {
@@ -373,7 +367,7 @@ void main() {
       final r = hitPos(s, layoutPages(s), 146, 0);
       expect(r!.blockId, bid('p'));
       expect(r.offset, 19);
-    }, skip: _collapseSkip);
+    });
 
     test('selectWord at the resolved offset selects word3 [19, 27)', () {
       final s = singleParagraph(sentence, whiteSpace: 'normal');
@@ -381,7 +375,7 @@ void main() {
       final span = selectWord(s, r);
       expect(span.anchor.offset, 19);
       expect(span.focus.offset, 27);
-    }, skip: _collapseSkip);
+    });
 
     test('single-space sentence: word offsets are unaffected (no regression)',
         () {
@@ -406,7 +400,7 @@ void main() {
       expect(rEnd.offset, 8);
       final r0 = hitPos(s, pages, 0, 0)!;
       expect(r0.offset, 3);
-    }, skip: _collapseSkip);
+    });
 
     test(
         "'   ' (all-whitespace) under normal: click past end clamps to offset 3 (was 0 strut bug)",
@@ -908,10 +902,8 @@ const _fnBody = 'fn-body';
 const _fnBodyP = 'fn-body-p';
 
 /// Single-page doc whose last body paragraph ends with a footnote anchor; the
-/// footnote body lives in embedContents. LayoutDriver has no footnote
-/// producer yet, so the body flow (+ footer) comes from the driver and is
-/// re-paginated through `paginateBlockWithFootnotes` with the footnote body
-/// laid out by the real IFC.
+/// footnote body lives in embedContents. The production [LayoutDriver] lays
+/// the footnote body into the page's footnote slot (TS `resolveFootnotes`).
 ({State state, List<PageBox> pages}) _footnoteDoc(
     {required String footnoteText, String? footerPara}) {
   final state = buildDoc([
@@ -939,63 +931,7 @@ const _fnBodyP = 'fn-body-p';
   ]);
   final anchors = collectFootnoteAnchors(state);
   expect(anchors.map((a) => a.contentBlockId), [bid(_fnBody)]);
-
-  final cfg = _regionConfig;
-  final driven = layoutPages(state, config: cfg);
-  final page = driven.first;
-  final top = page.effectiveTopInset;
-  final flow = [
-    for (final c in page.children)
-      translateLayoutBox(c, -cfg.margins.left, -top),
-  ];
-  final flowHeight = flow.fold<double>(
-      0, (h, c) => c.y + c.blockSize > h ? c.y + c.blockSize : h);
-  final docBox = BlockBox(
-      key: 'doc',
-      inlineOffset: 0,
-      blockOffset: 0,
-      inlineSize: cfg.contentWidth,
-      blockSize: flowHeight,
-      x: 0,
-      y: 0,
-      width: cfg.contentWidth,
-      height: flowHeight,
-      writingMode: page.writingMode,
-      direction: page.direction,
-      children: flow,
-      ownerBlockId: state.rootId);
-  final para = layoutBlockText(
-      key: _fnBodyP,
-      text: footnoteText,
-      ownerBlockId: bid(_fnBodyP),
-      shaper: mockShaper,
-      style: initialComputedStyle,
-      inlineSize: cfg.contentWidth);
-  final body = BlockBox(
-      key: _fnBody,
-      inlineOffset: 0,
-      blockOffset: 0,
-      inlineSize: cfg.contentWidth,
-      blockSize: para.blockSize,
-      x: 0,
-      y: 0,
-      width: cfg.contentWidth,
-      height: para.blockSize,
-      writingMode: para.writingMode,
-      direction: para.direction,
-      children: [para],
-      ownerBlockId: bid(_fnBody));
-  final footer = page.footerSlot == null
-      ? null
-      : translateLayoutBox(page.footerSlot!, -cfg.margins.left,
-          -(cfg.pageSize.height - page.effectiveBottomInset)) as BlockBox;
-  final pages = paginateBlockWithFootnotes(
-      block: docBox,
-      config: cfg,
-      anchors: anchors,
-      bodies: {bid(_fnBody): body},
-      footerSlot: footer);
-  return (state: state, pages: pages);
+  return (state: state, pages: layoutPages(state, config: _regionConfig));
 }
 
 ({double slotTop, double slotBottom}) _slotEdges(PageBox page) => (
@@ -1686,11 +1622,7 @@ void _commentRectsGroup() {
       expect(
           getCommentRangePageRects(s, layoutPages(s), _cid, shaper: mockShaper),
           isEmpty);
-    },
-        skip: 'core buildCommentRangeIndex (state/comments.dart) does not flag '
-            'an inverted pair (end marker before start marker) as orphaned — '
-            'TS resolveCommentRange does; the sanity `range.orphaned` '
-            'assertion fails (core-side divergence)');
+    });
 
     test('returns [] for a fully-deleted comment (both markers gone)', () {
       var s = addComment(singleParagraph('hello world'),

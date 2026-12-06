@@ -417,27 +417,30 @@ void main() {
 
     editor = reduceEditor(editor, const SplitNodeAction(), config);
 
-    final newBlock = getBlock(editor.state, paragraph)!.nextSiblingId!;
-    expect(
-        inlineContentToPlainText(
-            getBlock(editor.state, paragraph)!.inlineContent!),
-        'abc');
+    // The NEW block is the head ("abc"); the paragraph keeps its id on the
+    // tail ("def"), which receives the caret.
+    final newBlock = getBlock(editor.state, paragraph)!.prevSiblingId!;
     expect(
         inlineContentToPlainText(
             getBlock(editor.state, newBlock)!.inlineContent!),
+        'abc');
+    expect(
+        inlineContentToPlainText(
+            getBlock(editor.state, paragraph)!.inlineContent!),
         'def');
     // Schema 3: the suggested split is a key on the head's new ¶, not an
     // inline embed.
-    expect(getBlock(editor.state, paragraph)!.inlineContent!.items.last,
+    expect(getBlock(editor.state, newBlock)!.inlineContent!.items.last,
         isA<TextItem>());
-    expect(getBlock(editor.state, paragraph)!.breakSuggestion?.insertionId,
+    expect(getBlock(editor.state, newBlock)!.breakSuggestion?.insertionId,
         isNotNull);
-    expect(getBlock(editor.state, newBlock)!.breakSuggestion, isNull);
+    expect(getBlock(editor.state, paragraph)!.breakSuggestion, isNull);
     expect(editor.state.doc.suggestions, hasLength(1));
-    expect(editor.selection.focus, Position(blockId: newBlock, offset: 0));
+    expect(editor.selection.focus, Position(blockId: paragraph, offset: 0));
 
     editor = reduceEditor(editor, const UndoAction(), config);
-    expect(getBlock(editor.state, paragraph)!.nextSiblingId, isNull);
+    expect(getBlock(editor.state, paragraph)!.prevSiblingId, isNull);
+    expect(getBlock(editor.state, newBlock), isNull);
     expect(editor.state.doc.suggestions, isEmpty);
   });
 
@@ -457,16 +460,15 @@ void main() {
 
     editor = reduceEditor(editor, const SplitNodeAction(), config);
 
-    final original = getBlock(editor.state, paragraph)!;
-    final suffix = original.nextSiblingId!;
-    expect(inlineContentToPlainText(original.inlineContent!), 'abcd');
-    expect(
-        inlineContentToPlainText(
-            getBlock(editor.state, suffix)!.inlineContent!),
-        'ef');
+    // The struck text stays in the NEW head; the paragraph keeps the clean
+    // suffix and the caret.
+    final suffix = getBlock(editor.state, paragraph)!;
+    final head = getBlock(editor.state, suffix.prevSiblingId!)!;
+    expect(inlineContentToPlainText(head.inlineContent!), 'abcd');
+    expect(inlineContentToPlainText(suffix.inlineContent!), 'ef');
     expect(editor.state.doc.suggestions.values.map((record) => record['kind']),
         containsAll(<String>['deletion', 'insertion']));
-    expect(editor.selection.focus, Position(blockId: suffix, offset: 0));
+    expect(editor.selection.focus, Position(blockId: paragraph, offset: 0));
   });
 
   test('manual page break is serializable, undoable, and never a section', () {
@@ -482,9 +484,11 @@ void main() {
     );
     editor = reduceEditor(editor, const PageBreakAction());
 
-    final first = getBlock(editor.state, originalId)!;
-    final followingId = first.nextSiblingId!;
-    final following = getBlock(editor.state, followingId)!;
+    // The tail ("depois", starting the new page) keeps the original id.
+    final following = getBlock(editor.state, originalId)!;
+    final first = getBlock(editor.state, following.prevSiblingId!)!;
+    expect(first.attrs['breakBefore'], isNull);
+    expect(editor.selection.focus, Position(blockId: originalId, offset: 0));
     expect(inlineContentToPlainText(first.inlineContent!), 'antes ');
     expect(inlineContentToPlainText(following.inlineContent!), 'depois');
     expect(following.attrs['breakBefore'], 'page');
@@ -505,16 +509,14 @@ void main() {
     expect(decodedFollowing.attrs['breakBefore'], 'page');
 
     editor = reduceEditor(editor, const UndoAction());
-    expect(getBlock(editor.state, originalId)!.nextSiblingId, isNull);
+    expect(getBlock(editor.state, originalId)!.prevSiblingId, isNull);
     expect(
         inlineContentToPlainText(
             getBlock(editor.state, originalId)!.inlineContent!),
         'antes depois');
 
     editor = reduceEditor(editor, const RedoAction());
-    final redoneFollowing = getBlock(editor.state, originalId)!.nextSiblingId!;
-    expect(
-        getBlock(editor.state, redoneFollowing)!.attrs['breakBefore'], 'page');
+    expect(getBlock(editor.state, originalId)!.attrs['breakBefore'], 'page');
   });
 
   test('editor reducer inserts inline fields and tabs', () {

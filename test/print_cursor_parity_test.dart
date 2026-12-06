@@ -7,12 +7,14 @@
 // Layouts come from the real Dart pipeline (LayoutDriver + span IFC with the
 // 8×16 mock shaper); boxes are hand-built only where the TS test hand-builds
 // them. TS `layoutTree(root, W)` (non-paginated) is one tall zero-margin page.
+import 'package:taleweaver/src/core/cascade/cascade_pass.dart';
 import 'package:taleweaver/src/core/cursor/grapheme_utils.dart';
 import 'package:taleweaver/src/core/print/cursor/block_line_collector.dart';
 import 'package:taleweaver/src/core/print/cursor/cursor_position.dart';
 import 'package:taleweaver/src/core/print/cursor/line_bidi.dart';
 import 'package:taleweaver/src/core/print/cursor/line_flatten.dart';
 import 'package:taleweaver/src/core/print/cursor/visual_motion.dart';
+import 'package:taleweaver/src/core/print/layout/bfc.dart';
 import 'package:taleweaver/src/core/print/layout/layout_box.dart';
 import 'package:taleweaver/src/core/print/layout/page_box.dart';
 import 'package:taleweaver/src/core/print/layout/page_config.dart';
@@ -21,7 +23,10 @@ import 'package:taleweaver/src/core/state/block_position.dart';
 import 'package:taleweaver/src/core/state/inline_content.dart';
 import 'package:taleweaver/src/core/state/ops/insert_footnote.dart'
     show footnoteAnchorEmbedType;
+import 'package:taleweaver/src/core/render/render_node.dart';
 import 'package:taleweaver/src/core/state/state.dart';
+import 'package:taleweaver/src/core/styles/property_meta.dart';
+import 'package:taleweaver/src/core/styles/style.dart';
 import 'package:taleweaver/src/core/styles/writing_mode.dart';
 import 'package:test/test.dart';
 
@@ -31,10 +36,6 @@ import 'print_cursor_parity_helpers.dart';
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-const _skipInlineBlockIfc =
-    'Dart IFC lays an inline-block out as ONE atomic TextRunBox (embedKey); '
-    'it runs no nested BFC/IFC, so there are no inline-block-internal '
-    'LineBoxes to collect / interleave';
 const _skipAbsPos =
     'TS-only: `position: absolute` / LayoutBox.absoluteChildren '
     'is not laid out by the Dart BFC (no absoluteChildren field)';
@@ -130,6 +131,42 @@ BlockBox _block(String key, double x, double y, double width, double height,
       children: children,
     );
 
+/// TS `layoutBlock(cascadePass(tree), 0, 0, makeRootContext(INITIAL, w))`:
+/// the hand-built render tree cascaded and laid out by the Dart BFC.
+BlockBox _layoutTree(ElementBox raw, double width) => layoutBlockTree(
+      root: cascadePass(raw) as ElementBox,
+      shaper: mockShaper,
+      inlineSize: width,
+      fallbackStyle: initialComputedStyle,
+    );
+
+List<AbsoluteLineBox> _collectBox(LayoutBox box) {
+  final out = <AbsoluteLineBox>[];
+  collectLineBoxes(box, 0, 0, out);
+  return out;
+}
+
+const _block_ = Style(display: Display.block);
+const _inline_ = Style(display: Display.inline);
+
+/// `p` holding `outer ` + an inline-block `ib` (own BFC: block `ib-p`
+/// holding `inner`) [+ ` after`].
+ElementBox _outerWithInlineBlock({bool after = true}) =>
+    createElementBox('doc', _block_, [
+      createElementBox('p', _block_, [
+        createTextBox('t1', _inline_, 'outer '),
+        createElementBox(
+            'ib',
+            const Style(
+                display: Display.inlineBlock, inlineSize: 60, blockSize: 32),
+            [
+              createElementBox('ib-p', _block_,
+                  [createTextBox('ib-t', const Style(), 'inner')]),
+            ]),
+        if (after) createTextBox('t2', _inline_, ' after'),
+      ]),
+    ]);
+
 void main() {
   // =========================================================================
   // line-flatten.test.ts
@@ -162,11 +199,25 @@ void main() {
     });
 
     test('collects lines from a wrapped paragraph (one entry per visual line)',
-        () {},
-        skip:
-            'TS-only LineBox.isBlockBoundaryLine (the Dart LineBox carries no '
-            'block-boundary flag); the wrap/owner part is covered by '
-            'findLineForPosition below');
+        () {
+      final out = _collectBox(_layoutTree(
+          createElementBox('doc', _block_, [
+            createElementBox('p', _block_,
+                [createTextBox('t', const Style(), 'a b c d e f g h i j')]),
+          ]),
+          30));
+      expect(out.length, greaterThan(1));
+      // All entries reference the same source block.
+      final firstOwner = out[0].line.ownerBlockId;
+      for (final e in out) {
+        expect(e.line.ownerBlockId, firstOwner);
+      }
+      // Last entry is the block's boundary line; no other entry is.
+      expect(out.last.line.isBlockBoundaryLine, isTrue);
+      for (var i = 0; i < out.length - 1; i++) {
+        expect(out[i].line.isBlockBoundaryLine, isFalse);
+      }
+    });
 
     test(
         'uses LineBox reference identity (two collections of the same tree '
@@ -244,8 +295,15 @@ void main() {
       expect(out[0].line.children, isNotEmpty);
     });
 
-    test("collects lines from nested inline-blocks' own IFCs", () {},
-        skip: _skipInlineBlockIfc);
+    test("collects lines from nested inline-blocks' own IFCs", () {
+      // An inline-block with block children creates its own BlockBox / IFC;
+      // lines inside the inline-block are collected too.
+      final out = _collectBox(_layoutTree(_outerWithInlineBlock(), 500));
+      expect(out.length, greaterThanOrEqualTo(2));
+      final ownerIds = {for (final e in out) e.line.ownerBlockId};
+      expect(ownerIds, contains(bid('p')));
+      expect(ownerIds, contains(bid('ib-p')));
+    });
   });
 
   group('line-flatten — collectLineBoxes descends absoluteChildren (slice 3)',
@@ -319,9 +377,18 @@ void main() {
 
     test(
         'byBlock partitions outer-block and inline-block-internal lines into '
-        'separate buckets',
-        () {},
-        skip: _skipInlineBlockIfc);
+        'separate buckets', () {
+      final index =
+          getLineIndex(_layoutTree(_outerWithInlineBlock(after: false), 500));
+      // Every line in every bucket is owned by that bucket's key.
+      for (final entry in index.byBlock.entries) {
+        for (final al in entry.value) {
+          expect(al.line.ownerBlockId, entry.key);
+        }
+      }
+      expect(index.byBlock.keys, contains(bid('p')));
+      expect(index.byBlock.keys, contains(bid('ib-p')));
+    });
   });
 
   group('line-flatten — findLineForPosition', () {
@@ -368,9 +435,36 @@ void main() {
 
     test(
         'with inline-block-interleaved lines, walks past foreign lines to find '
-        'later same-block lines',
-        () {},
-        skip: _skipInlineBlockIfc);
+        'later same-block lines', () {
+      // The outer paragraph wraps; the inline-block's nested IFC lines are
+      // interleaved in the collected output. A position past the end must
+      // still resolve to the LAST outer line.
+      final lines = _collectBox(_layoutTree(
+          createElementBox('doc', _block_, [
+            createElementBox('p', _block_, [
+              createTextBox('t1', _inline_, 'a '),
+              createElementBox(
+                  'ib',
+                  const Style(
+                      display: Display.inlineBlock,
+                      inlineSize: 20,
+                      blockSize: 16),
+                  [
+                    createElementBox('ib-p', _block_,
+                        [createTextBox('ib-t', const Style(), 'x')]),
+                  ]),
+              createTextBox('t2', _inline_, ' b c d e f g h i j k l m n o p'),
+            ]),
+          ]),
+          40));
+      final outer =
+          lines.where((l) => l.line.ownerBlockId == bid('p')).toList();
+      expect(outer.length, greaterThan(1));
+      expect(lines.any((l) => l.line.ownerBlockId == bid('ib-p')), isTrue);
+      final idx =
+          findLineForPosition(lines, Position(blockId: bid('p'), offset: 9999));
+      expect(identical(lines[idx].line, outer.last.line), isTrue);
+    });
   });
 
   group(
@@ -378,11 +472,35 @@ void main() {
       '(collapsed whitespace)', () {
     test(
         "text-run leaf offsetContribution equals the run's offsetLength, not "
-        'rendered text.length',
-        () {},
-        skip: 'Dart IFC does not collapse inter-word whitespace under '
-            '`white-space: normal` (runs keep text.length == offsetLength), so '
-            'no run absorbs a collapsed space');
+        'rendered text.length', () {
+      // "idoajs  dsajiodj" under white-space: normal: the double space
+      // collapses to ONE rendered space that owns both source chars. TS
+      // emits one leaf per wrap unit ("idoajs " = 7 rendered / 8 owned);
+      // the Dart IFC merges same-style atoms into one run, so the single
+      // leaf renders 15 chars and owns all 16 — the same invariant.
+      final lines = _collectBox(_layoutTree(
+          createElementBox('doc', _block_, [
+            createElementBox('p', _block_,
+                [createTextBox('t', const Style(), 'idoajs  dsajiodj')]),
+          ]),
+          800));
+      expect(lines.length, 1);
+      final leaves = collectLineLeaves(
+          lines[0].line, lines[0].absoluteX, lines[0].absoluteY);
+      final textLeaves =
+          leaves.where((l) => l.kind == LineLeafKind.textRun).toList();
+      final run = textLeaves.firstWhere((l) => l.box.text.contains('idoajs'));
+      final box = run.box;
+      expect(box.text, 'idoajs dsajiodj');
+      expect(box.text.length, 15);
+      expect(box.offsetLength, 16);
+      expect(run.offsetContribution, 16);
+      // Sum of contributions equals the line's state span.
+      final total = leaves.fold<int>(0, (s, l) => s + l.offsetContribution);
+      expect(total,
+          lines[0].line.inlineOffsetEnd - lines[0].line.inlineOffsetStart);
+      expect(total, 'idoajs  dsajiodj'.length);
+    });
   });
 
   group("line-flatten — collectLineLeaves no double-count of the line's own x",
@@ -591,12 +709,43 @@ void main() {
 
     test(
         'text-transform: uppercase ß→SS MIXED with Hebrew: logical order by '
-        'SOURCE, span = STATE length (C-1 regression)',
-        () {},
-        skip:
-            'TS-only text-transform display mapping (TextRunBox.sourceStart / '
-            'sourceDisplayLengths): the Dart paragraph has no textTransform attr '
-            'and runs carry no display-length map');
+        'SOURCE, span = STATE length (C-1 regression)', () {
+      // "aß אב" uppercase: "ß" expands to "SS" in the DISPLAY string, but the
+      // leaf's STATE span must equal its SOURCE length. (Dart has no
+      // paragraph-level textTransform attr, so the transform rides the text
+      // item's mark attr — same cascaded style.)
+      final alb = bodyLine(layoutPages(paraItems([
+        const TextItem(text: 'aß אב', attrs: {'textTransform': 'uppercase'}),
+      ])));
+      final view = buildLineBidiView(alb);
+      expect(view.isEmpty, isFalse);
+      // Logical order ascending sourceStart.
+      final ss = [
+        for (final l in view.logicalLeaves) l.leaf.box.logicalOffsetStart!,
+      ];
+      for (var k = 1; k < ss.length; k++) {
+        expect(ss[k], greaterThan(ss[k - 1]));
+      }
+      // Contiguous, covering the full STATE range.
+      expect(view.logicalLeaves.first.logStart, alb.line.inlineOffsetStart);
+      for (var k = 1; k < view.logicalLeaves.length; k++) {
+        expect(
+            view.logicalLeaves[k].logStart, view.logicalLeaves[k - 1].logEnd);
+      }
+      expect(view.logicalLeaves.last.logEnd, alb.line.inlineOffsetEnd);
+      // The Latin leaf holding the ß renders "ASS" but owns the SOURCE span.
+      // TS splits per wrap unit ("aß" → span 2); the Dart IFC merges the
+      // same-style, same-level trailing space into the leaf ("ASS " → span
+      // 3 = "aß "), so the state span is 3, NOT the display length 4.
+      final latin = view.logicalLeaves.firstWhere((l) =>
+          l.leaf.kind == LineLeafKind.textRun &&
+          RegExp('[A-Za-zß]').hasMatch(l.leaf.box.text));
+      final box = latin.leaf.box;
+      expect(box.text, 'ASS ');
+      expect(latin.logEnd - latin.logStart, 3);
+      expect(box.sourceDisplayLengths, [1, 2, 1]);
+      expect(box.sourceDisplayLengths!.length, box.offsetLength);
+    });
 
     test('hyphenated line: synthetic hyphen run excluded from leaves', () {
       final state = buildDoc([

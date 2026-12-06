@@ -458,13 +458,26 @@ class TwUndoManager {
 
   Set<BlockId> _dirtyIdsFor(StackItem item) {
     final dirtyIds = <BlockId>{};
-    for (final ids in <Set<String>>[
-      {...item.blocksBefore.keys, ...item.blocksAfter.keys},
-      {...item.embedContentsBefore.keys, ...item.embedContentsAfter.keys},
-      {...item.templateContentsBefore.keys, ...item.templateContentsAfter.keys},
-    ]) {
-      dirtyIds.addAll(ids.map(BlockId.new));
+    // Only the entries the item actually changed (added, removed or edited)
+    // are dirty — the snapshots hold EVERY block, and reporting them all would
+    // re-render the whole document on each undo / redo (TS: the undone
+    // transaction's own changed blocks).
+    void addChanged(
+      Map<String, Map<String, dynamic>> before,
+      Map<String, Map<String, dynamic>> after,
+    ) {
+      for (final id in {...before.keys, ...after.keys}) {
+        final a = before[id];
+        final b = after[id];
+        if (a == null || b == null || !_sameEntry(a, b)) {
+          dirtyIds.add(BlockId(id));
+        }
+      }
     }
+
+    addChanged(item.blocksBefore, item.blocksAfter);
+    addChanged(item.embedContentsBefore, item.embedContentsAfter);
+    addChanged(item.templateContentsBefore, item.templateContentsAfter);
     final sideTablesChanged = !_same(item.listDefsBefore, item.listDefsAfter) ||
         !_same(item.commentsBefore, item.commentsAfter) ||
         !_same(item.suggestionsBefore, item.suggestionsAfter) ||
@@ -475,6 +488,29 @@ class TwUndoManager {
           BlockId(root is String && root.isNotEmpty ? root : '__document__'));
     }
     return dirtyIds;
+  }
+
+  /// Structural equality of two snapshot entries; falls back to the
+  /// canonical-JSON compare for values without a cheap structural one.
+  bool _sameEntry(Object? a, Object? b) {
+    if (identical(a, b) || a == b) return true;
+    if (a is Map && b is Map) {
+      if (a.length != b.length) return false;
+      for (final key in a.keys) {
+        if (!b.containsKey(key) || !_sameEntry(a[key], b[key])) return false;
+      }
+      return true;
+    }
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_sameEntry(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    if (a == null || b == null) return false;
+    if (a is String || a is num || a is bool) return false;
+    return _same(a, b);
   }
 
   bool _same(Object a, Object b) =>

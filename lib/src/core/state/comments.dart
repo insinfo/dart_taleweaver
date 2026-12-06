@@ -112,9 +112,11 @@ class CommentRange {
 
 /// Scan all trees once to resolve every comment's start/end marker range.
 Map<CommentId, CommentRange> buildCommentRangeIndex(Document document) {
-  final starts = <String, Position>{};
-  final ends = <String, Position>{};
+  final tallies = <String, _MarkerTally>{};
 
+  // `seq` numbers every comment marker in document order, so the
+  // start-before-end check of a pair needs no cross-block position compare.
+  var seq = 0;
   for (final block in iterateAllBlocksInDocumentOrder(document)) {
     final content = block.inlineContent;
     if (content == null) continue;
@@ -123,12 +125,23 @@ Map<CommentId, CommentRange> buildCommentRangeIndex(Document document) {
       if (item is EmbedItem) {
         final cid = item.properties['commentId'];
         if (cid is String) {
-          if (item.embedType == commentStartEmbedType) {
-            starts.putIfAbsent(
-                cid, () => Position(blockId: block.id, offset: offset + 1));
-          } else if (item.embedType == commentEndEmbedType) {
-            ends.putIfAbsent(
-                cid, () => Position(blockId: block.id, offset: offset));
+          final isStart = item.embedType == commentStartEmbedType;
+          if (isStart || item.embedType == commentEndEmbedType) {
+            final tally = tallies.putIfAbsent(cid, _MarkerTally.new);
+            if (isStart) {
+              tally.startCount++;
+              if (tally.start == null) {
+                tally.start = Position(blockId: block.id, offset: offset + 1);
+                tally.startSeq = seq;
+              }
+            } else {
+              tally.endCount++;
+              if (tally.end == null) {
+                tally.end = Position(blockId: block.id, offset: offset);
+                tally.endSeq = seq;
+              }
+            }
+            seq++;
           }
         }
         offset += 1;
@@ -139,12 +152,19 @@ Map<CommentId, CommentRange> buildCommentRangeIndex(Document document) {
   }
 
   final out = <CommentId, CommentRange>{};
-  final allIds = {...starts.keys, ...ends.keys};
-  for (final id in allIds) {
-    final s = starts[id];
-    final e = ends[id];
+  for (final MapEntry(key: id, value: tally) in tallies.entries) {
+    final s = tally.start;
+    final e = tally.end;
+    // A well-formed pair (exactly one start + exactly one end, the start
+    // marker strictly before the end marker) is live; a one-sided,
+    // duplicated or INVERTED pair is orphaned (port of `deriveRange`). The
+    // positions that survive are still reported so callers stay total.
     if (s != null && e != null) {
-      out[CommentId(id)] = CommentRange(start: s, end: e);
+      final wellFormed = tally.startCount == 1 &&
+          tally.endCount == 1 &&
+          tally.startSeq < tally.endSeq;
+      out[CommentId(id)] =
+          CommentRange(start: s, end: e, orphaned: !wellFormed);
     } else if (s != null) {
       out[CommentId(id)] = CommentRange(start: s, end: s, orphaned: true);
     } else if (e != null) {
@@ -152,4 +172,14 @@ Map<CommentId, CommentRange> buildCommentRangeIndex(Document document) {
     }
   }
   return out;
+}
+
+/// Per-comment marker tally of [buildCommentRangeIndex]'s scan.
+class _MarkerTally {
+  Position? start;
+  int startSeq = -1;
+  int startCount = 0;
+  Position? end;
+  int endSeq = -1;
+  int endCount = 0;
 }

@@ -83,12 +83,15 @@ List<ElementBox> markersIn(RenderNode root, BlockId id) => [
   final ids = <BlockId>[first];
   var consumed = texts.first.length;
   for (var i = 1; i < texts.length; i++) {
+    final tailId = ids.last;
     state = splitBlockAtPosition(
       state,
-      Position(blockId: ids.last, offset: texts[i - 1].length),
+      Position(blockId: tailId, offset: texts[i - 1].length),
       createTestAllocator('split$i'),
     ).state;
-    ids.add(getBlock(state, ids.last)!.nextSiblingId!);
+    // The tail keeps the split block's id; the head before it is new.
+    ids[ids.length - 1] = getBlock(state, tailId)!.prevSiblingId!;
+    ids.add(tailId);
     consumed += texts[i].length;
   }
   expect(consumed, joined.length);

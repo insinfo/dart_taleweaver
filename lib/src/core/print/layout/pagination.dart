@@ -10,6 +10,7 @@ import 'layout_field_convergence.dart' show LazyPageSpanIndex;
 import 'page_of_field_target.dart' show pageSpanIndexFromPages;
 import 'substitute_layout_fields.dart';
 import 'template_layout.dart';
+import '../../cascade/cascade_pass.dart';
 import '../../layout/hyphenator.dart';
 import '../../layout/text_shaper.dart';
 import '../../render/render_node.dart';
@@ -17,8 +18,12 @@ import '../../render/render.dart';
 import '../../components/component_registry.dart';
 import '../../state/state.dart';
 import '../../styles/computed_style.dart';
+import '../../footnotes/numbering.dart';
+import '../../footnotes/policy.dart';
 import '../../footnotes/types.dart';
 import '../../state/block_id.dart';
+import '../../styles/writing_mode.dart';
+import 'resolve_page_fields.dart' show FieldTextMeasurer;
 
 class FieldLayoutPass {
   final BlockBox block;
@@ -181,6 +186,7 @@ List<PageBox> paginateBlockWithStateTemplateSlots({
   Hyphenator? hyphenator,
   dynamic computedStyle,
   dynamic usedStyle,
+  FootnoteFlow? footnotes,
 }) {
   BlockBox? Function(int, int)? factory(BlockId? id) => id == null
       ? null
@@ -199,6 +205,7 @@ List<PageBox> paginateBlockWithStateTemplateSlots({
     usedStyle: usedStyle,
     headerFor: factory(headerBodyId),
     footerFor: factory(footerBodyId),
+    footnotes: footnotes,
   );
 }
 
@@ -214,6 +221,7 @@ List<PageBox> _paginateWithPerPageSlots({
   BlockBox? Function(int pageNumber, int pageCount)? footerFor,
   dynamic computedStyle,
   dynamic usedStyle,
+  FootnoteFlow? footnotes,
 }) {
   var top = config.margins.top;
   var bottom = config.margins.bottom;
@@ -225,7 +233,8 @@ List<PageBox> _paginateWithPerPageSlots({
         computedStyle: computedStyle,
         usedStyle: usedStyle,
         topInset: top,
-        bottomInset: bottom);
+        bottomInset: bottom,
+        footnotes: footnotes);
     final pageCount = bodyPages.length;
     var maxHeader = 0.0;
     var maxFooter = 0.0;
@@ -346,6 +355,11 @@ ConvergedBlockPagination paginateBlockWithFieldConvergence({
 /// gaps, side-by-side floats) is preserved. Blocks taller than a page are
 /// fragmented at child (line) boundaries and tables at row boundaries; a
 /// fragment's children are re-based so they start at the fragment's origin.
+///
+/// With [footnotes] carrying anchors, pagination runs the footnote pass
+/// ([sweepFootnotePages]): each page reserves a [PageBox.footnoteSlot] for
+/// the footnotes anchored in the blocks starting on it, numbered per
+/// [FootnoteFlow.policy].
 List<PageBox> paginateBlock(
     {required BlockBox block,
     required PrintLayoutConfig config,
@@ -354,70 +368,153 @@ List<PageBox> paginateBlock(
     BlockBox? headerSlot,
     BlockBox? footerSlot,
     double? topInset,
-    double? bottomInset}) {
+    double? bottomInset,
+    FootnoteFlow? footnotes}) {
   final effectiveTop =
       math.max(topInset ?? config.margins.top, headerSlot?.blockSize ?? 0.0);
   final effectiveBottom = math.max(
       bottomInset ?? config.margins.bottom, footerSlot?.blockSize ?? 0.0);
   final placedHeader = placeHeaderSlot(headerSlot, config);
   final placedFooter = placeFooterSlot(footerSlot, config, effectiveBottom);
+
+  PageBox makePage(int pageIndex, List<LayoutBox> children,
+          [BlockBox? footnoteSlot]) =>
+      createPageBox(
+          key: '${block.key}-page-$pageIndex',
+          inlineSize: config.pageSize.width,
+          blockSize: config.pageSize.height,
+          blockOffset: pageIndex * (config.pageSize.height + config.pageGap),
+          writingMode: block.writingMode,
+          direction: block.direction,
+          containingInlineSize: config.pageSize.width,
+          children: children,
+          pageIndex: pageIndex,
+          computedStyle: computedStyle ?? block.computedStyle,
+          usedStyle: usedStyle ?? block.usedStyle,
+          headerSlot: placedHeader,
+          footerSlot: placedFooter,
+          footnoteSlot: footnoteSlot,
+          effectiveTopInset: effectiveTop,
+          effectiveBottomInset: effectiveBottom);
+
+  if (footnotes != null && footnotes.anchors.isNotEmpty) {
+    final sweep = sweepFootnotePages(
+        block: block,
+        config: config,
+        topInset: effectiveTop,
+        bottomInset: effectiveBottom,
+        flow: footnotes);
+    final markers = footnoteMarkerTexts(
+        footnotes.anchors, footnotes.policy, sweep.anchorPages);
+    return [
+      for (var i = 0; i < sweep.pages.length; i++)
+        makePage(
+            i,
+            sweep.pages[i].children,
+            buildFootnoteSlot(
+                slice: sweep.pages[i],
+                config: config,
+                bottomInset: effectiveBottom,
+                pageIndex: i,
+                writingMode: block.writingMode,
+                direction: block.direction,
+                computedStyle: computedStyle ?? block.computedStyle,
+                markerTextOf: (id) => markers[id],
+                styleOf: footnotes.bodies.styleOf,
+                measureMarker: footnotes.measureMarker)),
+    ];
+  }
+
   final pageHeight =
       math.max(0.0, config.pageSize.height - effectiveTop - effectiveBottom);
-  final contentLeft = config.margins.left;
-
   final pages = <PageBox>[];
-  var pageChildren = <LayoutBox>[];
-  // Document-flow block offset mapped to the content top of the current page.
-  var pageOrigin = 0.0;
-  var pageIndex = 0;
-  void flush() {
-    pages.add(createPageBox(
-        key: '${block.key}-page-$pageIndex',
-        inlineSize: config.pageSize.width,
-        blockSize: config.pageSize.height,
-        blockOffset: pageIndex * (config.pageSize.height + config.pageGap),
-        writingMode: block.writingMode,
-        direction: block.direction,
-        containingInlineSize: config.pageSize.width,
-        children: pageChildren,
-        pageIndex: pageIndex,
-        computedStyle: computedStyle ?? block.computedStyle,
-        usedStyle: usedStyle ?? block.usedStyle,
-        headerSlot: placedHeader,
-        footerSlot: placedFooter,
-        effectiveTopInset: effectiveTop,
-        effectiveBottomInset: effectiveBottom));
-    pageIndex++;
-    pageChildren = <LayoutBox>[];
-  }
+  var at = const FlowBreak(0);
+  do {
+    final fit =
+        _fitPage(block, at, pageHeight, config.margins.left, effectiveTop);
+    pages.add(makePage(pages.length, fit.children));
+    at = fit.next;
+  } while (at.childIndex < block.children.length);
+  return pages;
+}
 
-  // Extent the current page would use if content reaching [docBottom] (a
+/// A resumable position in a paginated document flow (the Dart slice of TS
+/// `BreakToken`): the top-level child to resume at and, for a fragmented
+/// child, the first line / table row still to place (`0` = not started).
+class FlowBreak {
+  final int childIndex;
+  final int fragmentStart;
+  const FlowBreak(this.childIndex, [this.fragmentStart = 0]);
+}
+
+/// One page's fit (TS `fitOnePage`).
+class _PageFit {
+  /// Page-relative body children.
+  final List<LayoutBox> children;
+
+  /// Where the next page resumes; `childIndex == block.children.length` at
+  /// the end of the flow.
+  final FlowBreak next;
+
+  /// Top-level child indexes whose FIRST fragment is placed on this page.
+  final List<int> started;
+
+  const _PageFit(this.children, this.next, this.started);
+}
+
+/// Fit one page of [block]'s children starting at [at] into [pageHeight]
+/// (TS `fitOnePage`). Content is mapped so the page's first box sits at the
+/// content top ([top]) and the content inline start ([contentLeft]).
+///
+/// The first unit (a whole child, a line of a fragmented block or a table
+/// row) is always placed, so a fit makes progress. Blocks taller than
+/// [pageHeight] are fragmented at child (line) boundaries and tables at row
+/// boundaries (repeating header rows); a fragment's children are re-based so
+/// they start at the fragment's origin. [stopBefore] caps the page before
+/// that top-level child index (the footnote atomic-block rule); it never
+/// empties a page.
+_PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
+    double contentLeft, double top,
+    {int? stopBefore}) {
+  final out = <LayoutBox>[];
+  final started = <int>[];
+  // Document-flow block offset mapped to the content top of this page.
+  var pageOrigin = 0.0;
+
+  // Extent the page would use if content reaching [docBottom] (a
   // document-flow offset) were added; a fresh page starts at [docTop].
   double extentWith(double docTop, double docBottom) =>
-      pageChildren.isEmpty ? docBottom - docTop : docBottom - pageOrigin;
+      out.isEmpty ? docBottom - docTop : docBottom - pageOrigin;
 
-  // Places [box] (document-flow coordinates) on the current page.
+  // Places [box] (document-flow coordinates) on the page.
   void put(LayoutBox box) {
-    if (pageChildren.isEmpty) pageOrigin = box.y;
-    pageChildren
-        .add(translateLayoutBox(box, contentLeft, effectiveTop - pageOrigin));
+    if (out.isEmpty) pageOrigin = box.y;
+    out.add(translateLayoutBox(box, contentLeft, top - pageOrigin));
   }
 
-  void addBlockFragments(BlockBox child) {
-    final kids = child.children;
-    final n = kids.length;
-    var start = 0;
-    while (start < n) {
-      final origin = start == 0 ? 0.0 : kids[start].y;
+  final kids = block.children;
+  var ci = at.childIndex;
+  var sub = at.fragmentStart;
+  while (ci < kids.length) {
+    if (sub == 0 && stopBefore != null && ci >= stopBefore && out.isNotEmpty) {
+      break;
+    }
+    final child = kids[ci];
+    if (child is BlockBox &&
+        child.children.length > 1 &&
+        (sub > 0 || child.blockSize > pageHeight)) {
+      final lines = child.children;
+      final n = lines.length;
+      final start = sub;
+      final origin = start == 0 ? 0.0 : lines[start].y;
       double bottomAt(int end) => end == n
           ? child.blockSize
-          : kids[end - 1].y + kids[end - 1].blockSize;
-      // Move to a fresh page first when not even the next child fits in what
-      // is left of this one.
-      if (pageChildren.isNotEmpty &&
+          : lines[end - 1].y + lines[end - 1].blockSize;
+      // Break first when not even the next line fits in what is left.
+      if (out.isNotEmpty &&
           extentWith(child.y + origin, child.y + bottomAt(start + 1)) >
               pageHeight) {
-        flush();
+        break;
       }
       var end = start + 1;
       while (end < n &&
@@ -442,45 +539,48 @@ List<PageBox> paginateBlock(
           usedStyle: child.usedStyle,
           children: [
             for (var i = start; i < end; i++)
-              translateLayoutBox(kids[i], 0, -origin),
+              translateLayoutBox(lines[i], 0, -origin),
           ],
           ownerBlockId: child.ownerBlockId));
-      start = end;
+      if (start == 0) started.add(ci);
+      if (end < n) {
+        sub = end;
+        break;
+      }
+      ci++;
+      sub = 0;
+      continue;
     }
-  }
-
-  // Fragment tables at row boundaries when a table crosses a page. Each
-  // fragment re-stacks its rows from 0 (repeated header rows first, then the
-  // body rows it carries); cells stay row-relative. In document-flow terms a
-  // fragment sits where its first body row sat in the unfragmented table,
-  // minus the repeated header band.
-  void addTableFragments(TableBox child) {
-    double rowHeight(int index) => index < child.rowHeights.length
-        ? child.rowHeights[index]
-        : child.children[index].blockSize;
-    final rowOffsets = <double>[];
-    var acc = 0.0;
-    for (var i = 0; i < child.children.length; i++) {
-      rowOffsets.add(acc);
-      acc += rowHeight(i);
-    }
-    final headerCount =
-        child.headerRowCount.clamp(0, child.children.length).toInt();
-    var start = 0;
-    while (start < child.children.length) {
+    if (child is TableBox && child.children.length > 1) {
+      // Fragment tables at row boundaries. Each fragment re-stacks its rows
+      // from 0 (repeated header rows first, then the body rows it carries);
+      // cells stay row-relative. In document-flow terms a fragment sits where
+      // its first body row sat in the unfragmented table, minus the repeated
+      // header band.
+      double rowHeight(int index) => index < child.rowHeights.length
+          ? child.rowHeights[index]
+          : child.children[index].blockSize;
+      final rowOffsets = <double>[];
+      var acc = 0.0;
+      for (var i = 0; i < child.children.length; i++) {
+        rowOffsets.add(acc);
+        acc += rowHeight(i);
+      }
+      final headerCount =
+          child.headerRowCount.clamp(0, child.children.length).toInt();
+      final start = sub;
       final repeat = start > 0 && start >= headerCount ? headerCount : 0;
       final repeatedHeight =
           [for (var i = 0; i < repeat; i++) rowHeight(i)].fold(0.0, _add);
       final shift = rowOffsets[start] - repeatedHeight;
       final docTop = child.y + shift;
-      // Move to a fresh page first when not even the next row (plus the
-      // repeated header) fits in what is left of this one — otherwise the
-      // forced-progress row would become a one-row fragment that is then
-      // pushed to the next page anyway.
-      if (pageChildren.isNotEmpty &&
+      // Break first when not even the next row (plus the repeated header)
+      // fits — otherwise the forced-progress row would become a one-row
+      // fragment that is then pushed to the next page anyway.
+      if (out.isNotEmpty &&
           extentWith(docTop, child.y + rowOffsets[start] + rowHeight(start)) >
               pageHeight) {
-        flush();
+        break;
       }
       var end = start + 1;
       while (end < child.children.length &&
@@ -519,33 +619,25 @@ List<PageBox> paginateBlock(
           columnWidths: child.columnWidths,
           rowHeights: fragmentHeights,
           headerRowCount: repeat > 0 || start == 0 ? headerCount : 0));
-      start = end;
+      if (start == 0) started.add(ci);
+      if (end < child.children.length) {
+        sub = end;
+        break;
+      }
+      ci++;
+      sub = 0;
+      continue;
     }
-  }
-
-  void addChild(LayoutBox child) {
-    if (child is BlockBox &&
-        child.children.length > 1 &&
-        child.blockSize > pageHeight) {
-      addBlockFragments(child);
-      return;
-    }
-    if (child is TableBox && child.children.length > 1) {
-      addTableFragments(child);
-      return;
-    }
-    if (pageChildren.isNotEmpty &&
+    if (out.isNotEmpty &&
         extentWith(child.y, child.y + child.blockSize) > pageHeight) {
-      flush();
+      break;
     }
     put(child);
+    started.add(ci);
+    ci++;
+    sub = 0;
   }
-
-  for (final child in block.children) {
-    addChild(child);
-  }
-  if (pageChildren.isNotEmpty || pages.isEmpty) flush();
-  return pages;
+  return _PageFit(out, FlowBreak(ci, sub), started);
 }
 
 double _add(double a, double b) => a + b;
@@ -589,13 +681,9 @@ Map<BlockId, int> buildPageIndex(Iterable<PageBox> pages) {
   return result;
 }
 
-/// Paginates a block and reserves a bottom slot for its footnote bodies.
-///
-/// Anchors are assigned to the page containing their top-level host block.
-/// Bodies that do not fit in the current slot are fragmented at child/line
-/// boundaries and carried to following pages; a final continuation page is
-/// created when necessary, and no body content is silently dropped.
-/// Paginates a block and reserves a bottom slot for its footnote bodies.
+/// Paginates a block and fills a bottom slot with pre-laid footnote bodies
+/// (legacy helper over already laid-out bodies; the production drivers use
+/// the TS-faithful footnote pass, [paginateBlock] with a [FootnoteFlow]).
 ///
 /// Anchors are assigned to the page containing their top-level host block.
 /// Bodies that do not fit in the current slot are fragmented at child/line
@@ -841,3 +929,595 @@ BlockBox? _makeFootnoteSlot(
     children: children,
   );
 }
+
+// ── Footnote slot pagination (port of TS `resolve-footnotes.ts`) ─────────────
+
+/// Block size of the gap above the stacked footnote bodies inside a footnote
+/// slot (TS `FOOTNOTE_SEPARATOR_HEIGHT`). Counted once per non-empty slot.
+const double footnoteSeparatorHeight = 13;
+
+/// Minimum body content block size a page keeps beneath its footnote slot
+/// (TS `MIN_BODY_BLOCK_SIZE`).
+const double footnoteMinBodyBlockSize = 16;
+
+/// Fixed hanging indent a FRESH numbered footnote body reserves for its
+/// leading number (TS `FOOTNOTE_BODY_INDENT`, = the list-item indent).
+const double footnoteBodyIndent = 30;
+
+/// Gap between a footnote body's hanging number and its text (TS
+/// `FOOTNOTE_MARKER_GAP`).
+const double footnoteMarkerGap = 4;
+
+const int _maxFootnoteConvergenceIterations = 5;
+
+/// The cascaded footnote bodies a footnote-bearing pagination lays into the
+/// slots (TS `cascadedEmbedContents`).
+abstract interface class FootnoteBodySource {
+  /// The cascaded root style of body [contentBlockId] (its `markerText` is the
+  /// rendered leading number), or `null` when the body is absent.
+  ComputedStyle? styleOf(BlockId contentBlockId);
+
+  /// Body [contentBlockId] laid out at [inlineSize], at its own origin, or
+  /// `null` when absent.
+  BlockBox? layout(BlockId contentBlockId, double inlineSize);
+}
+
+/// The footnote inputs of a pagination (TS `resolveFootnotes` parameters).
+class FootnoteFlow {
+  /// Ordered footnote anchors of the main document
+  /// (`collectFootnoteAnchors`).
+  final List<FootnoteAnchorRef> anchors;
+
+  /// Index of the paginated block's top-level child hosting [hostBlockId]
+  /// (directly or through a nested container), or `null` when the anchor is
+  /// not in this flow.
+  final int? Function(BlockId hostBlockId) topLevelIndexOf;
+
+  final FootnoteBodySource bodies;
+  final FootnoteNumberingPolicy policy;
+
+  /// Measures the hanging number marker; markers get a zero inline size
+  /// without it.
+  final FieldTextMeasurer? measureMarker;
+
+  const FootnoteFlow({
+    required this.anchors,
+    required this.topLevelIndexOf,
+    required this.bodies,
+    this.policy = defaultFootnoteNumberingPolicy,
+    this.measureMarker,
+  });
+}
+
+/// A footnote body carried to the next page (TS `FootnoteContinuation`):
+/// [remainder] is the not-yet-placed tail of a split body, `null` for a body
+/// that was deferred before it started.
+class FootnoteCarry {
+  final BlockId contentBlockId;
+  final BlockBox? remainder;
+  const FootnoteCarry(this.contentBlockId, this.remainder);
+}
+
+/// One body (or body fragment) placed in a page's footnote slot, laid out
+/// at slot-local inline position, block origin `0`.
+class FootnoteSlotItem {
+  final BlockId contentBlockId;
+  final BlockBox box;
+
+  /// `true` on the page where the footnote STARTS (it shows its number).
+  final bool isFresh;
+  const FootnoteSlotItem(this.contentBlockId, this.box, this.isFresh);
+}
+
+/// One page of a footnote-aware pagination (the TS `PagePlanEntry` footnote
+/// slice): the body children plus the resolved footnote slot.
+class FootnotePageSlice {
+  /// Page-relative body children.
+  final List<LayoutBox> children;
+
+  /// Slot items in slot order: inbound continuations, then fresh bodies.
+  final List<FootnoteSlotItem> footnotes;
+
+  /// Reserved slot block size (`0` = no slot), including
+  /// [footnoteSeparatorHeight].
+  final double footnoteSlotHeight;
+
+  /// Fresh bodies that START on this page (TS `footnoteContentBlockIds`).
+  final List<BlockId> footnoteContentBlockIds;
+
+  /// Bodies continued from the previous page (TS `footnoteContinuation`).
+  final List<BlockId> footnoteContinuation;
+
+  /// Top-level child indexes whose first fragment is on this page.
+  final List<int> startedChildren;
+
+  const FootnotePageSlice({
+    required this.children,
+    this.footnotes = const [],
+    this.footnoteSlotHeight = 0,
+    this.footnoteContentBlockIds = const [],
+    this.footnoteContinuation = const [],
+    this.startedChildren = const [],
+  });
+}
+
+/// Result of [sweepFootnotePages].
+class FootnoteSweep {
+  final List<FootnotePageSlice> pages;
+
+  /// Carries still pending after the last page (only when not drained).
+  final List<FootnoteCarry> outbound;
+
+  /// Footnote body → 0-based (sweep-local) page its anchor block starts on
+  /// (TS `footnoteAnchorPageAssignment`).
+  final Map<BlockId, int> anchorPages;
+
+  const FootnoteSweep(this.pages, this.outbound, this.anchorPages);
+}
+
+/// The footnote layout pass (TS `resolveFootnotes` + `computeSlotLayout`):
+/// paginates [block]'s children like [paginateBlock], reserving on each page
+/// a bottom slot for the footnotes whose anchor blocks START there, so the
+/// page's body area shrinks by the slot (convergence: slot ⇄ which blocks
+/// fit; a self-evicting anchor block travels with its footnote — the atomic
+/// block rule). A body that does not fit splits at a line boundary and its
+/// tail carries to the next page's slot top; when the body flow ends with
+/// carries pending, continuation-only pages drain them (unless [drain] is
+/// `false`, in which case they are returned in [FootnoteSweep.outbound]).
+///
+/// [inbound] seeds the first page's continuations (a previous section's
+/// carries).
+FootnoteSweep sweepFootnotePages({
+  required BlockBox block,
+  required PrintLayoutConfig config,
+  required double topInset,
+  required double bottomInset,
+  required FootnoteFlow flow,
+  List<FootnoteCarry> inbound = const [],
+  bool drain = true,
+}) {
+  final n = block.children.length;
+  final contentHeight =
+      math.max(0.0, config.pageSize.height - topInset - bottomInset);
+  final contentWidth = config.contentWidth;
+  final rtl = block.direction == Direction.rtl;
+
+  // Anchors of this flow, in document order, with their top-level index.
+  final anchorIndex = <({BlockId id, int index})>[];
+  for (final a in flow.anchors) {
+    final index = flow.topLevelIndexOf(a.blockId);
+    if (index == null || index < 0 || index >= n) continue;
+    anchorIndex.add((id: a.contentBlockId, index: index));
+  }
+
+  final layoutCache = <(BlockId, bool), BlockBox?>{};
+  BlockBox? layBody(BlockId id, bool fresh) =>
+      layoutCache.putIfAbsent((id, fresh), () {
+        final gutter = _footnoteGutter(flow.bodies.styleOf(id), fresh);
+        final laid =
+            flow.bodies.layout(id, math.max(0.0, contentWidth - gutter));
+        if (laid == null) return null;
+        final dx = rtl ? 0.0 : gutter;
+        return translateLayoutBox(laid, dx - laid.x, -laid.y) as BlockBox;
+      });
+
+  List<BlockId> collect(Iterable<int> started) {
+    final set = started.toSet();
+    final out = <BlockId>[];
+    for (final a in anchorIndex) {
+      if (set.contains(a.index) && !out.contains(a.id)) out.add(a.id);
+    }
+    return out;
+  }
+
+  final pages = <FootnotePageSlice>[];
+  final anchorPages = <BlockId, int>{};
+  var at = const FlowBreak(0);
+  var carries = inbound;
+  // Defensive page bound: every page places body content or drains at least
+  // one footnote line (forced on continuation-only pages).
+  var bodyHeight = 0.0;
+  for (final a in anchorIndex) {
+    bodyHeight += layBody(a.id, true)?.blockSize ?? 0;
+  }
+  for (final c in inbound) {
+    bodyHeight += c.remainder?.blockSize ??
+        layBody(c.contentBlockId, false)?.blockSize ??
+        0;
+  }
+  final maxPages = n * 2 + bodyHeight.ceil() + 2;
+
+  while (pages.length <= maxPages) {
+    final atEnd = at.childIndex >= n;
+    if (atEnd && (carries.isEmpty || !drain) && pages.isNotEmpty) break;
+
+    _SlotLayout slotFor(List<BlockId> fresh) =>
+        _computeSlotLayout(carries, fresh, layBody, contentHeight,
+            force: atEnd);
+    _PageFit fitAt(double height, int? cap) =>
+        _fitPage(block, at, height, config.margins.left, topInset,
+            stopBefore: cap);
+
+    // Seed the candidate set from a no-slot fit, then iterate
+    // collect → slot → re-fit → re-collect until the assigned set is stable.
+    var fit = fitAt(contentHeight, null);
+    var ids = collect(fit.started);
+    late _SlotLayout slot;
+    int? footnoteCap;
+    final seen = <String>[];
+    for (var iter = 0; iter < _maxFootnoteConvergenceIterations; iter++) {
+      slot = slotFor(ids);
+      fit = fitAt(contentHeight - slot.height, footnoteCap);
+      final recollected = collect(fit.started);
+      if (_sameIds(recollected, ids)) break;
+      final key = recollected.map((id) => id.value).join('|');
+      if (seen.contains(key)) {
+        // Self-eviction 2-cycle: cap the page before the first anchor block
+        // the slot-reduced fit cannot place, so it moves forward together
+        // with its footnote.
+        final placed = fit.started.toSet();
+        final union = {...ids, ...recollected};
+        int? contested;
+        for (final a in anchorIndex) {
+          if (!union.contains(a.id) || placed.contains(a.index)) continue;
+          if (a.index > at.childIndex &&
+              (contested == null || a.index < contested)) {
+            contested = a.index;
+          }
+        }
+        if (contested != null &&
+            (footnoteCap == null || contested < footnoteCap)) {
+          footnoteCap = contested;
+          final first =
+              at.fragmentStart > 0 ? at.childIndex + 1 : at.childIndex;
+          ids = collect([for (var i = first; i < contested; i++) i]);
+          slot = slotFor(ids);
+          fit = fitAt(contentHeight - slot.height, footnoteCap);
+        }
+        break;
+      }
+      seen.add(key);
+      ids = recollected;
+    }
+
+    for (final a in anchorIndex) {
+      if (fit.started.contains(a.index)) {
+        anchorPages.putIfAbsent(a.id, () => pages.length);
+      }
+    }
+    pages.add(FootnotePageSlice(
+      children: fit.children,
+      footnotes: slot.items,
+      footnoteSlotHeight: slot.height,
+      footnoteContentBlockIds: slot.freshStarted,
+      footnoteContinuation: [for (final c in carries) c.contentBlockId],
+      startedChildren: fit.started,
+    ));
+    carries = slot.outbound;
+    at = fit.next;
+    if (at.childIndex >= n && (carries.isEmpty || !drain)) break;
+  }
+  return FootnoteSweep(
+      pages, at.childIndex >= n ? carries : const [], anchorPages);
+}
+
+double _footnoteGutter(ComputedStyle? style, bool fresh) {
+  final marker = style?.markerText;
+  return fresh && marker != null && marker.isNotEmpty ? footnoteBodyIndent : 0;
+}
+
+bool _sameIds(List<BlockId> a, List<BlockId> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}
+
+class _SlotLayout {
+  final double height;
+  final List<FootnoteSlotItem> items;
+  final List<BlockId> freshStarted;
+  final List<FootnoteCarry> outbound;
+  const _SlotLayout(this.height, this.items, this.freshStarted, this.outbound);
+}
+
+/// Greedy fill + split + carry-all-overflow of ONE page's footnote slot (TS
+/// `computeSlotLayout`): the inbound carries, then the page's fresh bodies,
+/// bounded by `pageContentHeight − MIN_BODY − SEPARATOR`. The overflowing
+/// body splits at a line boundary; everything after it carries unchanged.
+/// [force] places at least one line (a continuation-only page must drain).
+_SlotLayout _computeSlotLayout(
+  List<FootnoteCarry> inbound,
+  List<BlockId> fresh,
+  BlockBox? Function(BlockId id, bool fresh) layBody,
+  double pageContentHeight, {
+  bool force = false,
+}) {
+  final work = <(BlockId, BlockBox?, bool)>[
+    for (final c in inbound) (c.contentBlockId, c.remainder, false),
+    for (final id in fresh) (id, null, true),
+  ];
+  final maxSlot = math.max(0.0,
+      pageContentHeight - footnoteMinBodyBlockSize - footnoteSeparatorHeight);
+  var remaining = maxSlot;
+  final items = <FootnoteSlotItem>[];
+  final started = <BlockId>[];
+  final outbound = <FootnoteCarry>[];
+  var overflowed = false;
+  for (final (id, remainder, isFresh) in work) {
+    if (overflowed) {
+      outbound.add(FootnoteCarry(id, remainder));
+      continue;
+    }
+    final box = remainder ?? layBody(id, isFresh);
+    if (box == null) continue;
+    final split =
+        _splitFootnoteBody(box, remaining, force: force && items.isEmpty);
+    final head = split.head;
+    if (head == null ||
+        (head.blockSize > remaining && !(force && items.isEmpty))) {
+      outbound.add(FootnoteCarry(id, remainder));
+      overflowed = true;
+      continue;
+    }
+    items.add(FootnoteSlotItem(id, head, isFresh));
+    if (isFresh) started.add(id);
+    remaining -= head.blockSize;
+    if (split.tail != null) {
+      outbound.add(FootnoteCarry(id, split.tail));
+      overflowed = true;
+    }
+  }
+  if (items.isEmpty) return _SlotLayout(0, const [], started, outbound);
+  var sum = 0.0;
+  for (final item in items) {
+    sum += item.box.blockSize;
+  }
+  return _SlotLayout(sum + footnoteSeparatorHeight, items, started, outbound);
+}
+
+/// Split [box] (block origin `0`) so its head fits [available]: whole
+/// children that fit stay in the head and the first overflowing nested block
+/// is split recursively at a line boundary. The tail is re-based to start at
+/// its own origin. A `null` head means nothing fits; [force] places at least
+/// the first leaf.
+({BlockBox? head, BlockBox? tail, double consumed}) _splitFootnoteBody(
+    BlockBox box, double available,
+    {bool force = false}) {
+  if (box.blockSize <= available) {
+    return (head: box, tail: null, consumed: box.blockSize);
+  }
+  final kids = box.children;
+  final headKids = <LayoutBox>[];
+  LayoutBox? splitTail;
+  var i = 0;
+  var cut = 0.0;
+  for (; i < kids.length; i++) {
+    final k = kids[i];
+    if (k.y + k.blockSize <= available) {
+      headKids.add(k);
+      continue;
+    }
+    if (k is BlockBox && k.children.isNotEmpty) {
+      final inner = _splitFootnoteBody(
+          translateLayoutBox(k, 0, -k.y) as BlockBox, available - k.y,
+          force: force && headKids.isEmpty);
+      if (inner.head != null) {
+        headKids.add(translateLayoutBox(inner.head!, 0, k.y));
+        if (inner.tail != null) {
+          splitTail = inner.tail;
+          cut = k.y + inner.consumed;
+        }
+        i++;
+        break;
+      }
+    }
+    if (force && headKids.isEmpty) {
+      headKids.add(k);
+      i++;
+    }
+    break;
+  }
+  if (headKids.isEmpty) return (head: null, tail: box, consumed: 0.0);
+  final rest = kids.sublist(i);
+  if (splitTail == null && rest.isEmpty) {
+    return (head: box, tail: null, consumed: box.blockSize);
+  }
+  var headSize = 0.0;
+  for (final k in headKids) {
+    headSize = math.max(headSize, k.y + k.blockSize);
+  }
+  // The tail starts at the split point: the split child's tail at 0, the
+  // following children shifted up by the consumed extent.
+  final shift = splitTail != null ? cut : rest.first.y;
+  final tailKids = <LayoutBox>[
+    if (splitTail != null) splitTail,
+    for (final k in rest) translateLayoutBox(k, 0, -shift),
+  ];
+  return (
+    head: _withChildren(box, headKids, headSize),
+    tail: _withChildren(box, tailKids, math.max(0.0, box.blockSize - shift)),
+    consumed: shift,
+  );
+}
+
+BlockBox _withChildren(BlockBox box, List<LayoutBox> children, double size) =>
+    BlockBox(
+        key: box.key,
+        inlineOffset: box.inlineOffset,
+        blockOffset: box.blockOffset,
+        inlineSize: box.inlineSize,
+        blockSize: size,
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: size,
+        writingMode: box.writingMode,
+        direction: box.direction,
+        computedStyle: box.computedStyle,
+        usedStyle: box.usedStyle,
+        children: children,
+        ownerBlockId: box.ownerBlockId);
+
+/// Footnote BODY marker texts by body id under [policy] (TS
+/// `footnoteNumbers` + the list-style suffix: `"1."`, symbols bare);
+/// `restart-per-page` restarts per [anchorPages] (body → anchor page).
+Map<BlockId, String> footnoteMarkerTexts(List<FootnoteAnchorRef> anchors,
+    FootnoteNumberingPolicy policy, Map<BlockId, int> anchorPages) {
+  if (anchors.isEmpty) return const {};
+  final numbers = footnoteNumbers(anchors, policy,
+      pageAssignment: policy.reset == 'restart-per-page'
+          ? {
+              for (final a in anchors)
+                a.contentBlockId: anchorPages[a.contentBlockId] ?? 0
+            }
+          : null);
+  final suffix = policy.format == 'symbol' ? '' : '.';
+  return {
+    for (final e in numbers.entries) e.key: '${e.value.formatted}$suffix',
+  };
+}
+
+/// Materialize a page's footnote slot (TS `materializePage` footnote slot):
+/// a [BlockBox] keyed `footnote-slot-<pageIndex>` at page-relative
+/// `(margins.left, pageHeight − bottomInset − slotHeight)`, its bodies
+/// stacked below the [footnoteSeparatorHeight] gap and each FRESH numbered
+/// body preceded by a hanging [MarkerBox] in its gutter. `null` when the
+/// slice reserves no slot.
+BlockBox? buildFootnoteSlot({
+  required FootnotePageSlice slice,
+  required PrintLayoutConfig config,
+  required double bottomInset,
+  required int pageIndex,
+  required WritingMode writingMode,
+  required Direction direction,
+  dynamic computedStyle,
+  String? Function(BlockId contentBlockId)? markerTextOf,
+  ComputedStyle? Function(BlockId contentBlockId)? styleOf,
+  FieldTextMeasurer? measureMarker,
+}) {
+  final height = slice.footnoteSlotHeight;
+  if (height <= 0) return null;
+  final width = config.contentWidth;
+  final children = <LayoutBox>[];
+  var cursor = footnoteSeparatorHeight;
+  for (final item in slice.footnotes) {
+    final placed = translateLayoutBox(item.box, 0, cursor - item.box.y);
+    children.add(placed);
+    final style = styleOf?.call(item.contentBlockId);
+    if (item.isFresh && _footnoteGutter(style, true) > 0) {
+      final text =
+          markerTextOf?.call(item.contentBlockId) ?? style!.markerText!;
+      final markerWidth = measureMarker?.call(text, style!) ?? 0.0;
+      final line = _firstLine(placed);
+      final markerX = direction == Direction.rtl
+          ? width - footnoteBodyIndent + footnoteMarkerGap
+          : footnoteBodyIndent - markerWidth - footnoteMarkerGap;
+      final markerY = line?.y ?? placed.y;
+      final markerH = line?.size ?? 16.0;
+      children.add(MarkerBox(
+          key: '${item.contentBlockId.value}-marker',
+          inlineOffset: markerX,
+          blockOffset: markerY,
+          inlineSize: markerWidth,
+          blockSize: markerH,
+          x: markerX,
+          y: markerY,
+          width: markerWidth,
+          height: markerH,
+          writingMode: writingMode,
+          direction: direction,
+          computedStyle: style,
+          text: text));
+    }
+    cursor += item.box.blockSize;
+  }
+  final y = config.pageSize.height - bottomInset - height;
+  return BlockBox(
+    key: 'footnote-slot-$pageIndex',
+    inlineOffset: config.margins.left,
+    blockOffset: y,
+    inlineSize: width,
+    blockSize: height,
+    x: config.margins.left,
+    y: y,
+    width: width,
+    height: height,
+    writingMode: writingMode,
+    direction: direction,
+    computedStyle: computedStyle,
+    children: children,
+  );
+}
+
+/// Slot-local block offset and size of [box]'s first line (descending the
+/// first-child chain), or `null` when it has none.
+({double y, double size})? _firstLine(LayoutBox box) {
+  var offset = 0.0;
+  LayoutBox? cur = box;
+  while (cur != null) {
+    offset += cur.y;
+    if (cur is LineBox) return (y: offset, size: cur.blockSize);
+    final kids = cur is BlockBox ? cur.children : const <LayoutBox>[];
+    cur = kids.isEmpty ? null : kids.first;
+  }
+  return null;
+}
+
+/// [FootnoteBodySource] over the RENDERED (uncascaded) footnote bodies of a
+/// [RenderOutput.embedContents]: each body is cascaded on first use and laid
+/// out through [layoutTemplateRenderNode].
+class RenderedFootnoteBodies implements FootnoteBodySource {
+  final Map<BlockId, RenderNode> rendered;
+  final TextShaper shaper;
+  final ComputedStyle fallbackStyle;
+  final Hyphenator? hyphenator;
+  final Map<BlockId, RenderNode?> _cascaded = {};
+
+  RenderedFootnoteBodies({
+    required this.rendered,
+    required this.shaper,
+    required this.fallbackStyle,
+    this.hyphenator,
+  });
+
+  RenderNode? _node(BlockId id) => _cascaded.putIfAbsent(id, () {
+        final node = rendered[id];
+        return node == null ? null : cascadePass(node);
+      });
+
+  @override
+  ComputedStyle? styleOf(BlockId contentBlockId) {
+    final node = _node(contentBlockId);
+    return node is ElementBox ? node.computedStyle ?? fallbackStyle : null;
+  }
+
+  @override
+  BlockBox? layout(BlockId contentBlockId, double inlineSize) {
+    final node = _node(contentBlockId);
+    if (node == null) return null;
+    return layoutTemplateRenderNode(
+        root: node,
+        shaper: shaper,
+        inlineSize: inlineSize,
+        fallbackStyle: fallbackStyle,
+        hyphenator: hyphenator);
+  }
+}
+
+/// Resolves an anchor host to the index of its top-level flow block:
+/// [indexByKey] maps top-level block keys to their index; nested hosts
+/// (table-cell paragraphs) climb [parentOf] to the nearest indexed ancestor.
+int? Function(BlockId hostBlockId) topLevelIndexResolver(
+        Map<String, int> indexByKey, BlockId? Function(BlockId id) parentOf) =>
+    (BlockId hostBlockId) {
+      BlockId? id = hostBlockId;
+      var steps = 0;
+      while (id != null && steps++ < 1024) {
+        final index = indexByKey[id.value];
+        if (index != null) return index;
+        id = parentOf(id);
+      }
+      return null;
+    };

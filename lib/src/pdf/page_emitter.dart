@@ -434,6 +434,45 @@ void _walk(
     }
   }
 
+  if (box is MarkerBox) {
+    // TS `TextLeafBox` includes markers: a generated glyph (footnote body
+    // number, list marker) is emitted as text. Boundary marks are not.
+    if (phase == _EmitPhase.foreground &&
+        !box.isBoundaryMark &&
+        box.text.isNotEmpty) {
+      _emitTextLeaf(
+        TextRunBox(
+          key: box.key,
+          inlineOffset: box.inlineOffset,
+          blockOffset: box.blockOffset,
+          inlineSize: box.inlineSize,
+          blockSize: box.blockSize,
+          x: box.x,
+          y: box.y,
+          width: box.width,
+          height: box.height,
+          writingMode: box.writingMode,
+          direction: box.direction,
+          computedStyle: box.computedStyle,
+          usedStyle: box.usedStyle,
+          text: box.text,
+        ),
+        absX,
+        absY,
+        pageHeightPx,
+        builder,
+        deps,
+        usedHandleByKey,
+        linkRects,
+        region,
+        childOwnerBlockId,
+        mcidCounter,
+        structRefs,
+      );
+    }
+    return;
+  }
+
   if (box is TextRunBox) {
     if (phase == _EmitPhase.foreground) {
       _emitTextLeaf(

@@ -4,6 +4,9 @@ import 'dart:math' as math;
 
 import '../../layout/hyphenator.dart';
 import '../../layout/text_shaper.dart';
+import '../../layout/text_tokenize.dart';
+import '../../layout/text_transform.dart';
+import '../../layout/uax14/break_opportunities.dart';
 import '../../layout/uax9/bidi.dart';
 import '../../render/layout_metadata.dart';
 import '../../state/block_id.dart';
@@ -152,7 +155,8 @@ List<LineBox> layoutInlineText(
           lineIndex * (metrics.ascent + metrics.descent + metrics.lineGap),
       style,
       metrics,
-      lineIndex));
+      lineIndex,
+      isBlockBoundaryLine: true));
   return lines;
 }
 
@@ -164,7 +168,7 @@ double _widthForRange(List<Cluster> clusters, int start, int end) {
 
 LineBox _line(String text, BlockId owner, int start, int end, double width,
     double blockOffset, ComputedStyle style, FontMetrics metrics, int lineIndex,
-    {bool endsWithHyphen = false}) {
+    {bool endsWithHyphen = false, bool isBlockBoundaryLine = false}) {
   final run = TextRunBox(
       key: '$owner-line-$lineIndex-text',
       inlineOffset: 0,
@@ -197,7 +201,8 @@ LineBox _line(String text, BlockId owner, int start, int end, double width,
       baseline: metrics.ascent,
       ownerBlockId: owner,
       offsetStart: start,
-      endsWithHyphen: endsWithHyphen);
+      endsWithHyphen: endsWithHyphen,
+      isBlockBoundaryLine: isBlockBoundaryLine);
 }
 
 /// Block-axis raise for `vertical-align: super`, as a fraction of the PARENT
@@ -242,6 +247,22 @@ class StyledInlineSpan {
   /// resulting [TextRunBox.embedKey].
   final String? embedKey;
 
+  /// A hard line break (the `hard-break` embed, HTML `<br>`): a FORCED line
+  /// break occupying ONE logical offset unit, owned by the line it ends —
+  /// never an atomic token (TS `HARD_BREAK_EMBED_TYPE` handling).
+  final bool isHardBreak;
+
+  /// The inline-block's own block formatting context result, for an
+  /// [isAtomic] span whose element has block-level children (TS lays every
+  /// inline-block out with `layoutBlock`). Emitted as a line-relative
+  /// [BlockBox] next to the atom's run so its nested lines are painted and
+  /// collected; the run itself then carries no display text.
+  final BlockBox? nestedBlock;
+
+  /// Block-axis extent of an [isAtomic] span (TS `inlineBlock.blockSize`);
+  /// the line grows to contain it. `null` keeps the font-metrics height.
+  final double? atomicBlockSize;
+
   const StyledInlineSpan({
     required this.text,
     required this.style,
@@ -252,6 +273,9 @@ class StyledInlineSpan {
     this.atomicInlineSize,
     this.metadata,
     this.embedKey,
+    this.isHardBreak = false,
+    this.nestedBlock,
+    this.atomicBlockSize,
   });
 }
 
@@ -333,25 +357,60 @@ List<T> reorderVisualRuns<T>(List<T> runs, int Function(T) levelOf) {
   return result;
 }
 
+/// One shaped piece of the paragraph's inline content (a grapheme cluster of
+/// a text token, a whole space token, a forced break, a tab or an atomic
+/// inline). Atoms are contiguous in LOGICAL (source) order and partition the
+/// paragraph's state offsets: `atoms[i].logicalEnd == atoms[i + 1].logicalStart`.
 class _InlineAtom {
   final int logicalStart;
-  final int logicalEnd;
+
+  /// Exclusive end of the source span this atom OWNS. Larger than the display
+  /// extent when the atom absorbed collapsed-away whitespace (TS token
+  /// `sourceLength` look-ahead rule).
+  int logicalEnd;
+
+  /// DISPLAY text (painted, measured). May differ from the source under
+  /// `text-transform` or whitespace collapsing.
   final String text;
-  final double advance;
+  double advance;
   final ComputedStyle style;
   final FontMetrics metrics;
   final int bidiLevel;
   final bool isSoftHyphen;
+
+  /// A forced line break (`\n` LINE_BREAK under a preserving / `pre-line`
+  /// white-space, or a hard-break embed): zero advance, owned by the line it
+  /// terminates.
   final bool isNewline;
   final bool isTab;
   final LeaderStyle? tabLeader;
-  final bool isBreakAfter;
-  final bool isHyphenBreak;
+
+  /// A rendered whitespace token (TS `token.isSpace`).
+  final bool isSpace;
   final bool isAtomic;
+
+  /// A leading / orphan space collapsed to zero width (collapsing
+  /// white-space): it keeps its offsets but is its own zero-width leaf (TS
+  /// emits one box per wrap unit), so a click at its x lands on the glyph
+  /// after it.
+  bool collapsedOrphan = false;
+
+  /// Interior soft (UAX #14) break opportunity AFTER this atom, inside its
+  /// token (TS `softBreaks`).
+  bool breakAfter = false;
+
+  /// Interior hyphenation opportunity AFTER this atom (TS `hyphenBreaks`).
+  bool hyphenAfter = false;
   final LayoutBoxMetadata? metadata;
   final String? embedKey;
+  final BlockBox? nestedBlock;
+  final double? atomicBlockSize;
 
-  const _InlineAtom({
+  /// Per-SOURCE-code-unit display lengths for an atom of a text-transform
+  /// grow/shrink token (TS `sourceDisplayLengths`); `null` when 1:1.
+  final List<int>? sourceDisplayLengths;
+
+  _InlineAtom({
     required this.logicalStart,
     required this.logicalEnd,
     required this.text,
@@ -363,17 +422,110 @@ class _InlineAtom {
     this.isNewline = false,
     this.isTab = false,
     this.tabLeader,
-    this.isBreakAfter = false,
-    this.isHyphenBreak = false,
+    this.isSpace = false,
     this.isAtomic = false,
     this.metadata,
     this.embedKey,
+    this.nestedBlock,
+    this.atomicBlockSize,
+    this.sourceDisplayLengths,
   });
 }
 
-/// Multi-span inline formatting context supporting styled spans, UAX #9 bidi
-/// reordering, `text-align` (`left`/`right`/`center`/`justify`), tab stops
-/// with optional leaders, and zero-width soft hyphens (`\u00AD`).
+enum _TokKind { word, space, lineBreak, tab, atomic }
+
+/// A TS IFC token over a contiguous atom range `[start, end)`.
+class _Tok {
+  final int start;
+  final int end;
+  final int spanIndex;
+  final _TokKind kind;
+  final WhiteSpace whiteSpace;
+
+  /// Whether the wrap loop may break BEFORE this token (TS
+  /// `breakableBefore`, default true).
+  final bool breakableBefore;
+
+  /// A text-transform grow/shrink token: interior soft / hyphen / emergency
+  /// splits are disabled (TS clears them; display ≠ source offsets).
+  final bool grown;
+
+  const _Tok(this.start, this.end, this.spanIndex, this.kind, this.whiteSpace,
+      {this.breakableBefore = true, this.grown = false});
+}
+
+/// A TS wrap unit over the contiguous atom range `[start, end)`: a head token
+/// (word / atomic / tab) optionally followed by slurped trailing spaces of the
+/// same source, a standalone space run, or a forced break. [wordEnd] is the
+/// end of the head token (interior splits only happen inside it).
+class _Unit {
+  final int start;
+  final int end;
+  final int wordEnd;
+  final _Tok head;
+  final bool isSpaceUnit;
+  final bool breakableBefore;
+
+  const _Unit(this.start, this.end, this.wordEnd, this.head,
+      {required this.isSpaceUnit, required this.breakableBefore});
+
+  bool get isLineBreak => head.kind == _TokKind.lineBreak;
+  bool get isTab => head.kind == _TokKind.tab;
+}
+
+/// A laid-out line as an atom range `[start, end)`.
+class _RawLine {
+  final int start;
+  final int end;
+  final bool hardEnded;
+  final ComputedStyle? hyphenStyle;
+  const _RawLine(this.start, this.end,
+      {required this.hardEnded, this.hyphenStyle});
+  bool get endsWithHyphen => hyphenStyle != null;
+}
+
+final RegExp _wsChar = RegExp(r'\s');
+final RegExp _allWs = RegExp(r'^\s+$');
+bool _isWs(String ch) => _wsChar.hasMatch(ch);
+
+/// TS `preservesWhitespace`: only `pre`/`pre-wrap`/`break-spaces` render
+/// leading / orphan spaces; `normal`/`nowrap`/`pre-line` collapse them.
+bool _preservesWhitespace(WhiteSpace ws) =>
+    ws == WhiteSpace.pre ||
+    ws == WhiteSpace.preWrap ||
+    ws == WhiteSpace.breakSpaces;
+
+/// CSS Text 3 §3: `nowrap`/`pre` disallow soft-wrap opportunities.
+bool _wsWraps(WhiteSpace? ws) =>
+    ws != WhiteSpace.nowrap && ws != WhiteSpace.pre;
+
+/// Multi-span inline formatting context — port of the TS IFC
+/// (`print/src/layout/ifc.ts` `collectInlineTokens` + `layoutInlineContent`)
+/// over Dart's cluster atoms:
+///
+/// - **white-space** (`text-tokenize.ts`): `normal`/`nowrap`/`pre-line`
+///   collapse inter-word whitespace to one rendered space whose atom OWNS the
+///   collapsed-away source (so caret offsets stay state-aligned); leading /
+///   orphan spaces collapse to zero width but keep their offsets. `pre`/
+///   `pre-wrap`/`break-spaces` render every space. `nowrap`/`pre` never soft
+///   wrap. `\n` is a forced break only under `pre`/`pre-wrap`/`pre-line`/
+///   `break-spaces`.
+/// - **text-transform** (`text-transform.ts`): each word token renders its
+///   case-mapped display text; atoms keep their SOURCE span, so a grow
+///   mapping (`ß`→`SS`) widens the cluster without changing offsets, and the
+///   run carries [TextRunBox.sourceDisplayLengths].
+/// - **forced breaks**: a hard-break span ([StyledInlineSpan.isHardBreak]) or
+///   a preserved `\n` ends the line and is OWNED by it (one offset unit).
+/// - **wrap units + trailing-space hang/clamp** (TS #338/#340): a space unit
+///   never triggers its own wrap; a hung space's geometry is clamped to the
+///   content edge so the caret / selection never run past it.
+/// - UAX #14 break opportunities over the whole paragraph source (gated by
+///   white-space), UAX #9 bidi reordering, `text-align` (incl. justify), tab
+///   stops with leaders, soft hyphens / auto-hyphenation and
+///   `overflow-wrap: break-word` emergency breaks.
+///
+/// Every returned line carries [LineBox.isBlockBoundaryLine] (only the last
+/// is `true`).
 List<LineBox> layoutInlineSpans({
   required List<StyledInlineSpan> spans,
   required BlockId ownerBlockId,
@@ -389,17 +541,39 @@ List<LineBox> layoutInlineSpans({
   final defaultTabStop =
       blockStyle.defaultTabStop > 0 ? blockStyle.defaultTabStop : 36.0;
   final blockMetrics = shaper.measureFontMetrics(blockStyle);
+  final paragraphLevel = blockStyle.direction == Direction.rtl ? 1 : 0;
+  final canWrap = _wsWraps(blockStyle.whiteSpace);
 
-  // Build concatenated logical text for UAX #9 bidi level resolution.
-  final fullTextBuf = StringBuffer();
+  // ── 1. Assemble the paragraph SOURCE (TS `IfcSourceAssembly`). ──────────
+  // `bidiText` feeds UAX #9 (a tab span stays `\t`, class S); `lbText`
+  // feeds UAX #14 (every atomic / tab / hard-break span is one OBJECT
+  // REPLACEMENT char, class CB). Both have the same length.
+  final bidiBuf = StringBuffer();
+  final lbBuf = StringBuffer();
+  final spanBases = <int>[];
+  final wsOf = <WhiteSpace>[];
   for (final span in spans) {
-    fullTextBuf.write(span.isAtomic
-        ? objectReplacementChar
-        : span.isTab
-            ? '\t'
-            : span.text);
+    spanBases.add(bidiBuf.length);
+    final String bidiPart;
+    final String lbPart;
+    if (span.isAtomic || span.isHardBreak) {
+      bidiPart = objectReplacementChar;
+      lbPart = objectReplacementChar;
+    } else if (span.isTab) {
+      bidiPart = '\t';
+      lbPart = objectReplacementChar;
+    } else {
+      bidiPart = span.text;
+      lbPart = span.text;
+    }
+    bidiBuf.write(bidiPart);
+    lbBuf.write(lbPart);
+    for (var k = 0; k < bidiPart.length; k++) {
+      wsOf.add(span.style.whiteSpace);
+    }
   }
-  final fullText = fullTextBuf.toString();
+  final fullText = bidiBuf.toString();
+  final lbText = lbBuf.toString();
   if (fullText.isEmpty) {
     final h = blockMetrics.ascent + blockMetrics.descent + blockMetrics.lineGap;
     return [
@@ -420,6 +594,7 @@ List<LineBox> layoutInlineSpans({
         baseline: blockMetrics.ascent,
         ownerBlockId: ownerBlockId,
         offsetStart: 0,
+        isBlockBoundaryLine: true,
       ),
     ];
   }
@@ -428,22 +603,76 @@ List<LineBox> layoutInlineSpans({
     fullText,
     baseDirection: blockStyle.direction,
   );
+  int levelAt(int offset) =>
+      offset < levels.length ? levels[offset] : paragraphLevel;
 
-  // Tokenize spans into shaped atoms with soft-hyphen, tab, and newline markers.
+  // ── 2. UAX #14 opportunities, white-space gated (TS annotateLineBreaks). ─
+  final softAt = <int>{};
+  final mandatoryAt = <int>{};
+  for (final p in lineBreakOpportunities(lbText, cjBreakable: true)) {
+    (p.mandatory ? mandatoryAt : softAt).add(p.index);
+  }
+  WhiteSpace? wsAt(int offset) =>
+      offset >= 0 && offset < wsOf.length ? wsOf[offset] : null;
+  bool softActiveAt(int k) {
+    if (!softAt.contains(k)) return false;
+    // The glyph-less soft break after U+00AD is always suppressed (it is
+    // realized as a hyphen break instead).
+    if (k > 0 && lbText.codeUnitAt(k - 1) == 0x00AD) return false;
+    final before = wsAt(k - 1);
+    final after = wsAt(k);
+    if (before != null && after != null && before == after) {
+      return _wsWraps(before);
+    }
+    return _wsWraps(before) || _wsWraps(after);
+  }
+
+  bool breakableAt(int k) => mandatoryAt.contains(k) || softActiveAt(k);
+
+  // ── 3. Tokens → atoms (TS collectInlineTokens). ─────────────────────────
   final atoms = <_InlineAtom>[];
-  var logicalCursor = 0;
-  for (final span in spans) {
+  final tokens = <_Tok>[];
+
+  /// Atomic glue (Dart rule, kept from the atomic-inline port): an atomic
+  /// inline never starts a line when it directly follows word content, so
+  /// e.g. a footnote call marker stays with the word it annotates.
+  bool gluedToPrevious() {
+    if (atoms.isEmpty) return false;
+    final prev = atoms.last;
+    return !(prev.isSpace || prev.isNewline || prev.isTab || prev.isAtomic);
+  }
+
+  for (var si = 0; si < spans.length; si++) {
+    final span = spans[si];
+    final base = spanBases[si];
+    final metrics = shaper.measureFontMetrics(span.style);
+    if (span.isHardBreak) {
+      // TS: a hard-break embed is a FORCED line break, structurally the `\n`
+      // LINE_BREAK token — width 0, ONE offset unit, no atomic payload.
+      final start = atoms.length;
+      atoms.add(_InlineAtom(
+        logicalStart: base,
+        logicalEnd: base + 1,
+        text: '',
+        advance: 0,
+        style: span.style,
+        metrics: metrics,
+        bidiLevel: paragraphLevel,
+        isNewline: true,
+      ));
+      tokens.add(_Tok(
+          start, atoms.length, si, _TokKind.lineBreak, span.style.whiteSpace));
+      continue;
+    }
     if (span.isAtomic) {
       // An atomic inline (inline-block / embed) is ONE token occupying ONE
       // logical offset unit (its OBJECT REPLACEMENT char), whatever its
-      // display text — the TS IFC's one-token-per-inline-block rule. Its
-      // advance is the explicit size, else its text shaped in its own
-      // cascaded style. Breakable after (UAX #14 CB); glued to the
-      // preceding text so e.g. a footnote call marker never starts a line.
-      final absStart = logicalCursor;
+      // display text — the TS one-token-per-inline-block rule.
+      final glued = gluedToPrevious();
+      final start = atoms.length;
       atoms.add(_InlineAtom(
-        logicalStart: absStart,
-        logicalEnd: absStart + objectReplacementChar.length,
+        logicalStart: base,
+        logicalEnd: base + objectReplacementChar.length,
         text: span.text,
         advance: span.atomicInlineSize ??
             (span.text.isEmpty
@@ -452,125 +681,133 @@ List<LineBox> layoutInlineSpans({
                     .shape(span.text, span.style, span.style.direction)
                     .unbreakableRunInlineSize),
         style: span.style,
-        metrics: shaper.measureFontMetrics(span.style),
-        bidiLevel: absStart < levels.length
-            ? levels[absStart]
-            : (blockStyle.direction == Direction.rtl ? 1 : 0),
-        isBreakAfter: true,
+        metrics: metrics,
+        bidiLevel: levelAt(base),
         isAtomic: true,
         metadata: span.metadata,
         embedKey: span.embedKey,
+        nestedBlock: span.nestedBlock,
+        atomicBlockSize: span.atomicBlockSize,
       ));
-      logicalCursor += objectReplacementChar.length;
+      tokens.add(_Tok(
+          start, atoms.length, si, _TokKind.atomic, span.style.whiteSpace,
+          breakableBefore: !glued));
       continue;
     }
-    final spanText = span.isTab ? '\t' : span.text;
-    final metrics = shaper.measureFontMetrics(span.style);
-    if (spanText.isEmpty) continue;
-
-    final shaped = shaper.shape(spanText, span.style, span.style.direction);
-    final breakKinds = <int, String>{
-      for (final p in shaped.breakOpportunities) p.clusterIndex: p.kind,
-    };
-
-    if (hyphenator != null &&
-        span.style.hyphens == Hyphens.auto &&
-        span.style.language.isNotEmpty) {
-      for (final match in RegExp(r'[A-Za-z]+').allMatches(spanText)) {
-        final word = match.group(0)!;
-        for (final pt in hyphenator.hyphenate(word, span.style.language)) {
-          final off = match.start + pt;
-          if (off > match.start && off < match.end) {
-            breakKinds[off] = 'hyphen';
-          }
-        }
-      }
-    }
-
-    for (final cluster in shaped.clusters) {
-      final slice = spanText.substring(cluster.start, cluster.end);
-      final absStart = logicalCursor + cluster.start;
-      final absEnd = logicalCursor + cluster.end;
-      final bidiLevel = absStart < levels.length
-          ? levels[absStart]
-          : (blockStyle.direction == Direction.rtl ? 1 : 0);
-
-      if (slice == '\u00AD') {
-        atoms.add(_InlineAtom(
-          logicalStart: absStart,
-          logicalEnd: absEnd,
-          text: slice,
-          advance: 0.0,
-          style: span.style,
-          metrics: metrics,
-          bidiLevel: bidiLevel,
-          isSoftHyphen: true,
-          isBreakAfter: true,
-          isHyphenBreak: true,
-        ));
-        continue;
-      }
-      if (slice == '\n') {
-        atoms.add(_InlineAtom(
-          logicalStart: absStart,
-          logicalEnd: absEnd,
-          text: slice,
-          advance: 0.0,
-          style: span.style,
-          metrics: metrics,
-          bidiLevel: bidiLevel,
-          isNewline: true,
-        ));
-        continue;
-      }
-      if (slice == '\t' || span.isTab) {
-        atoms.add(_InlineAtom(
-          logicalStart: absStart,
-          logicalEnd: absEnd,
-          text: '\t',
-          advance: 0.0,
-          style: span.style,
-          metrics: metrics,
-          bidiLevel: bidiLevel,
-          isTab: true,
-          tabLeader: span.tabLeader,
-        ));
-        continue;
-      }
-
-      final nextBreak = breakKinds[cluster.end];
-      final isSpace = slice.trim().isEmpty;
+    if (span.isTab) {
+      final start = atoms.length;
       atoms.add(_InlineAtom(
-        logicalStart: absStart,
-        logicalEnd: absEnd,
-        text: slice,
-        advance: cluster.inlineAdvance,
+        logicalStart: base,
+        logicalEnd: base + 1,
+        text: '\t',
+        advance: 0,
         style: span.style,
         metrics: metrics,
-        bidiLevel: bidiLevel,
-        isBreakAfter: isSpace || nextBreak == 'soft',
-        isHyphenBreak: nextBreak == 'hyphen',
+        bidiLevel: levelAt(base),
+        isTab: true,
+        tabLeader: span.tabLeader,
       ));
+      tokens.add(
+          _Tok(start, atoms.length, si, _TokKind.tab, span.style.whiteSpace));
+      continue;
     }
-
-    logicalCursor += spanText.length;
+    if (span.text.isEmpty) continue;
+    _tokenizeTextSpan(
+      span: span,
+      spanIndex: si,
+      base: base,
+      shaper: shaper,
+      metrics: metrics,
+      hyphenator: hyphenator,
+      atoms: atoms,
+      tokens: tokens,
+      levelAt: levelAt,
+      paragraphLevel: paragraphLevel,
+      softActiveAt: softActiveAt,
+      mandatoryAt: mandatoryAt,
+      breakableAt: breakableAt,
+    );
   }
 
-  final hyphenAdvance = shaper
-      .shape('-', blockStyle, blockStyle.direction)
-      .unbreakableRunInlineSize;
-
-  // Greedy line-breaking with soft-break, soft-hyphen, tab-stop, and newline support.
-  final rawLines = <({
-    List<_InlineAtom> atoms,
-    bool hardEnded,
-    bool endsWithHyphen,
-  })>[];
-
-  var lineStartIdx = 0;
-  var lineWidth = 0.0;
-  var lastBreakAfterIdx = -1;
-  var lastBreakHyphen = false;
+  // ── 4. Wrap units (TS grouper). ──────────────────────────────────────────
+  final units = <_Unit>[];
+  final inSpaceUnit = List<bool>.filled(atoms.length, false);
+  for (var ti = 0; ti < tokens.length;) {
+    final tok = tokens[ti];
+    final isBreakSpaces = tok.whiteSpace == WhiteSpace.breakSpaces;
+    if (tok.kind == _TokKind.lineBreak) {
+      units.add(_Unit(tok.start, tok.end, tok.end, tok,
+          isSpaceUnit: false, breakableBefore: true));
+      ti++;
+      continue;
+    }
+    if (tok.kind == _TokKind.space) {
+      // Leading / orphan space (no preceding word of the same source slurped
+      // it).
+      if (_preservesWhitespace(tok.whiteSpace)) {
+        var tj = ti + 1;
+        if (!isBreakSpaces) {
+          while (tj < tokens.length &&
+              tokens[tj].kind == _TokKind.space &&
+              tokens[tj].spanIndex == tok.spanIndex) {
+            tj++;
+          }
+        }
+        final end = tokens[tj - 1].end;
+        units.add(_Unit(tok.start, end, end, tok,
+            isSpaceUnit: true, breakableBefore: true));
+        for (var a = tok.start; a < end; a++) {
+          inSpaceUnit[a] = true;
+        }
+        ti = tj;
+        continue;
+      }
+      // Collapsing white-space: an orphan space that directly follows
+      // non-space content of ANOTHER source (an atomic inline such as a
+      // page-number field, or a word of a sibling span) is the one
+      // collapsible space CSS keeps — it renders and hangs like a slurped
+      // trailing space. (Deliberate deviation from TS, which zero-widths every
+      // orphan and renders `Page <field> end` as `Page 12end`.)
+      final prevTok = ti == 0 ? null : tokens[ti - 1];
+      if (prevTok != null &&
+          (prevTok.kind == _TokKind.word || prevTok.kind == _TokKind.atomic)) {
+        units.add(_Unit(tok.start, tok.end, tok.end, tok,
+            isSpaceUnit: true, breakableBefore: false));
+        for (var a = tok.start; a < tok.end; a++) {
+          inSpaceUnit[a] = true;
+        }
+        ti++;
+        continue;
+      }
+      // Otherwise (paragraph start, after a forced break or another space)
+      // the orphan collapses VISUALLY (zero width) but still owns its source
+      // offsets.
+      for (var a = tok.start; a < tok.end; a++) {
+        atoms[a]
+          ..advance = 0
+          ..collapsedOrphan = true;
+        inSpaceUnit[a] = true;
+      }
+      units.add(_Unit(tok.start, tok.end, tok.end, tok,
+          isSpaceUnit: true, breakableBefore: true));
+      ti++;
+      continue;
+    }
+    // Word / atomic / tab head: slurp the trailing spaces of the same source
+    // (not under break-spaces, where every space is its own unit; tabs and
+    // atomics never slurp).
+    var tj = ti + 1;
+    if (!isBreakSpaces && tok.kind == _TokKind.word) {
+      while (tj < tokens.length &&
+          tokens[tj].kind == _TokKind.space &&
+          tokens[tj].spanIndex == tok.spanIndex) {
+        tj++;
+      }
+    }
+    units.add(_Unit(tok.start, tokens[tj - 1].end, tok.end, tok,
+        isSpaceUnit: false, breakableBefore: tok.breakableBefore));
+    ti = tj;
+  }
 
   double resolveTabAdvance(int atomIdx, double currentX) {
     final stop = _nextTabStop(effectiveTabStops, currentX, maxInlineSize);
@@ -585,7 +822,7 @@ List<LineBox> layoutInlineSpans({
     if (stop.alignment == TabAlignment.left) {
       return math.max(0.0, targetPos - currentX);
     }
-    // Measure following text up to next tab or newline.
+    // Measure following text up to next tab or forced break.
     var trailing = 0.0;
     for (var k = atomIdx + 1; k < atoms.length; k++) {
       final next = atoms[k];
@@ -603,263 +840,397 @@ List<LineBox> layoutInlineSpans({
   final resolvedTabAdvances = <int, double>{};
   final resolvedTabLeaders = <int, LeaderStyle?>{};
 
-  var i = 0;
-  while (i < atoms.length) {
-    final atom = atoms[i];
-    if (atom.isNewline) {
-      rawLines.add((
-        atoms: atoms.sublist(lineStartIdx, i),
-        hardEnded: true,
-        endsWithHyphen: false,
-      ));
-      i++;
-      lineStartIdx = i;
-      lineWidth = 0.0;
-      lastBreakAfterIdx = -1;
-      lastBreakHyphen = false;
+  // ── 5. Greedy wrap over units (TS layoutInlineContent wrap loop). ───────
+  final rawLines = <_RawLine>[];
+  var lineStart = 0;
+  var lineEnd = 0;
+  var hasUnits = false;
+  var currentWidth = 0.0;
+  var lastWasForcedBreak = false;
+
+  void flush({bool hard = false, ComputedStyle? hyphenStyle}) {
+    rawLines.add(_RawLine(lineStart, lineEnd,
+        hardEnded: hard, hyphenStyle: hyphenStyle));
+    lineStart = lineEnd;
+    hasUnits = false;
+    currentWidth = 0;
+  }
+
+  double widthOf(int start, int end) {
+    var w = 0.0;
+    for (var k = start; k < end; k++) {
+      w += atoms[k].isTab ? (resolvedTabAdvances[k] ?? 0) : atoms[k].advance;
+    }
+    return w;
+  }
+
+  void push(_Unit u) {
+    lineEnd = u.end;
+    hasUnits = true;
+    currentWidth += widthOf(u.start, u.end);
+    lastWasForcedBreak = false;
+  }
+
+  /// Last split point `k` (break AFTER atom k, strictly inside the head
+  /// token) accepted by [accept] whose prefix (+ [extra]) fits [available].
+  int bestSplit(_Unit u, double available, bool Function(_InlineAtom) accept,
+      {double extra = 0, bool positive = false}) {
+    var best = -1;
+    var w = 0.0;
+    for (var k = u.start; k < u.wordEnd - 1; k++) {
+      w += atoms[k].advance;
+      if (!accept(atoms[k])) continue;
+      if (positive && w <= 0) continue;
+      if (w + extra <= available) best = k;
+    }
+    return best;
+  }
+
+  bool splittable(_Unit u) => u.head.kind == _TokKind.word && !u.head.grown;
+
+  int trySoft(_Unit u, double available) {
+    if (!splittable(u) || available <= 0) return -1;
+    return bestSplit(u, available, (a) => a.breakAfter, positive: true);
+  }
+
+  int tryHyphen(_Unit u, double available) {
+    if (!splittable(u)) return -1;
+    final style = atoms[u.start].style;
+    final hyphenW =
+        shaper.shape('-', style, style.direction).unbreakableRunInlineSize;
+    return bestSplit(u, available, (a) => a.hyphenAfter, extra: hyphenW);
+  }
+
+  /// `overflow-wrap: break-word`/`anywhere` last-resort break at a cluster
+  /// boundary (TS `tryEmergencyBreak`); places at least one cluster.
+  int tryEmergency(_Unit u, double available) {
+    if (!splittable(u)) return -1;
+    if (atoms[u.start].style.overflowWrap == OverflowWrap.normal) return -1;
+    if (u.wordEnd - u.start < 2) return -1;
+    final best = bestSplit(u, available, (_) => true, positive: true);
+    return best >= 0 ? best : u.start;
+  }
+
+  final queue = List<_Unit>.of(units);
+  var uqi = 0;
+
+  /// Splits [u] after atom [k]: pushes the prefix, flushes, and queues the
+  /// suffix (breakable before — the split point is an opportunity).
+  void splitAt(_Unit u, int k, {ComputedStyle? hyphenStyle}) {
+    push(_Unit(u.start, k + 1, k + 1, u.head,
+        isSpaceUnit: false, breakableBefore: u.breakableBefore));
+    flush(hyphenStyle: hyphenStyle);
+    queue.insert(
+        uqi,
+        _Unit(k + 1, u.end, u.wordEnd, u.head,
+            isSpaceUnit: false, breakableBefore: true));
+  }
+
+  while (uqi < queue.length) {
+    final unit = queue[uqi++];
+    if (unit.isLineBreak) {
+      lineEnd = unit.end;
+      flush(hard: true);
+      lastWasForcedBreak = true;
       continue;
     }
-
-    double adv = atom.advance;
-    if (atom.isTab) {
-      final stop = _nextTabStop(effectiveTabStops, lineWidth, maxInlineSize);
-      adv = resolveTabAdvance(i, lineWidth);
-      resolvedTabAdvances[i] = adv;
-      resolvedTabLeaders[i] = atom.tabLeader ?? stop?.leader;
+    if (unit.isTab) {
+      final idx = unit.start;
+      final stop = _nextTabStop(effectiveTabStops, currentWidth, maxInlineSize);
+      final raw = resolveTabAdvance(idx, currentWidth);
+      // TS: `min` guards a stop beyond the line edge, `max(0, …)` a full
+      // line — a tab never overflows the line.
+      resolvedTabAdvances[idx] =
+          math.max(0.0, math.min(raw, maxInlineSize - currentWidth));
+      resolvedTabLeaders[idx] = atoms[idx].tabLeader ?? stop?.leader;
     }
+    final w = widthOf(unit.start, unit.end);
 
-    if (lineWidth > 0 && lineWidth + adv > maxInlineSize) {
-      if (lastBreakAfterIdx >= lineStartIdx) {
-        final cut = lastBreakAfterIdx + 1;
-        rawLines.add((
-          atoms: atoms.sublist(lineStartIdx, cut),
-          hardEnded: false,
-          endsWithHyphen: lastBreakHyphen,
-        ));
-        lineStartIdx = cut;
-        i = cut;
-        lineWidth = 0.0;
-        lastBreakAfterIdx = -1;
-        lastBreakHyphen = false;
+    // Trailing-space HANG: a space unit never triggers its own soft wrap.
+    if (canWrap &&
+        !unit.isSpaceUnit &&
+        hasUnits &&
+        currentWidth + w > maxInlineSize) {
+      final available = maxInlineSize - currentWidth;
+      final soft = trySoft(unit, available);
+      if (soft >= 0) {
+        splitAt(unit, soft);
         continue;
       }
-      // Emergency mid-word break.
-      rawLines.add((
-        atoms: atoms.sublist(lineStartIdx, i),
-        hardEnded: false,
-        endsWithHyphen: false,
-      ));
-      lineStartIdx = i;
-      lineWidth = 0.0;
-      lastBreakAfterIdx = -1;
-      lastBreakHyphen = false;
-      continue;
+      final hyph = tryHyphen(unit, available);
+      if (hyph >= 0) {
+        splitAt(unit, hyph, hyphenStyle: atoms[unit.start].style);
+        continue;
+      }
+      if (unit.breakableBefore) {
+        flush();
+      } else {
+        final emergency = tryEmergency(unit, available);
+        if (emergency >= 0) {
+          splitAt(unit, emergency);
+          continue;
+        }
+      }
     }
 
-    lineWidth += adv;
-    if (atom.isBreakAfter || atom.isHyphenBreak) {
-      lastBreakAfterIdx = i;
-      lastBreakHyphen = atom.isHyphenBreak;
+    // Alone on the line and still too wide: interior split, else
+    // emergency break (break-word), else overflow.
+    if (canWrap && !hasUnits && currentWidth + w > maxInlineSize) {
+      final available = maxInlineSize - currentWidth;
+      final soft = trySoft(unit, available);
+      if (soft >= 0) {
+        splitAt(unit, soft);
+        continue;
+      }
+      final hyph = tryHyphen(unit, available);
+      if (hyph >= 0) {
+        splitAt(unit, hyph, hyphenStyle: atoms[unit.start].style);
+        continue;
+      }
+      final emergency = tryEmergency(unit, available);
+      if (emergency >= 0) {
+        splitAt(unit, emergency);
+        continue;
+      }
     }
-    i++;
-  }
 
-  if (lineStartIdx <= atoms.length) {
-    rawLines.add((
-      atoms: atoms.sublist(lineStartIdx),
-      hardEnded: true,
-      endsWithHyphen: false,
-    ));
+    push(unit);
   }
+  if (hasUnits || lastWasForcedBreak) {
+    // Final flush; a content that ENDS on a forced break opens an empty
+    // trailing line the caret can land on.
+    flush(hard: true);
+  }
+  if (rawLines.isEmpty) flush(hard: true);
 
   final alignMode = _resolveTextAlign(blockStyle, textAlignOverride);
   final blockFontSize = blockStyle.fontSize;
   final parentFontSize = blockFontSize is num ? blockFontSize.toDouble() : 16.0;
 
-  // Build final LineBoxes with bidi visual reordering and text-align.
+  // ── 6. Line boxes: bidi reordering, alignment, justify, clamp. ──────────
   final lines = <LineBox>[];
   var currentY = blockOffset;
-  var atomBaseIndex = 0;
 
   for (var lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
     final raw = rawLines[lineIdx];
-    final lineAtoms = raw.atoms;
+    final lineAtoms = atoms.sublist(raw.start, raw.end);
     final isLastLine = lineIdx == rawLines.length - 1 || raw.hardEnded;
 
     var maxAscent = blockMetrics.ascent;
     var maxDescent = blockMetrics.descent;
     var maxGap = blockMetrics.lineGap;
+    var atomicExtent = 0.0;
     for (final a in lineAtoms) {
       if (a.metrics.ascent > maxAscent) maxAscent = a.metrics.ascent;
       if (a.metrics.descent > maxDescent) maxDescent = a.metrics.descent;
       if (a.metrics.lineGap > maxGap) maxGap = a.metrics.lineGap;
+      final ib = a.atomicBlockSize;
+      if (ib != null && ib > atomicExtent) atomicExtent = ib;
     }
-    final lineHeight = maxAscent + maxDescent + maxGap;
+    final lineHeight = math.max(maxAscent + maxDescent + maxGap, atomicExtent);
 
-    // Group adjacent atoms with the same style & bidi level (tabs stay distinct).
+    // Natural advances (tabs resolved at wrap time).
+    final adv = <double>[
+      for (var k = 0; k < lineAtoms.length; k++)
+        lineAtoms[k].isTab
+            ? (resolvedTabAdvances[raw.start + k] ?? 0.0)
+            : lineAtoms[k].advance,
+    ];
+    final hyphenStyle = raw.hyphenStyle;
+    final hyphenAdvance = hyphenStyle == null
+        ? 0.0
+        : shaper
+            .shape('-', hyphenStyle, hyphenStyle.direction)
+            .unbreakableRunInlineSize;
+    var naturalWidth = hyphenAdvance;
+    for (final v in adv) {
+      naturalWidth += v;
+    }
+
+    // Trailing whitespace run (TS trailingSpaceWidthOf): excluded from the
+    // content width alignment distributes; forced-break atoms are skipped.
+    var trailingFrom = lineAtoms.length;
+    var trailingWidth = 0.0;
+    for (var k = lineAtoms.length - 1; k >= 0; k--) {
+      final a = lineAtoms[k];
+      if (a.isNewline) continue;
+      if (!a.isSpace) break;
+      trailingWidth += adv[k];
+      trailingFrom = k;
+    }
+    final contentWidth = naturalWidth - trailingWidth;
+
+    // JUSTIFY (CSS Text 3 §7.3): non-last, tab-free lines widen their
+    // INTERIOR spaces (between the first and last content atom); trailing
+    // spaces collapse to zero at the filled edge.
+    final extra = List<double>.filled(lineAtoms.length, 0);
+    var justified = false;
+    if (alignMode == 'justify' &&
+        !isLastLine &&
+        !lineAtoms.any((a) => a.isTab)) {
+      var first = -1;
+      var last = -1;
+      for (var k = 0; k < lineAtoms.length; k++) {
+        final a = lineAtoms[k];
+        if (a.isSpace || a.isNewline) continue;
+        if (first < 0) first = k;
+        last = k;
+      }
+      final interior = <int>[
+        for (var k = first + 1; k < last; k++)
+          if (lineAtoms[k].isSpace) k,
+      ];
+      final gap = maxInlineSize - contentWidth;
+      if (first >= 0 && interior.isNotEmpty && gap > 0) {
+        final expansions = computeJustifyExpansions(gap, interior.length);
+        for (var m = 0; m < interior.length; m++) {
+          extra[interior[m]] = expansions[m];
+        }
+        justified = true;
+      }
+    }
+
+    final logicalOffset = justified
+        ? 0.0
+        : computeAlignmentOffset(
+            maxInlineSize,
+            contentWidth,
+            _logicalTextAlign(alignMode, blockStyle.direction),
+            blockStyle.direction,
+          );
+
+    // Effective (painted) advances in LOGICAL order: a hung space-unit atom
+    // is CLAMPED to the content edge (TS #338 P2 / #340) — it may not draw,
+    // place the caret or extend a selection past it. The running position
+    // advances by the NATURAL width, so stacked past-edge spaces each pin to
+    // the edge with width 0. Justified trailing spaces are zero-width.
+    final eff = List<double>.filled(lineAtoms.length, 0);
+    var logicalX = logicalOffset;
+    for (var k = 0; k < lineAtoms.length; k++) {
+      final natural = adv[k] + extra[k];
+      var e = natural;
+      if (justified && k >= trailingFrom) {
+        e = 0;
+      } else if (inSpaceUnit[raw.start + k]) {
+        e = math.max(0.0, math.min(natural, maxInlineSize - logicalX));
+      }
+      eff[k] = e;
+      logicalX += natural;
+    }
+    var totalWidth = hyphenAdvance;
+    for (final v in eff) {
+      totalWidth += v;
+    }
+    if (justified) totalWidth = math.max(totalWidth, maxInlineSize);
+
+    // Group adjacent atoms with the same style & bidi level (tabs and atomic
+    // inlines stay distinct).
     final logicalRuns = <_PendingRun>[];
     for (var k = 0; k < lineAtoms.length; k++) {
       final a = lineAtoms[k];
-      final globalIdx = atomBaseIndex + k;
-      final adv = a.isTab ? (resolvedTabAdvances[globalIdx] ?? 0.0) : a.advance;
+      final globalIdx = raw.start + k;
       final leader = a.isTab ? resolvedTabLeaders[globalIdx] : null;
-      final displayText = a.isSoftHyphen ? '' : a.text;
+      final displayText = a.isSoftHyphen || a.isNewline ? '' : a.text;
+      final level = a.isNewline ? paragraphLevel : a.bidiLevel;
 
-      // Tabs and atomic inlines are always their own run: an atomic run's
-      // display text differs from its one-unit logical extent.
       if (logicalRuns.isNotEmpty &&
           !a.isTab &&
           !a.isAtomic &&
           !logicalRuns.last.isTab &&
           !logicalRuns.last.isAtomic &&
-          logicalRuns.last.bidiLevel == a.bidiLevel &&
+          logicalRuns.last.bidiLevel == level &&
+          logicalRuns.last.collapsedOrphan == a.collapsedOrphan &&
           identical(logicalRuns.last.style, a.style)) {
-        logicalRuns.last.append(a, displayText, adv);
+        logicalRuns.last.append(a, displayText, eff[k]);
       } else {
         logicalRuns.add(_PendingRun(
           style: a.style,
-          bidiLevel: a.bidiLevel,
+          bidiLevel: level,
           isTab: a.isTab,
           isAtomic: a.isAtomic,
           tabLeader: leader,
           logicalStart: a.logicalStart,
           metadata: a.metadata,
           embedKey: a.embedKey,
-        )..append(a, displayText, adv));
+          nestedBlock: a.nestedBlock,
+          collapsedOrphan: a.collapsedOrphan,
+        )..append(a, displayText, eff[k]));
       }
-    }
-
-    // Advance atomBaseIndex past lineAtoms (+1 if followed by a newline atom).
-    atomBaseIndex += lineAtoms.length;
-    if (atomBaseIndex < atoms.length && atoms[atomBaseIndex].isNewline) {
-      atomBaseIndex++;
     }
 
     // UAX #9 L2 visual reordering.
     final visualRuns = reorderVisualRuns(logicalRuns, (r) => r.bidiLevel);
 
-    var totalWidth = visualRuns.fold<double>(0.0, (s, r) => s + r.width);
-    if (raw.endsWithHyphen) totalWidth += hyphenAdvance;
-
-    // Compute alignment offset and per-space justification expansions.
-    //
-    // Justify (non-last lines only) widens INTERIOR inter-word spaces so the
-    // last non-trailing glyph lands exactly on [maxInlineSize]: trailing
-    // spaces (logical line end) are excluded from the content width, are not
-    // stretched, and collapse to width 0 at the filled content edge. The gap
-    // is split by [computeJustifyExpansions], whose per-space values sum
-    // exactly to the gap (no float drift from a uniform `gap / N`). Interior
-    // spaces receive expansions in logical order (leading spaces first).
-    var startX = 0.0;
-    var justified = false;
-    final justifyExtra = <int, double>{};
-    final trailingSpaceStarts = <int>{};
-
-    if (alignMode == 'justify' && !isLastLine) {
-      var trailingWidth = 0.0;
-      var k = lineAtoms.length - 1;
-      for (; k >= 0; k--) {
-        final a = lineAtoms[k];
-        if (a.isTab || a.isAtomic || a.text != ' ') break;
-        trailingWidth += a.advance;
-        trailingSpaceStarts.add(a.logicalStart);
-      }
-      final interiorSpaceStarts = <int>[
-        for (var m = 0; m <= k; m++)
-          if (!lineAtoms[m].isTab &&
-              !lineAtoms[m].isAtomic &&
-              lineAtoms[m].text == ' ')
-            lineAtoms[m].logicalStart,
-      ];
-      final gap = maxInlineSize - (totalWidth - trailingWidth);
-      if (interiorSpaceStarts.isNotEmpty && gap > 0) {
-        final expansions =
-            computeJustifyExpansions(gap, interiorSpaceStarts.length);
-        for (var m = 0; m < interiorSpaceStarts.length; m++) {
-          justifyExtra[interiorSpaceStarts[m]] = expansions[m];
-        }
-        justified = true;
-      } else {
-        trailingSpaceStarts.clear();
-      }
-    }
-
-    if (!justified) {
-      // Trailing spaces at the logical line end HANG (CSS Text 3 §4.1.3):
-      // they are excluded from the content width that start/center/end
-      // alignment distributes, so a centered or end-aligned soft-wrapped
-      // line is placed by its last visible glyph, not its trailing space.
-      var hangingWidth = 0.0;
-      for (var k = lineAtoms.length - 1; k >= 0; k--) {
-        final a = lineAtoms[k];
-        if (a.isTab || a.isAtomic || a.text != ' ') break;
-        hangingWidth += a.advance;
-      }
-      final contentWidth = totalWidth - hangingWidth;
-      final logicalOffset = computeAlignmentOffset(
-        maxInlineSize,
-        contentWidth,
-        _logicalTextAlign(alignMode, blockStyle.direction),
-        blockStyle.direction,
-      );
-      // RTL: the logical start is the physical right edge, and the hanging
-      // spaces sit visually LEFT of the content. Place the content's right
-      // edge at `maxInlineSize - logicalOffset`; the hanging spaces may
-      // overflow to the left of the line box.
-      startX = blockStyle.direction == Direction.rtl
-          ? math.max(0.0, maxInlineSize - contentWidth) -
-              logicalOffset -
-              hangingWidth
-          : logicalOffset;
-    }
+    // Line-relative placement. LTR: the logical alignment offset IS the
+    // physical start. RTL: logical inline-start is the right edge, so the
+    // content's right edge lands at `maxInlineSize - logicalOffset` and the
+    // (clamped) hung spaces sit visually to its left.
+    final startX = blockStyle.direction == Direction.rtl
+        ? maxInlineSize - logicalOffset - totalWidth
+        : logicalOffset;
 
     var cursorX = startX;
-    final runBoxes = <TextRunBox>[];
+    final lineChildren = <LayoutBox>[];
+    final nestedBoxes = <LayoutBox>[];
     for (var rIdx = 0; rIdx < visualRuns.length; rIdx++) {
       final r = visualRuns[rIdx];
-      var runWidth = r.width;
       final clusters = <Cluster>[];
       var localOff = 0;
+      List<int>? sdl;
+      if (r.pieces.any((p) => p.sourceDisplayLengths != null)) sdl = <int>[];
       for (final piece in r.pieces) {
-        var pieceAdv = piece.advance;
-        if (justified && !r.isAtomic && piece.text == ' ') {
-          final extra = justifyExtra[piece.logicalStart];
-          if (extra != null) {
-            pieceAdv += extra;
-            runWidth += extra;
-          } else if (trailingSpaceStarts.contains(piece.logicalStart)) {
-            // Trailing space hangs at the filled edge with zero width.
-            runWidth -= pieceAdv;
-            pieceAdv = 0.0;
-          }
-        }
         final pieceLen = piece.logicalEnd - piece.logicalStart;
+        // A piece that OWNS more source than it displays (collapsed-away
+        // whitespace) renders its glyph on the first unit(s); the absorbed
+        // tail is a zero-width cluster, so a caret inside the collapsed run
+        // sits at the run's right edge (TS leaf `sourceDisplayLengths` 0s).
+        final shown = piece.text.length;
+        final split =
+            piece.sourceDisplayLengths == null && shown > 0 && shown < pieceLen;
         clusters.add(Cluster(
           start: localOff,
-          end: localOff + pieceLen,
-          inlineAdvance: pieceAdv,
+          end: localOff + (split ? shown : pieceLen),
+          inlineAdvance: piece.advance,
           glyphs: const [],
           isLigature: false,
         ));
+        if (split) {
+          clusters.add(Cluster(
+            start: localOff + shown,
+            end: localOff + pieceLen,
+            inlineAdvance: 0,
+            glyphs: const [],
+            isLigature: false,
+          ));
+        }
         localOff += pieceLen;
+        if (sdl != null) {
+          final own = piece.sourceDisplayLengths;
+          for (var u = 0; u < pieceLen; u++) {
+            if (own != null) {
+              sdl.add(u < own.length ? own[u] : 0);
+            } else {
+              sdl.add(u < piece.text.length ? 1 : 0);
+            }
+          }
+        }
       }
 
       // `vertical-align: super`/`sub` shift relative to the PARENT's
       // font-size (TS `applyVerticalAlign`).
       final shift = _verticalAlignShift(r.style, parentFontSize);
-      runBoxes.add(TextRunBox(
+      final runX = cursorX - startX;
+      lineChildren.add(TextRunBox(
         key: '${ownerBlockId.value}-line-$lineIdx-run-$rIdx',
         // Run geometry is LINE-RELATIVE: the alignment offset lives on the
-        // LineBox (`x: startX`) only. Painters/hit-test accumulate
-        // `line.x + run.x`, so baking startX into the run as well shifted
-        // centered/end/RTL lines twice.
-        inlineOffset: cursorX - startX,
+        // LineBox (`x: startX`) only.
+        inlineOffset: runX,
         blockOffset: shift,
-        inlineSize: runWidth,
+        inlineSize: r.width,
         blockSize: lineHeight,
-        x: cursorX - startX,
+        x: runX,
         y: shift,
-        width: runWidth,
+        width: r.width,
         height: lineHeight,
         writingMode: r.style.writingMode,
         direction: r.bidiLevel.isOdd ? Direction.rtl : Direction.ltr,
@@ -872,33 +1243,42 @@ List<LineBox> layoutInlineSpans({
         tabLeader: r.tabLeader,
         metadata: r.metadata,
         embedKey: r.embedKey,
+        sourceDisplayLengths: sdl,
       ));
-      cursorX += runWidth;
+      // An inline-block with block children carries its own BFC result:
+      // emitted as a line-relative BlockBox at the atom's position so its
+      // nested lines are painted and collected (TS InlineBlockBox children).
+      final nested = r.nestedBlock;
+      if (nested != null) {
+        nestedBoxes.add(translateLayoutBox(nested, runX - nested.x, 0));
+      }
+      cursorX += r.width;
     }
+    lineChildren.addAll(nestedBoxes);
 
-    final finalLineWidth = justified ? maxInlineSize : totalWidth;
-
-    final lineOffsetStart =
-        lineAtoms.isNotEmpty ? lineAtoms.first.logicalStart : 0;
+    final lineOffsetStart = lineAtoms.isNotEmpty
+        ? lineAtoms.first.logicalStart
+        : (raw.start > 0 ? atoms[raw.start - 1].logicalEnd : 0);
 
     lines.add(LineBox(
       key: '${ownerBlockId.value}-line-$lineIdx',
       inlineOffset: startX,
       blockOffset: currentY,
-      inlineSize: finalLineWidth,
+      inlineSize: totalWidth,
       blockSize: lineHeight,
       x: startX,
       y: currentY,
-      width: finalLineWidth,
+      width: totalWidth,
       height: lineHeight,
       writingMode: blockStyle.writingMode,
       direction: blockStyle.direction,
       computedStyle: blockStyle,
-      children: runBoxes,
+      children: lineChildren,
       baseline: maxAscent,
       ownerBlockId: ownerBlockId,
       offsetStart: lineOffsetStart,
       endsWithHyphen: raw.endsWithHyphen,
+      isBlockBoundaryLine: lineIdx == rawLines.length - 1,
     ));
 
     currentY += lineHeight;
@@ -907,14 +1287,292 @@ List<LineBox> layoutInlineSpans({
   return lines;
 }
 
+/// Tokenizes one text span per its `white-space` (TS `tokenize` +
+/// `collectInlineTokens` text branch) and appends its atoms and tokens.
+///
+/// Each token's SOURCE span runs up to the next token's match start (the
+/// last to the span end), so collapsed-away whitespace is owned by the token
+/// before it. Under a preserving white-space a source `\t` stays a tab-stop
+/// token (Dart extension: TS has no in-text tabs, it renders them as spaces).
+void _tokenizeTextSpan({
+  required StyledInlineSpan span,
+  required int spanIndex,
+  required int base,
+  required TextShaper shaper,
+  required FontMetrics metrics,
+  required Hyphenator? hyphenator,
+  required List<_InlineAtom> atoms,
+  required List<_Tok> tokens,
+  required int Function(int) levelAt,
+  required int paragraphLevel,
+  required bool Function(int) softActiveAt,
+  required Set<int> mandatoryAt,
+  required bool Function(int) breakableAt,
+}) {
+  final text = span.text;
+  final style = span.style;
+  final ws = style.whiteSpace;
+  final shaped = shaper.shape(text, style, style.direction);
+  final clusterAt = <int, Cluster>{
+    for (final c in shaped.clusters) c.start: c,
+  };
+
+  // Hyphenation opportunities (span-relative suffix starts).
+  final hyphenAt = <int>{
+    for (final p in shaped.breakOpportunities)
+      if (p.kind == 'hyphen') p.clusterIndex,
+  };
+  if (hyphenator != null &&
+      style.hyphens == Hyphens.auto &&
+      style.language.isNotEmpty) {
+    final limits = style.hyphenateLimitChars;
+    final minWord = limits.isNotEmpty ? limits[0] : 0;
+    final minBefore = limits.length > 1 ? limits[1] : 0;
+    final minAfter = limits.length > 2 ? limits[2] : 0;
+    for (final match in RegExp(r'[A-Za-z]+').allMatches(text)) {
+      final word = match.group(0)!;
+      if (word.length < minWord) continue;
+      for (final pt in hyphenator.hyphenate(word, style.language)) {
+        if (pt <= 0 || pt >= word.length) continue;
+        if (pt < minBefore || word.length - pt < minAfter) continue;
+        hyphenAt.add(match.start + pt);
+      }
+    }
+  }
+
+  // Preserving modes keep `\t` as tab-stop tokens: tokenize the segments
+  // between tabs independently.
+  final preserve = _preservesWhitespace(ws);
+  var segStart = 0;
+  while (segStart <= text.length) {
+    final tabAt = preserve ? text.indexOf('\t', segStart) : -1;
+    final segEnd = tabAt < 0 ? text.length : tabAt;
+    if (segEnd > segStart) {
+      _tokenizeSegment(
+        span: span,
+        spanIndex: spanIndex,
+        base: base,
+        segStart: segStart,
+        segEnd: segEnd,
+        shaper: shaper,
+        metrics: metrics,
+        clusterAt: clusterAt,
+        shaped: shaped,
+        hyphenAt: hyphenAt,
+        atoms: atoms,
+        tokens: tokens,
+        levelAt: levelAt,
+        paragraphLevel: paragraphLevel,
+        softActiveAt: softActiveAt,
+        mandatoryAt: mandatoryAt,
+        breakableAt: breakableAt,
+      );
+    }
+    if (tabAt < 0) break;
+    final start = atoms.length;
+    atoms.add(_InlineAtom(
+      logicalStart: base + tabAt,
+      logicalEnd: base + tabAt + 1,
+      text: '\t',
+      advance: 0,
+      style: style,
+      metrics: metrics,
+      bidiLevel: levelAt(base + tabAt),
+      isTab: true,
+      tabLeader: span.tabLeader,
+    ));
+    tokens.add(_Tok(start, atoms.length, spanIndex, _TokKind.tab, ws));
+    segStart = tabAt + 1;
+  }
+}
+
+final RegExp _mandatoryBreakRe = RegExp('\r\n|[\n\u000B\u000C\r\u0085  ]');
+
+void _tokenizeSegment({
+  required StyledInlineSpan span,
+  required int spanIndex,
+  required int base,
+  required int segStart,
+  required int segEnd,
+  required TextShaper shaper,
+  required FontMetrics metrics,
+  required Map<int, Cluster> clusterAt,
+  required ShapedRun shaped,
+  required Set<int> hyphenAt,
+  required List<_InlineAtom> atoms,
+  required List<_Tok> tokens,
+  required int Function(int) levelAt,
+  required int paragraphLevel,
+  required bool Function(int) softActiveAt,
+  required Set<int> mandatoryAt,
+  required bool Function(int) breakableAt,
+}) {
+  final style = span.style;
+  final ws = style.whiteSpace;
+  final full = span.text;
+  final text = full.substring(segStart, segEnd);
+  final parts = tokenize(text, ws);
+
+  // Pass 1: source match starts (segment-relative).
+  final entries = <({String part, int start, bool lb})>[];
+  var cursor = 0;
+  for (final part in parts) {
+    if (part == lineBreak) {
+      final lbStart = cursor;
+      final m = _mandatoryBreakRe.matchAsPrefix(text, cursor);
+      if (m != null) cursor = m.end;
+      entries.add((part: part, start: lbStart, lb: true));
+      continue;
+    }
+    int matchStart;
+    if (part == ' ' && cursor < text.length && _isWs(text[cursor])) {
+      matchStart = cursor;
+    } else {
+      matchStart = text.indexOf(part, cursor);
+      if (matchStart < 0) matchStart = cursor;
+    }
+    entries.add((part: part, start: matchStart, lb: false));
+    cursor = matchStart + part.length;
+  }
+
+  // Pass 2: each token owns the source up to the next token's start.
+  for (var ei = 0; ei < entries.length; ei++) {
+    final e = entries[ei];
+    final nextStart =
+        ei + 1 < entries.length ? entries[ei + 1].start : text.length;
+    final srcStart = segStart + e.start; // span-relative
+    final int srcEnd = segStart + (nextStart > e.start ? nextStart : e.start);
+    final absStart = base + srcStart;
+    final absEnd = base + srcEnd;
+
+    if (e.lb) {
+      final start = atoms.length;
+      atoms.add(_InlineAtom(
+        logicalStart: absStart,
+        logicalEnd: absEnd > absStart ? absEnd : absStart + 1,
+        text: '\n',
+        advance: 0,
+        style: style,
+        metrics: metrics,
+        bidiLevel: paragraphLevel,
+        isNewline: true,
+      ));
+      tokens.add(_Tok(start, atoms.length, spanIndex, _TokKind.lineBreak, ws));
+      continue;
+    }
+    final part = e.part;
+    if (part.isEmpty || absEnd <= absStart) continue;
+    final isSpaceToken = _allWs.hasMatch(part);
+    if (isSpaceToken) {
+      // One rendered space (the gap's first source char) owning the whole
+      // collapsed gap.
+      var w = 0.0;
+      for (var k = srcStart; k < srcStart + part.length; k++) {
+        w += clusterAt[k]?.inlineAdvance ?? 0;
+      }
+      final start = atoms.length;
+      atoms.add(_InlineAtom(
+        logicalStart: absStart,
+        logicalEnd: absEnd,
+        text: part,
+        advance: w,
+        style: style,
+        metrics: metrics,
+        bidiLevel: levelAt(absStart),
+        isSpace: true,
+      ));
+      tokens.add(_Tok(start, atoms.length, spanIndex, _TokKind.space, ws));
+      continue;
+    }
+
+    // Word token.
+    final wordStart = atoms.length;
+    final matchEnd = srcStart + part.length; // span-relative display end
+    final mode = style.textTransform;
+    final transformed = mode != TextTransform.none;
+    TransformedRun? tr;
+    List<Cluster>? dClusters;
+    List<int>? dOffsets; // display offset of each source unit (prefix sums)
+    var grown = false;
+    if (transformed) {
+      tr = transformRun(part, mode);
+      dClusters = shaper.shape(tr.display, style, style.direction).clusters;
+      grown = tr.display.length != part.length;
+      dOffsets = List<int>.filled(part.length + 1, 0);
+      for (var u = 0; u < part.length; u++) {
+        dOffsets[u + 1] = dOffsets[u] + tr.sourceDisplayLengths[u];
+      }
+    }
+    // Source cluster boundaries inside the token.
+    final bounds = <int>[];
+    for (final c in shaped.clusters) {
+      if (c.start >= srcStart && c.start < matchEnd) bounds.add(c.start);
+    }
+    if (bounds.isEmpty || bounds.first != srcStart) bounds.insert(0, srcStart);
+    for (var bi = 0; bi < bounds.length; bi++) {
+      final cs = bounds[bi];
+      final ce = bi + 1 < bounds.length ? bounds[bi + 1] : matchEnd;
+      final source = full.substring(cs, ce);
+      String display;
+      double advance;
+      List<int>? sdl;
+      if (tr != null) {
+        final ds = dOffsets![cs - srcStart];
+        final de = dOffsets[ce - srcStart];
+        display = tr.display.substring(ds, de);
+        advance = 0;
+        for (final dc in dClusters!) {
+          if (dc.start >= ds && dc.start < de) advance += dc.inlineAdvance;
+        }
+        if (grown) {
+          sdl = tr.sourceDisplayLengths.sublist(cs - srcStart, ce - srcStart);
+        }
+      } else {
+        display = source;
+        advance = clusterAt[cs]?.inlineAdvance ?? 0;
+      }
+      final isShy = source == '­';
+      atoms.add(_InlineAtom(
+        logicalStart: base + cs,
+        logicalEnd: base + ce,
+        text: display,
+        advance: isShy ? 0 : advance,
+        style: style,
+        metrics: metrics,
+        bidiLevel: levelAt(base + cs),
+        isSoftHyphen: isShy,
+        sourceDisplayLengths: sdl,
+      ));
+    }
+    // The last atom owns any source the token absorbed past its display.
+    if (absEnd > atoms.last.logicalEnd) atoms.last.logicalEnd = absEnd;
+
+    // Interior break opportunities (never for grow/shrink tokens).
+    if (!grown) {
+      for (var k = wordStart; k < atoms.length - 1; k++) {
+        final a = atoms[k];
+        final at = a.logicalEnd;
+        a.breakAfter = softActiveAt(at) || mandatoryAt.contains(at);
+        final rel = at - base;
+        a.hyphenAfter = hyphenAt.contains(rel) ||
+            (a.isSoftHyphen && style.hyphens != Hyphens.none);
+      }
+    }
+    tokens.add(_Tok(wordStart, atoms.length, spanIndex, _TokKind.word, ws,
+        breakableBefore: !(absStart > 0 && !breakableAt(absStart)),
+        grown: grown));
+  }
+}
+
 class _PendingPiece {
   final int logicalStart;
   final int logicalEnd;
   final String text;
   final double advance;
+  final List<int>? sourceDisplayLengths;
 
-  const _PendingPiece(
-      this.logicalStart, this.logicalEnd, this.text, this.advance);
+  const _PendingPiece(this.logicalStart, this.logicalEnd, this.text,
+      this.advance, this.sourceDisplayLengths);
 }
 
 class _PendingRun {
@@ -926,6 +1584,8 @@ class _PendingRun {
   final int logicalStart;
   final LayoutBoxMetadata? metadata;
   final String? embedKey;
+  final BlockBox? nestedBlock;
+  final bool collapsedOrphan;
   int logicalEnd;
   double width = 0.0;
   final StringBuffer _buf = StringBuffer();
@@ -940,6 +1600,8 @@ class _PendingRun {
     required this.logicalStart,
     this.metadata,
     this.embedKey,
+    this.nestedBlock,
+    this.collapsedOrphan = false,
   }) : logicalEnd = logicalStart;
 
   String get text => _buf.toString();
@@ -948,8 +1610,8 @@ class _PendingRun {
     _buf.write(displayText);
     width += adv;
     logicalEnd = atom.logicalEnd;
-    pieces.add(
-        _PendingPiece(atom.logicalStart, atom.logicalEnd, displayText, adv));
+    pieces.add(_PendingPiece(atom.logicalStart, atom.logicalEnd, displayText,
+        adv, atom.sourceDisplayLengths));
   }
 }
 

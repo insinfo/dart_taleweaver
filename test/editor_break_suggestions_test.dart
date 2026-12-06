@@ -11,10 +11,11 @@
 // rejecting resolves the key: accept insertion / reject deletion drops it;
 // reject insertion / accept deletion deletes the ¶ (the paragraphs merge).
 //
-// Dart model differences: a Dart split keeps the ORIGINAL id on the head (the
-// new block is the tail and receives the caret), so the keyed new ¶ is the
-// original block's; a Dart section break never splits a paragraph, so
-// rejecting a suggested break only merges the sections back.
+// A split follows upstream: the NEW block is the head (ended by the new,
+// keyed ¶) and the original block keeps its id, its own ¶ and the tail (the
+// caret's block). Dart model differences: a Dart merge keeps the LEFT block's
+// id (upstream keeps the right one); a Dart section break never splits a
+// paragraph, so rejecting a suggested break only merges the sections back.
 library;
 
 import 'package:test/test.dart';
@@ -138,27 +139,29 @@ void main() {
       e = _at(e, p, 3);
       e = reduceEditor(e, const SplitNodeAction(), _suggesting());
 
-      final tail = getBlock(e.state, p)!.nextSiblingId!;
-      expect(_text(e.state, p), 'abc');
-      expect(_text(e.state, tail), 'def');
+      final head = getBlock(e.state, p)!.prevSiblingId!;
+      expect(_text(e.state, head), 'abc');
+      expect(_text(e.state, p), 'def');
       final records = getSuggestions(e.state);
       expect(records, hasLength(1));
       expect(records.single.kind, 'insertion');
       expect(records.single.author, 'alice');
-      expect(_keys(e.state, p)?.insertionId, records.single.id);
-      expect(_keys(e.state, p)?.deletionId, isNull);
-      expect(_keys(e.state, tail), isNull);
-      expect(endMarkOf(e.state, p)?.kind, BoundaryMarkKind.split);
-      expect(endMarkOf(e.state, tail), isNull);
+      expect(_keys(e.state, head)?.insertionId, records.single.id);
+      expect(_keys(e.state, head)?.deletionId, isNull);
+      expect(_keys(e.state, p), isNull);
+      expect(endMarkOf(e.state, head)?.kind, BoundaryMarkKind.split);
+      expect(endMarkOf(e.state, p), isNull);
       // No inline break embed is written (schema 3).
-      expect(getBlock(e.state, p)!.inlineContent!.items.whereType<EmbedItem>(),
+      expect(
+          getBlock(e.state, head)!.inlineContent!.items.whereType<EmbedItem>(),
           isEmpty);
-      expect(e.selection.focus, Position(blockId: tail, offset: 0));
+      expect(e.selection.focus, Position(blockId: p, offset: 0));
 
       expect(e.history.canUndo, isTrue);
       e = reduceEditor(e, const UndoAction());
       expect(_text(e.state, p), 'abcdef');
-      expect(getBlock(e.state, p)!.nextSiblingId, isNull);
+      expect(getBlock(e.state, p)!.prevSiblingId, isNull);
+      expect(getBlock(e.state, head), isNull);
       expect(_keys(e.state, p), isNull);
       expect(getSuggestions(e.state), isEmpty);
     });
@@ -168,12 +171,12 @@ void main() {
       final p = e.selection.focus.blockId;
       e = _at(e, p, 0);
       e = reduceEditor(e, const SplitNodeAction(), _suggesting());
-      final tail = getBlock(e.state, p)!.nextSiblingId!;
-      expect(_text(e.state, p), '');
-      expect(_text(e.state, tail), 'abcdef');
-      expect(endMarkOf(e.state, p)?.kind, BoundaryMarkKind.split);
-      expect(_keys(e.state, tail), isNull);
-      expect(e.selection.focus, Position(blockId: tail, offset: 0));
+      final head = getBlock(e.state, p)!.prevSiblingId!;
+      expect(_text(e.state, head), '');
+      expect(_text(e.state, p), 'abcdef');
+      expect(endMarkOf(e.state, head)?.kind, BoundaryMarkKind.split);
+      expect(_keys(e.state, p), isNull);
+      expect(e.selection.focus, Position(blockId: p, offset: 0));
     });
 
     test(
@@ -184,13 +187,16 @@ void main() {
       e = reduceEditor(e, const SetBlockTypeAction('heading'));
       e = reduceEditor(e, const InsertTextAction('Title'));
       e = reduceEditor(e, const SplitNodeAction(), _suggesting());
-      final tail = getBlock(e.state, h)!.nextSiblingId!;
-      expect(getBlock(e.state, h)!.type, 'heading');
-      expect(_text(e.state, h), 'Title');
-      expect(endMarkOf(e.state, h)?.kind, BoundaryMarkKind.split);
-      expect(getBlock(e.state, tail)!.type, 'paragraph');
-      expect(getBlock(e.state, tail)!.attrs, isEmpty);
-      expect(_keys(e.state, tail), isNull);
+      // The head (new id) keeps the heading; B (the empty tail) takes the
+      // follow-on type.
+      final head = getBlock(e.state, h)!.prevSiblingId!;
+      expect(getBlock(e.state, head)!.type, 'heading');
+      expect(_text(e.state, head), 'Title');
+      expect(endMarkOf(e.state, head)?.kind, BoundaryMarkKind.split);
+      expect(getBlock(e.state, h)!.type, 'paragraph');
+      expect(getBlock(e.state, h)!.attrs, isEmpty);
+      expect(_keys(e.state, h), isNull);
+      expect(e.selection.focus, Position(blockId: h, offset: 0));
       expect(_kinds(e.state), ['insertion']);
     });
 
@@ -200,8 +206,10 @@ void main() {
       e = _at(e, p, 3);
       e = reduceEditor(e, const SplitNodeAction(), _direct);
       expect(_read(e.state), ['abc', 'def']);
-      expect(_keys(e.state, p), isNull);
-      expect(endMarkOf(e.state, p), isNull);
+      for (final id in _leaves(e.state)) {
+        expect(_keys(e.state, id), isNull);
+        expect(endMarkOf(e.state, id), isNull);
+      }
       expect(getSuggestions(e.state), isEmpty);
     });
 
@@ -213,18 +221,18 @@ void main() {
       e = _select(e, p, 1, 4);
       e = reduceEditor(e, const SplitNodeAction(), _suggesting());
 
-      final tail = getBlock(e.state, p)!.nextSiblingId!;
-      expect(_text(e.state, p), 'abcd');
-      expect(_text(e.state, tail), 'ef');
-      expect(endMarkOf(e.state, p)?.kind, BoundaryMarkKind.split);
-      final bcd = getBlock(e.state, p)!
+      final head = getBlock(e.state, p)!.prevSiblingId!;
+      expect(_text(e.state, head), 'abcd');
+      expect(_text(e.state, p), 'ef');
+      expect(endMarkOf(e.state, head)?.kind, BoundaryMarkKind.split);
+      final bcd = getBlock(e.state, head)!
           .inlineContent!
           .items
           .whereType<TextItem>()
           .firstWhere((i) => i.text == 'bcd');
       expect(bcd.attrs[deletionSuggestionAttr], isA<String>());
       expect(_kinds(e.state), ['deletion', 'insertion']);
-      expect(e.selection.focus, Position(blockId: tail, offset: 0));
+      expect(e.selection.focus, Position(blockId: p, offset: 0));
 
       e = reduceEditor(e, const UndoAction());
       expect(_read(e.state), ['abcdef']);
@@ -241,24 +249,27 @@ void main() {
 
       final accepted = reduceEditor(e, AcceptSuggestionAction(id));
       expect(_read(accepted.state), ['abc', 'def']);
-      expect(_keys(accepted.state, p), isNull);
+      for (final leaf in _leaves(accepted.state)) {
+        expect(_keys(accepted.state, leaf), isNull);
+      }
       expect(getSuggestions(accepted.state), isEmpty);
 
       var r = _paras(['abcdef']);
       final q = r.selection.focus.blockId;
       r = _at(r, q, 3);
       r = reduceEditor(r, const SplitNodeAction(), _suggesting());
-      final tail = getBlock(r.state, q)!.nextSiblingId!;
-      r = reduceEditor(r, InsertTextAction('X'), _direct); // caret (tail, 1)
-      expect(r.selection.focus, Position(blockId: tail, offset: 1));
+      final head = getBlock(r.state, q)!.prevSiblingId!;
+      r = reduceEditor(r, InsertTextAction('X'), _direct); // caret (q, 1)
+      expect(r.selection.focus, Position(blockId: q, offset: 1));
       final rid = getSuggestions(r.state).single.id.value;
       r = reduceEditor(r, RejectSuggestionAction(rid));
       expect(_read(r.state), ['abcXdef']);
-      expect(getBlock(r.state, tail), isNull);
-      expect(_keys(r.state, q), isNull);
+      // A Dart merge keeps the LEFT block (the head).
+      expect(getBlock(r.state, q), isNull);
+      expect(_keys(r.state, head), isNull);
       expect(getSuggestions(r.state), isEmpty);
       // The caret was in the merged-away tail: rebased onto the seam.
-      expect(r.selection.focus, Position(blockId: q, offset: 4));
+      expect(r.selection.focus, Position(blockId: head, offset: 4));
     });
 
     test('ACCEPT_ALL / REJECT_ALL and group resolution of a struck split', () {
@@ -289,8 +300,9 @@ void main() {
       expect(_kinds(g.state), ['deletion']);
     });
 
-    test('a direct split of a block whose ¶ is keyed moves the key to the tail',
-        () {
+    test(
+        'a direct split of a block whose ¶ is keyed leaves the key on the tail '
+        '(its own ¶)', () {
       // "ab" | "cd" with alice's pending join on ¶"ab".
       var e = _paras(['ab', 'cd']);
       final ids = _leaves(e.state);
@@ -300,11 +312,11 @@ void main() {
       // A direct Enter inside "ab": the NEW ¶ ends "a"; the keyed ¶ ends "b".
       e = _at(e, ids[0], 1);
       e = reduceEditor(e, const SplitNodeAction(), _direct);
-      final tail = getBlock(e.state, ids[0])!.nextSiblingId!;
+      final head = getBlock(e.state, ids[0])!.prevSiblingId!;
       expect(_read(e.state), ['a', 'b', 'cd']);
-      expect(_keys(e.state, ids[0]), isNull);
-      expect(_keys(e.state, tail)?.deletionId, isNotNull);
-      expect(endMarkOf(e.state, tail)?.kind, BoundaryMarkKind.join);
+      expect(_keys(e.state, head), isNull);
+      expect(_keys(e.state, ids[0])?.deletionId, isNotNull);
+      expect(endMarkOf(e.state, ids[0])?.kind, BoundaryMarkKind.join);
     });
 
     test(
@@ -316,7 +328,7 @@ void main() {
         e = _at(e, p, 2);
         e = reduceEditor(e, const SplitNodeAction(), _suggesting('alice'));
         // bob deletes alice's pending ¶ (Delete at the head's end).
-        e = _at(e, p, 2);
+        e = _at(e, getBlock(e.state, p)!.prevSiblingId!, 2);
         return reduceEditor(e, const DeleteForwardAction(), _suggesting('bob'));
       }
 
@@ -437,13 +449,16 @@ void main() {
       final p = e.selection.focus.blockId;
       e = _at(e, p, 2);
       e = reduceEditor(e, const SplitNodeAction(), _suggesting());
-      final tail = e.selection.focus.blockId;
+      // The caret is in p (the tail keeps the id); the head is new.
+      expect(e.selection.focus.blockId, p);
+      final head = getBlock(e.state, p)!.prevSiblingId!;
       e = reduceEditor(e, const DeleteBackwardAction(), _suggesting());
       expect(_read(e.state), ['abcd']);
-      expect(getBlock(e.state, tail), isNull);
-      expect(_keys(e.state, p), isNull);
+      // A Dart merge keeps the LEFT block (the head).
+      expect(getBlock(e.state, p), isNull);
+      expect(_keys(e.state, head), isNull);
       expect(getSuggestions(e.state), isEmpty);
-      expect(e.selection.focus, Position(blockId: p, offset: 2));
+      expect(e.selection.focus, Position(blockId: head, offset: 2));
     });
 
     test(
@@ -609,11 +624,12 @@ void main() {
           SuggestionMintInput(
               id: const SuggestionId('s'), author: 'alice', createdAt: 1),
         );
-        final tail = getBlock(r.state, p)!.nextSiblingId!;
-        expect(_keys(r.state, p)?.insertionId, const SuggestionId('s'));
-        expect(_keys(r.state, tail), isNull);
+        final head = getBlock(r.state, p)!.prevSiblingId!;
+        expect(head, BlockId('n$k-0'));
+        expect(_keys(r.state, head)?.insertionId, const SuggestionId('s'));
+        expect(_keys(r.state, p), isNull);
         expect(_read(r.state), ['abcd'.substring(0, k), 'abcd'.substring(k)]);
-        expect(endMarkOf(r.state, p)?.kind, BoundaryMarkKind.split);
+        expect(endMarkOf(r.state, head)?.kind, BoundaryMarkKind.split);
       }
     });
 

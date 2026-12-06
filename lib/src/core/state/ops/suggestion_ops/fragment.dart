@@ -282,8 +282,10 @@ ReplaceFragmentPlan planReplaceWithSuggestedFragment(
   // its type and prefix ⊕ line0, and ends with the NEW ¶ (keyed); each later
   // line is a block split off below (a middle line takes its own type /
   // attrs); the LAST one holds the last line ⊕ B's struck tail and B's
-  // original ¶ (B's type / attrs, as upstream's B). (Dart's split keeps the
-  // original id on the head.)
+  // original ¶ (B's type / attrs, as upstream's B). Divergence: upstream
+  // splits each new line off ABOVE B (new heads, B keeps the last line and its
+  // id); this op splits them off BELOW B ([splitOffTailInTx]), so B keeps the
+  // first line and the last line is a new block.
   if (resolved.block.parentId == null) {
     throw StateError(
         'planReplaceWithSuggestedFragment: block "${at.blockId}" is a root');
@@ -441,19 +443,14 @@ void _splitOffInTx(
     throw StateError(
         'replaceWithSuggestedFragment: block "$blockId" has no parent');
   }
-  final next = map[BlockFields.nextSiblingId];
-  splitBlockAtPositionInTx(
+  splitOffTailInTx(
     doc,
-    SplitBlockPlan(
-      blockId: blockId,
-      kind: kind,
-      parentId: BlockId(parent),
-      originalNextId: next is String ? BlockId(next) : null,
-      newBlockId: nb.id,
-      newType: nb.type,
-      newAttrs: nb.attrs,
-      offset: offset,
-    ),
+    blockId,
+    kind,
+    offset,
+    newBlockId: nb.id,
+    newType: nb.type,
+    newAttrs: nb.attrs,
   );
 }
 

@@ -104,7 +104,8 @@ void main() {
         Position(blockId: p1, offset: 5),
         productionAllocator,
       ).state;
-      final p2 = getBlock(state, p1)!.nextSiblingId!;
+      // The tail keeps the split block's id (the head is the new block).
+      final p2 = p1;
       final brk = applySectionBreak(
         state,
         Position(blockId: p2, offset: 0),

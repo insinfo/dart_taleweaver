@@ -37,7 +37,7 @@ class _TestAttr extends AttrInterpreter {
 void main() {
   group('split_block parity', () {
     test(
-        'strips one-shot attrs on new block while preserving survivor-ID polarity',
+        'one-shot attrs follow the content to the new head; the tail keeps the id',
         () {
       final alloc = createTestAllocator('sp');
       final state = buildDocumentFromTree(
@@ -71,15 +71,16 @@ void main() {
         alloc,
       );
 
-      final head = getBlock(res.state, origId)!;
-      final tailId = head.nextSiblingId!;
-      final tail = getBlock(res.state, tailId)!;
-
-      // Survivor-ID polarity preserved: original keeps prefix, new block gets suffix.
+      // Upstream polarity: the tail keeps the original id, the head is new.
+      final tail = getBlock(res.state, origId)!;
+      final headId = tail.prevSiblingId!;
+      final head = getBlock(res.state, headId)!;
+      expect(headId, isNot(origId));
       expect((head.inlineContent!.items.single as TextItem).text, 'Hello');
       expect((tail.inlineContent!.items.single as TextItem).text, 'World');
 
-      // One-shot attrs stripped from new block, preserved on original.
+      // One-shot attrs follow the content before the cut (k > 0): moved to
+      // the head, stripped from the tail.
       expect(head.attrs['listCounterOverride'], 5);
       expect(head.attrs['customOneShot'], 'keep-only-once');
       expect(tail.attrs.containsKey('listCounterOverride'), isFalse);
@@ -133,11 +134,11 @@ void main() {
 
       final bookmarks = collectBookmarks(res.state);
       expect(bookmarks.keys, containsAll(['bm1', 'bm2']));
-      final tailId = getBlock(res.state, paraId)!.nextSiblingId!;
-      expect(bookmarks['bm1']!.start.blockId, paraId);
-      expect(bookmarks['bm1']!.end.blockId, paraId);
-      expect(bookmarks['bm2']!.start.blockId, tailId);
-      expect(bookmarks['bm2']!.end.blockId, tailId);
+      final headId = getBlock(res.state, paraId)!.prevSiblingId!;
+      expect(bookmarks['bm1']!.start.blockId, headId);
+      expect(bookmarks['bm1']!.end.blockId, headId);
+      expect(bookmarks['bm2']!.start.blockId, paraId);
+      expect(bookmarks['bm2']!.end.blockId, paraId);
     });
 
     test('propagates headMarkAttrs from inclusive formatting at caret', () {
@@ -172,7 +173,8 @@ void main() {
         alloc,
       );
 
-      final head = getBlock(res.state, paraId)!;
+      final head =
+          getBlock(res.state, getBlock(res.state, paraId)!.prevSiblingId!)!;
       expect(head.markAttrs, const {'bold': true});
     });
   });

@@ -21,26 +21,44 @@ import '../suggestions.dart';
 // Plan
 // ---------------------------------------------------------------------------
 
+/// The type / attrs written onto the split block B's own entry (the TAIL)
+/// after the split.
+class SplitTailEntry {
+  final String type;
+  final ReadonlyAttrs attrs;
+
+  const SplitTailEntry({required this.type, required this.attrs});
+}
+
+/// Pre-computed mutation plan for [splitBlockAtPositionInTx] (plain data,
+/// read off the pre-mutation snapshot):
+///   - [blockId] / [kind] — B, the block split, and its owning tree;
+///   - [newBlockId] — the HEAD's fresh id (allocated once, outside the
+///     transaction);
+///   - [headType] / [headAttrs] / [headMarkAttrs] — the head's entry: B's
+///     type + attrs (one-shot attrs per the content rule) and its ¶'s
+///     character props;
+///   - [tail] — what is written onto B's own entry (type / attrs after the
+///     split), or null when B's entry is unchanged;
+///   - [offset] — the split offset (marker-bound).
 class SplitBlockPlan {
   final BlockId blockId;
   final ResolvedBlockKind kind;
-  final BlockId parentId;
-  final BlockId? originalNextId;
   final BlockId newBlockId;
-  final String newType;
-  final ReadonlyAttrs newAttrs;
+  final String headType;
+  final ReadonlyAttrs headAttrs;
   final ReadonlyAttrs? headMarkAttrs;
+  final SplitTailEntry? tail;
   final int offset;
 
   const SplitBlockPlan({
     required this.blockId,
     required this.kind,
-    required this.parentId,
-    this.originalNextId,
     required this.newBlockId,
-    required this.newType,
-    required this.newAttrs,
+    required this.headType,
+    required this.headAttrs,
     this.headMarkAttrs,
+    this.tail,
     required this.offset,
   });
 }
@@ -49,13 +67,35 @@ class SplitBlockPlan {
 // Operation
 // ---------------------------------------------------------------------------
 
-/// Split a leaf block at [position] into two adjacent siblings under the same parent.
+/// Split a leaf block B at [position] (Word / Quill; port of
+/// `splitBlockAtPosition`, `split-block.ts`): a fresh ¶ is inserted at the
+/// caret. The NEW ¶ ends the HEAD `[0, k)`, which takes the new id from
+/// [allocator] and B's type + attrs; the tail `[k, len)` keeps ¶B — B's id,
+/// entry (`markAttrs`, tracked-change keys) and attrs. So Enter at offset 0
+/// leaves the new empty paragraph above, and the caret's paragraph (the
+/// tail) is always B.
+///
+/// - One-shot attrs (`listCounterOverride`, `inheritOnSplit: false`) follow
+///   the content that carried them: `k > 0` (incl. `k = len`) → moved to the
+///   head; `k = 0` on a non-empty B → they stay on B; an empty B → moved to
+///   the head (the upper paragraph).
+/// - [newType] / [newAttrs] ("style for the following paragraph") apply only
+///   at `k = len` — written onto B (the empty tail); the head keeps the
+///   original type + attrs. [initAtAnyOffset] applies them at any offset
+///   (the Dart-only manual page break, whose tail starts the new page).
+/// - The head's ¶ takes the INCLUSIVE formatting at the caret
+///   (`markAttrs`): the inclusive keys of the run before the caret (at
+///   offset 0, after it); an empty B passes its own ¶'s props.
+///
+/// The head's id is [OperationResult]-implicit: it is B's `prevSiblingId`
+/// after the split (or [SplitBlockPlan.newBlockId] from the planner).
 OperationResult splitBlockAtPosition(
   State state,
   Position position,
   IdAllocator allocator, {
   String? newType,
   ReadonlyAttrs? newAttrs,
+  bool initAtAnyOffset = false,
 }) {
   final plan = planSplitBlockAtPosition(
     state,
@@ -63,75 +103,144 @@ OperationResult splitBlockAtPosition(
     allocator,
     newType: newType,
     newAttrs: newAttrs,
+    initAtAnyOffset: initAtAnyOffset,
   );
   return applyOperation(state, (doc) {
     splitBlockAtPositionInTx(doc, plan);
   });
 }
 
+/// Applies a [SplitBlockPlan] inside an already-open transaction. Reads B's
+/// LIVE entry (content, previous sibling, parent), so it composes after
+/// prior in-tx ops on that block.
 void splitBlockAtPositionInTx(TwDoc doc, SplitBlockPlan plan) {
-  final yOriginal = _getMap(doc, plan.blockId, plan.kind);
-  if (yOriginal == null) {
-    throw StateError('splitBlockAtPositionInTx: original block not found');
+  final yB = _getMap(doc, plan.blockId, plan.kind);
+  if (yB == null) {
+    throw StateError(
+        'splitBlockAtPositionInTx: block "${plan.blockId}" not found');
   }
-
-  final inlineContent = yOriginal[BlockFields.inlineContent] as InlineContent?;
+  final inlineContent = yB[BlockFields.inlineContent] as InlineContent?;
   if (inlineContent == null) {
     throw StateError(
-        'splitBlockAtPositionInTx: original block has no inlineContent');
+        'splitBlockAtPositionInTx: block "${plan.blockId}" has no inlineContent');
+  }
+  final parentId = yB[BlockFields.parentId];
+  if (parentId is! String) {
+    throw StateError(
+        'splitBlockAtPositionInTx: block "${plan.blockId}" has no parent');
+  }
+  if (_getMap(doc, plan.newBlockId, plan.kind) != null) {
+    throw StateError(
+        'splitBlockAtPositionInTx: id "${plan.newBlockId}" already exists');
   }
 
-  final (prefix, suffix) =
-      splitInlineContentAtOffset(inlineContent, plan.offset);
+  final offset = plan.offset.clamp(0, inlineContentLength(inlineContent));
+  final (prefix, suffix) = splitInlineContentAtOffset(inlineContent, offset);
+  final prevId = yB[BlockFields.prevSiblingId];
 
-  // Update original block (prefix / head)
+  // The head: a NEW entry before B, ended by the new ¶.
+  final headMarkAttrs = plan.headMarkAttrs;
+  _setMap(doc, plan.newBlockId, plan.kind, <String, dynamic>{
+    BlockFields.type: plan.headType,
+    BlockFields.attrs: Map<String, dynamic>.of(plan.headAttrs),
+    BlockFields.parentId: parentId,
+    if (prevId is String) BlockFields.prevSiblingId: prevId,
+    BlockFields.nextSiblingId: plan.blockId.value,
+    BlockFields.inlineContent: InlineContent(prefix),
+    if (headMarkAttrs != null && headMarkAttrs.isNotEmpty)
+      BlockFields.markAttrs: Map<String, dynamic>.of(headMarkAttrs),
+  });
+  doc.markDirty(plan.newBlockId.value);
+
+  // B: the tail, keeping its id, ¶ and entry.
+  yB[BlockFields.inlineContent] = InlineContent(suffix);
+  yB[BlockFields.prevSiblingId] = plan.newBlockId.value;
+  final tail = plan.tail;
+  if (tail != null) {
+    yB[BlockFields.type] = tail.type;
+    yB[BlockFields.attrs] = Map<String, dynamic>.of(tail.attrs);
+  }
+  doc.markDirty(plan.blockId.value);
+
+  // Rewire the previous sibling (or the parent's first child).
+  if (prevId is String) {
+    final prevMap = _getMap(doc, BlockId(prevId), plan.kind);
+    if (prevMap != null) {
+      prevMap[BlockFields.nextSiblingId] = plan.newBlockId.value;
+      doc.markDirty(prevId);
+    }
+  } else {
+    final parentMap = _getMap(doc, BlockId(parentId), plan.kind);
+    if (parentMap != null) {
+      parentMap[BlockFields.firstChildId] = plan.newBlockId.value;
+      doc.markDirty(parentId);
+    }
+  }
+}
+
+/// Split [blockId] at [offset] of its live content with the ORIGINAL id
+/// kept on the head and the tail becoming the NEW block [newBlockId] (with
+/// [newType] / [newAttrs]); the tail takes the block's ¶ and its
+/// tracked-change keys. MUST run inside a transaction.
+///
+/// Dart-only primitive for the suggested-fragment op
+/// (`replaceWithSuggestedFragment`), which grows its new lines BELOW the
+/// start block; the editor split ([splitBlockAtPositionInTx]) follows the
+/// upstream convention (the tail keeps the id).
+void splitOffTailInTx(
+  TwDoc doc,
+  BlockId blockId,
+  ResolvedBlockKind kind,
+  int offset, {
+  required BlockId newBlockId,
+  required String newType,
+  required ReadonlyAttrs newAttrs,
+}) {
+  final yOriginal = _getMap(doc, blockId, kind);
+  if (yOriginal == null) {
+    throw StateError('splitOffTailInTx: block "$blockId" not found');
+  }
+  final inlineContent = yOriginal[BlockFields.inlineContent] as InlineContent?;
+  final parentId = yOriginal[BlockFields.parentId];
+  if (inlineContent == null || parentId is! String) {
+    throw StateError('splitOffTailInTx: block "$blockId" is not a leaf');
+  }
+  final nextId = yOriginal[BlockFields.nextSiblingId];
+  final (prefix, suffix) = splitInlineContentAtOffset(inlineContent, offset);
+
   yOriginal[BlockFields.inlineContent] = InlineContent(prefix);
-  yOriginal[BlockFields.nextSiblingId] = plan.newBlockId.value;
-  // The split inserts a NEW ¶ ending the head (Word); the original ¶ — and any
-  // tracked-change keys on it (`Block.breakSuggestion`) — now ends the tail.
+  yOriginal[BlockFields.nextSiblingId] = newBlockId.value;
+  // The new ¶ ends the head; the original ¶ — and its tracked-change keys —
+  // now ends the tail.
   final movedBreak = breakSuggestionFromMap(yOriginal);
   yOriginal.remove(BlockFields.breakSuggestion);
   yOriginal.remove(insertionTagKey);
   yOriginal.remove(deletionTagKey);
-  if (plan.headMarkAttrs != null) {
-    if (plan.headMarkAttrs!.isEmpty) {
-      yOriginal.remove(BlockFields.markAttrs);
-    } else {
-      yOriginal[BlockFields.markAttrs] =
-          Map<String, dynamic>.of(plan.headMarkAttrs!);
-    }
-  }
-  doc.markDirty(plan.blockId.value);
+  doc.markDirty(blockId.value);
 
-  // Create new block (suffix)
-  final newBlockMap = <String, dynamic>{
-    BlockFields.type: plan.newType,
-    BlockFields.attrs: Map<String, dynamic>.of(plan.newAttrs),
-    BlockFields.parentId: plan.parentId.value,
-    BlockFields.prevSiblingId: plan.blockId.value,
-    if (plan.originalNextId != null)
-      BlockFields.nextSiblingId: plan.originalNextId!.value,
+  _setMap(doc, newBlockId, kind, <String, dynamic>{
+    BlockFields.type: newType,
+    BlockFields.attrs: Map<String, dynamic>.of(newAttrs),
+    BlockFields.parentId: parentId,
+    BlockFields.prevSiblingId: blockId.value,
+    if (nextId is String) BlockFields.nextSiblingId: nextId,
     BlockFields.inlineContent: InlineContent(suffix),
     if (movedBreak != null) BlockFields.breakSuggestion: movedBreak,
-  };
-  _setMap(doc, plan.newBlockId, plan.kind, newBlockMap);
-  doc.markDirty(plan.newBlockId.value);
+  });
+  doc.markDirty(newBlockId.value);
 
-  // Rewire original next sibling
-  if (plan.originalNextId != null) {
-    final nextMap = _getMap(doc, plan.originalNextId!, plan.kind);
+  if (nextId is String) {
+    final nextMap = _getMap(doc, BlockId(nextId), kind);
     if (nextMap != null) {
-      nextMap[BlockFields.prevSiblingId] = plan.newBlockId.value;
-      doc.markDirty(plan.originalNextId!.value);
+      nextMap[BlockFields.prevSiblingId] = newBlockId.value;
+      doc.markDirty(nextId);
     }
-  }
-
-  // Rewire parent if original was last child
-  final parentMap = _getMap(doc, plan.parentId, plan.kind);
-  if (parentMap != null &&
-      parentMap[BlockFields.lastChildId] == plan.blockId.value) {
-    parentMap[BlockFields.lastChildId] = plan.newBlockId.value;
-    doc.markDirty(plan.parentId.value);
+  } else {
+    final parentMap = _getMap(doc, BlockId(parentId), kind);
+    if (parentMap != null) {
+      parentMap[BlockFields.lastChildId] = newBlockId.value;
+      doc.markDirty(parentId);
+    }
   }
 }
 
@@ -139,12 +248,15 @@ void splitBlockAtPositionInTx(TwDoc doc, SplitBlockPlan plan) {
 // Planner
 // ---------------------------------------------------------------------------
 
+/// Validate [position] and produce the [SplitBlockPlan]. Throws on every
+/// condition [splitBlockAtPosition] lists. Allocates the head's id once.
 SplitBlockPlan planSplitBlockAtPosition(
   State state,
   Position position,
   IdAllocator allocator, {
   String? newType,
   ReadonlyAttrs? newAttrs,
+  bool initAtAnyOffset = false,
 }) {
   final resolved = resolveBlock(state, position.blockId);
   if (resolved == null) {
@@ -165,19 +277,26 @@ SplitBlockPlan planSplitBlockAtPosition(
     throw StateError('splitBlockAtPosition: offset out of range');
   }
 
-  // Marker binding: keep end markers with preceding text and start markers
-  // with following text so bookmark/comment pairs stay intact across split.
+  // Marker binding: the new ¶ goes after adjacent end markers and before
+  // adjacent start markers — a bookmark / comment stays on its text.
   final k =
       splitOffsetBetweenMarkers(block.inlineContent!.items, position.offset);
   final newBlockId = allocator.allocate();
 
-  // Strip one-shot attrs (`listCounterOverride` and any AttrRegistry key with
-  // `inheritOnSplit == false`) on the new block unless explicit `newAttrs`
-  // were provided.
-  final resolvedNewAttrs =
-      newAttrs ?? withoutOneShotAttrs(block.attrs, state.doc);
+  // One-shot attrs follow the content: they stay on B only at k = 0 of a
+  // non-empty B.
+  final withoutOneShot = withoutOneShotAttrs(block.attrs, state.doc);
+  final oneShotStays = k == 0 && totalLen > 0;
+  final headAttrs = oneShotStays ? withoutOneShot : block.attrs;
+  final applyInit = initAtAnyOffset || k == totalLen;
+  final tailType = (applyInit ? newType : null) ?? block.type;
+  final tailAttrs = (applyInit ? newAttrs : null) ??
+      (oneShotStays ? block.attrs : withoutOneShot);
+  final tail = tailType == block.type && identical(tailAttrs, block.attrs)
+      ? null
+      : SplitTailEntry(type: tailType, attrs: tailAttrs);
 
-  // Propagate head ¶ character props (`headMarkAttrs`): inclusive formatting
+  // The head ¶'s character props (`headMarkAttrs`): inclusive formatting
   // keys of the run before the caret (at offset 0, after it), or the block's
   // own `markAttrs` when empty.
   final isInclusive = inclusiveKeysOf(state.doc);
@@ -193,12 +312,11 @@ SplitBlockPlan planSplitBlockAtPosition(
   return SplitBlockPlan(
     blockId: position.blockId,
     kind: resolved.kind,
-    parentId: block.parentId!,
-    originalNextId: block.nextSiblingId,
     newBlockId: newBlockId,
-    newType: newType ?? block.type,
-    newAttrs: resolvedNewAttrs,
+    headType: block.type,
+    headAttrs: headAttrs,
     headMarkAttrs: headMarkAttrs,
+    tail: tail,
     offset: k,
   );
 }
@@ -262,21 +380,19 @@ OperationResult splitWithSuggestion(State state, Position position,
     [Map<String, dynamic>? newBlockInit]) {
   final plan = planSplitBlockAtPosition(state, position, allocator,
       newType: newBlockInit?['type'] as String?,
-      newAttrs: newBlockInit?['attrs'] as ReadonlyAttrs?);
+      newAttrs: newBlockInit?['attrs'] as ReadonlyAttrs?,
+      initAtAnyOffset: newBlockInit?['initAtAnyOffset'] == true);
 
   return applyOperation(state, (doc) {
     splitBlockAtPositionInTx(doc, plan);
-    // The head (the original block, which keeps the text before the cut) ends
-    // with the NEW ¶: key it as the suggested split.
-    writeSplitSuggestionInTx(doc, plan.blockId, input);
+    // The new ¶ ends the HEAD (the new block): key it as the suggested split.
+    writeSplitSuggestionInTx(doc, plan.newBlockId, input);
   });
 }
 
-/// Key the just-created ¶ ending block [headId] as a suggested split and write
-/// its `insertion` record. MUST run inside a transaction.
-///
-/// Port of `writeSplitSuggestionInTx` (`split-block.ts`). The Dart split keeps
-/// the original id on the head, so the new ¶ is the head's own.
+/// Key the just-created ¶ ending block [headId] (the split's new HEAD) as a
+/// suggested split and write its `insertion` record. MUST run inside a
+/// transaction. Port of `writeSplitSuggestionInTx` (`split-block.ts`).
 void writeSplitSuggestionInTx(
   TwDoc doc,
   BlockId headId,

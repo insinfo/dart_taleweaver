@@ -3,10 +3,12 @@
 /// Port of `packages/print/src/layout/virtual-layout-tree.ts`.
 library;
 
+import '../../cascade/cascade_pass.dart';
 import '../../editor/block_parent_lookup.dart';
+import '../../footnotes/collect_anchors.dart';
+import '../../footnotes/policy.dart';
 import '../../render/render.dart';
 import '../../render/render_node.dart';
-import '../../render/render_pipeline.dart';
 import '../../state/block_id.dart';
 import '../../state/state.dart';
 import '../../styles/computed_style.dart';
@@ -42,6 +44,10 @@ class _PageSlicePlan {
   final double topInset;
   final double bottomInset;
 
+  /// The resolved footnote slot of this page (TS `PagePlanEntry` footnote
+  /// fields); `null` on a footnote-free page.
+  final FootnotePageSlice? footnotes;
+
   const _PageSlicePlan({
     required this.pageIndex,
     required this.sectionIndex,
@@ -52,6 +58,7 @@ class _PageSlicePlan {
     required this.rootStyle,
     required this.topInset,
     required this.bottomInset,
+    this.footnotes,
   });
 }
 
@@ -60,6 +67,12 @@ class _PageSlicePlan {
 /// Pages are materialized on demand via [getPage] and cached by page index.
 /// Calling [invalidateDirty] evicts only the cached pages whose blocks were
 /// touched by `dirtyIds`, keeping unaffected pages warm.
+///
+/// The page plan (TS `PagePlan`) answers block → page queries without
+/// materializing pages: [pageIndexOfBlock], [pageSpanOfBlock],
+/// [pageIndexOfTemplateBlock] and [pageIndexOfFootnoteBlock]. Footnoted
+/// documents reserve a per-page footnote slot (TS `resolveFootnotes`),
+/// materialized as [PageBox.footnoteSlot].
 class VirtualLayoutTree {
   final LayoutDriver driver;
   final ColumnConfig defaultColumns;
@@ -76,6 +89,26 @@ class VirtualLayoutTree {
 
   /// Converged main-body field values by embed key (change detection).
   Map<String, String> _fieldValues = const {};
+
+  /// Top-level body block → page span (TS `PagePlan.pageSpanOfBlock`).
+  PageSpanIndex _spans = const MapPageSpanIndex({});
+
+  /// Header/footer body root → first page whose slot renders it.
+  Map<BlockId, int> _templateFirstPage = const {};
+
+  /// Footnote body root → first page whose footnote slot renders it.
+  Map<BlockId, int> _footnoteFirstPage = const {};
+
+  /// Footnote body → its leading-number marker text under the document
+  /// numbering policy (resolved over the final page assignment).
+  Map<BlockId, String> _footnoteMarkers = const {};
+  FootnoteBodySource? _footnoteBodies;
+
+  /// `restart-per-page` only: anchor host → page its top-level block starts
+  /// on, from the previous plan (the render's call-marker numbering input).
+  Map<BlockId, int>? _footnotePageNumbers;
+
+  int _materializations = 0;
 
   VirtualLayoutTree({
     required State state,
@@ -98,6 +131,44 @@ class VirtualLayoutTree {
   /// Number of pages currently materialized in the page cache.
   int get materializedPageCount => _pageCache.length;
 
+  /// Total page materializations since construction (cache misses of
+  /// [getPage]; TS `__getGetPageDriverCountForTest`).
+  int get materializationCount => _materializations;
+
+  /// First/last page a TOP-LEVEL body block occupies (every page it renders
+  /// content on), or `null` when [blockId] is not a top-level body block
+  /// (TS `PagePlan.pageSpanOfBlock`). Does not materialize pages.
+  ({int first, int last})? pageSpanOfBlock(BlockId blockId) =>
+      _spans.pageSpanOfBlock(blockId.value);
+
+  /// The page where a top-level body block makes whole-block progress (its
+  /// LAST page), or `-1` (TS `PagePlan.pageIndexOfBlock`).
+  int pageIndexOfBlock(BlockId blockId) => pageSpanOfBlock(blockId)?.last ?? -1;
+
+  /// First page whose header/footer slot renders the template body rooted at
+  /// [blockId], or `-1` (TS `PagePlan.pageIndexOfTemplateBlock`).
+  int pageIndexOfTemplateBlock(BlockId blockId) =>
+      _templateFirstPage[blockId] ?? -1;
+
+  /// First page whose footnote slot renders the footnote body rooted at
+  /// [blockId], or `-1` (TS `PagePlan.pageIndexOfFootnoteBlock`).
+  int pageIndexOfFootnoteBlock(BlockId blockId) =>
+      _footnoteFirstPage[blockId] ?? -1;
+
+  /// Fresh footnote bodies that START on page [index] (TS
+  /// `PagePlanEntry.footnoteContentBlockIds`).
+  List<BlockId> footnoteContentBlockIdsOf(int index) =>
+      _pagePlans[index].footnotes?.footnoteContentBlockIds ?? const [];
+
+  /// Footnote bodies continued onto page [index] from the previous page (TS
+  /// `PagePlanEntry.footnoteContinuation`).
+  List<BlockId> footnoteContinuationOf(int index) =>
+      _pagePlans[index].footnotes?.footnoteContinuation ?? const [];
+
+  /// Reserved footnote slot block size of page [index] (`0` = no slot).
+  double footnoteSlotHeightOf(int index) =>
+      _pagePlans[index].footnotes?.footnoteSlotHeight ?? 0;
+
   /// Materialize (or return cached) [PageBox] for 0-based [index].
   ///
   /// Throws [RangeError] if [index] is out of bounds.
@@ -109,6 +180,7 @@ class VirtualLayoutTree {
     if (cached != null) return cached;
 
     final plan = _pagePlans[index];
+    _materializations++;
     final page = _materializePage(plan);
     _pageCache[index] = page;
     return page;
@@ -173,10 +245,13 @@ class VirtualLayoutTree {
     }
     final oldPlans = _pagePlans;
     final oldFieldValues = _fieldValues;
+    final oldMarkers = _footnoteMarkers;
     _state = nextState;
     _rebuildPlan();
 
-    if (dirtyIds == null || !_sameValues(oldFieldValues, _fieldValues)) {
+    if (dirtyIds == null ||
+        !_sameValues(oldFieldValues, _fieldValues) ||
+        !_sameMarkers(oldMarkers, _footnoteMarkers)) {
       // A field whose target moved to another page shows a new value on a
       // page whose own blocks may be untouched: re-materialize everything.
       _pageCache.clear();
@@ -200,6 +275,7 @@ class VirtualLayoutTree {
           prev.topInset != next.topInset ||
           prev.bottomInset != next.bottomInset ||
           prev.section.sectionId != next.section.sectionId ||
+          !_sameFootnotes(prev.footnotes, next.footnotes) ||
           prev.ownerBlockIds.length != next.ownerBlockIds.length ||
           !prev.ownerBlockIds.containsAll(next.ownerBlockIds) ||
           next.ownerBlockIds.any((id) => dirtyIds.contains(id)) ||
@@ -213,7 +289,7 @@ class VirtualLayoutTree {
     }
   }
 
-  void _rebuildPlan() {
+  void _rebuildPlan([bool renumbered = false]) {
     final config = driver.config;
     _sectionPlans = buildSectionPlans(
       _state,
@@ -221,13 +297,21 @@ class VirtualLayoutTree {
       defaultColumns: defaultColumns,
     );
 
-    final cascaded = renderCascadedIncremental(
-      state: _state,
-      registry: config.registry,
-      oldRender: null,
-      oldCascaded: null,
+    final anchors = collectFootnoteAnchors(_state);
+    final policy = documentFootnotePolicy(_state);
+    final perPage = anchors.isNotEmpty && policy.reset == 'restart-per-page';
+    if (!perPage) _footnotePageNumbers = null;
+
+    // One full render: the cascaded body plus the rendered footnote bodies
+    // (`embedContents`), numbered with the previous page assignment under
+    // `restart-per-page`.
+    final rendered = renderState(
+      _state,
+      config.registry,
       suggestionView: config.suggestionView,
+      pageNumbers: _footnotePageNumbers,
     );
+    final cascaded = cascadePassIncremental(rendered.root, null, null);
     final rootStyle = cascaded.computedStyle ?? config.fallbackStyle;
 
     // Index cascaded ElementBoxes by key for O(1) lookup per section block.
@@ -242,10 +326,24 @@ class VirtualLayoutTree {
 
     indexNodes(cascaded);
 
+    final parentOf = makeBlockParentLookup(_state);
+    final bodies = anchors.isEmpty
+        ? null
+        : RenderedFootnoteBodies(
+            rendered: rendered.embedContents,
+            shaper: config.shaper,
+            fallbackStyle: config.fallbackStyle,
+            hyphenator: config.hyphenator);
+    _footnoteBodies = bodies;
+    final measureMarker = fieldMeasurerFromShaper(config.shaper);
+
     List<_PageSlicePlan> buildSlices(Map<String, double> fieldWidths) {
       final slices = <_PageSlicePlan>[];
       var pageIndex = 0;
       var cumulativeBlockOffset = 0.0;
+      // Footnote continuations still pending at a section end flow into the
+      // next section's first page (TS sweeps across sections).
+      var carries = const <FootnoteCarry>[];
 
       for (var sIdx = 0; sIdx < _sectionPlans.length; sIdx++) {
         final section = _sectionPlans[sIdx];
@@ -266,6 +364,7 @@ class VirtualLayoutTree {
         // child's end margin are suppressed. The multi-column fit stacks by
         // block size and does not read these offsets.
         final flowBoxes = <LayoutBox>[];
+        final flowIndex = <String, int>{};
         var y = 0.0;
         final margins =
             BlockMarginCollapser(noTopBoundary: true, noBottomBoundary: true);
@@ -276,11 +375,39 @@ class VirtualLayoutTree {
           final m = usedBlockMargins(elem.computedStyle, trackWidth);
           final at = margins.offsetBefore(y, m.start);
           y = margins.place(at, laid.blockSize, m.start, m.end);
+          flowIndex[blockId.value] = flowBoxes.length;
           flowBoxes.add(_shiftY(
               laid, laid.blockSize == 0 ? margins.emptyChildOffset : at));
         }
 
+        void addSlice(List<LayoutBox> children, FootnotePageSlice? footnotes) {
+          final owners = _collectOwnerBlockIds(children);
+          if (footnotes != null) {
+            for (final item in footnotes.footnotes) {
+              owners.add(item.contentBlockId);
+              owners.addAll(_collectOwnerBlockIds([item.box]));
+            }
+          }
+          slices.add(_PageSlicePlan(
+            pageIndex: pageIndex,
+            sectionIndex: sIdx,
+            section: section,
+            blockOffset: cumulativeBlockOffset,
+            children: children,
+            ownerBlockIds: owners,
+            rootStyle: rootStyle,
+            topInset: topInset,
+            bottomInset: bottomInset,
+            footnotes: footnotes,
+          ));
+          pageIndex++;
+          cumulativeBlockOffset += secCfg.pageSize.height + secCfg.pageGap;
+        }
+
         if (colCfg.columnCount > 1) {
+          // Footnotes anchored in a multi-column section are not reserved
+          // (layout gap); pending continuations pass through to the next
+          // single-column section.
           final multiPages = distributeIntoMultiColumnPages(
             boxes: flowBoxes,
             contentInlineSize: secCfg.contentWidth,
@@ -293,23 +420,9 @@ class VirtualLayoutTree {
             computedStyle: rootStyle,
           );
           for (final mcBox in multiPages) {
-            final owners = _collectOwnerBlockIds([mcBox]);
-            slices.add(_PageSlicePlan(
-              pageIndex: pageIndex,
-              sectionIndex: sIdx,
-              section: section,
-              blockOffset: cumulativeBlockOffset,
-              // Page-relative: the column set sits at the content origin.
-              children: [
-                translateLayoutBox(mcBox, secCfg.margins.left, topInset)
-              ],
-              ownerBlockIds: owners,
-              rootStyle: rootStyle,
-              topInset: topInset,
-              bottomInset: bottomInset,
-            ));
-            pageIndex++;
-            cumulativeBlockOffset += secCfg.pageSize.height + secCfg.pageGap;
+            // Page-relative: the column set sits at the content origin.
+            addSlice([translateLayoutBox(mcBox, secCfg.margins.left, topInset)],
+                null);
           }
         } else {
           final sectionBox = BlockBox(
@@ -328,29 +441,93 @@ class VirtualLayoutTree {
             children: flowBoxes,
             ownerBlockId: section.sectionId ?? _state.rootId,
           );
-          final paginated = paginateBlock(
-            block: sectionBox,
-            config: secCfg,
-            computedStyle: rootStyle,
-            topInset: topInset,
-            bottomInset: bottomInset,
-          );
-          for (final p in paginated) {
-            final owners = _collectOwnerBlockIds(p.children);
-            slices.add(_PageSlicePlan(
-              pageIndex: pageIndex,
-              sectionIndex: sIdx,
-              section: section,
-              blockOffset: cumulativeBlockOffset,
-              children: p.children,
-              ownerBlockIds: owners,
-              rootStyle: rootStyle,
+          if (bodies != null) {
+            // The footnote pass (TS `resolveFootnotes`): reserve each page's
+            // slot for the footnotes anchored in the blocks starting there.
+            final sweep = sweepFootnotePages(
+              block: sectionBox,
+              config: secCfg,
               topInset: topInset,
               bottomInset: bottomInset,
-            ));
-            pageIndex++;
-            cumulativeBlockOffset += secCfg.pageSize.height + secCfg.pageGap;
+              flow: FootnoteFlow(
+                anchors: anchors,
+                topLevelIndexOf: topLevelIndexResolver(flowIndex, parentOf),
+                bodies: bodies,
+                policy: policy,
+                measureMarker: measureMarker,
+              ),
+              inbound: carries,
+              drain: sIdx == _sectionPlans.length - 1,
+            );
+            carries = sweep.outbound;
+            for (final p in sweep.pages) {
+              addSlice(p.children, p);
+            }
+          } else {
+            final paginated = paginateBlock(
+              block: sectionBox,
+              config: secCfg,
+              computedStyle: rootStyle,
+              topInset: topInset,
+              bottomInset: bottomInset,
+            );
+            for (final p in paginated) {
+              addSlice(p.children, null);
+            }
           }
+        }
+      }
+
+      if (carries.isNotEmpty && slices.isNotEmpty && bodies != null) {
+        // Continuations left after a trailing multi-column section drain on
+        // continuation-only pages in the last section's geometry.
+        final last = slices.last;
+        final secCfg = last.section.pageConfig;
+        final drained = sweepFootnotePages(
+          block: BlockBox(
+            key: last.section.sectionId?.value ?? _state.rootId.value,
+            inlineOffset: 0,
+            blockOffset: 0,
+            inlineSize: secCfg.contentWidth,
+            blockSize: 0,
+            x: 0,
+            y: 0,
+            width: secCfg.contentWidth,
+            height: 0,
+            writingMode: rootStyle.writingMode,
+            direction: rootStyle.direction,
+          ),
+          config: secCfg,
+          topInset: last.topInset,
+          bottomInset: last.bottomInset,
+          flow: FootnoteFlow(
+              anchors: const [],
+              topLevelIndexOf: (_) => null,
+              bodies: bodies,
+              policy: policy,
+              measureMarker: measureMarker),
+          inbound: carries,
+        );
+        for (final p in drained.pages) {
+          final owners = <BlockId>{};
+          for (final item in p.footnotes) {
+            owners.add(item.contentBlockId);
+            owners.addAll(_collectOwnerBlockIds([item.box]));
+          }
+          slices.add(_PageSlicePlan(
+            pageIndex: pageIndex,
+            sectionIndex: last.sectionIndex,
+            section: last.section,
+            blockOffset: cumulativeBlockOffset,
+            children: const [],
+            ownerBlockIds: owners,
+            rootStyle: rootStyle,
+            topInset: last.topInset,
+            bottomInset: last.bottomInset,
+            footnotes: p,
+          ));
+          pageIndex++;
+          cumulativeBlockOffset += secCfg.pageSize.height + secCfg.pageGap;
         }
       }
       return slices;
@@ -363,7 +540,6 @@ class VirtualLayoutTree {
         for (final blockId in section.blockIds)
           if (byKey[blockId.value] != null) byKey[blockId.value]!,
     ]);
-    final parentOf = makeBlockParentLookup(_state);
     List<_PageSlicePlan> slices;
     PageSpanIndex index;
     var fieldValues = const <String, String>{};
@@ -373,8 +549,7 @@ class VirtualLayoutTree {
         ]);
     if (fieldSpecs.isEmpty) {
       slices = buildSlices(const {});
-      final laid = slices;
-      index = LazyPageSpanIndex(() => indexOf(laid));
+      index = indexOf(slices);
     } else {
       final outcome = convergeLayoutFields<List<_PageSlicePlan>>(
         specs: fieldSpecs,
@@ -399,6 +574,46 @@ class VirtualLayoutTree {
     );
 
     _pagePlans = List.unmodifiable(slices);
+    _spans = index;
+    _recordSlotMaps();
+
+    // Footnote numbering over the resolved plan: each anchor's page is the
+    // first page of its (top-level ancestor) host block (TS
+    // `footnoteAnchorPageAssignment`).
+    final hostPages = <BlockId, int>{
+      for (final a in anchors)
+        a.blockId: pageOfFieldTarget(index, a.blockId, parentOf),
+    };
+    _footnoteMarkers = footnoteMarkerTexts(anchors, policy, {
+      for (final a in anchors) a.contentBlockId: hostPages[a.blockId]!,
+    });
+    if (perPage &&
+        !renumbered &&
+        !_samePageNumbers(hostPages, _footnotePageNumbers)) {
+      // restart-per-page: the call markers' numbers depend on the pages
+      // their anchors land on — re-render once with the resolved assignment.
+      _footnotePageNumbers = hostPages;
+      _rebuildPlan(true);
+    }
+  }
+
+  /// Header/footer and footnote-body first-page maps (TS `PagePlan`
+  /// `pageIndexOfTemplateBlock` / `pageIndexOfFootnoteBlock`).
+  void _recordSlotMaps() {
+    final templates = <BlockId, int>{};
+    final footnotes = <BlockId, int>{};
+    for (final plan in _pagePlans) {
+      final header = plan.section.headerBlockId;
+      final footer = plan.section.footerBlockId;
+      if (header != null) templates.putIfAbsent(header, () => plan.pageIndex);
+      if (footer != null) templates.putIfAbsent(footer, () => plan.pageIndex);
+      for (final item
+          in plan.footnotes?.footnotes ?? const <FootnoteSlotItem>[]) {
+        footnotes.putIfAbsent(item.contentBlockId, () => plan.pageIndex);
+      }
+    }
+    _templateFirstPage = templates;
+    _footnoteFirstPage = footnotes;
   }
 
   PageBox _materializePage(_PageSlicePlan plan) {
@@ -440,6 +655,25 @@ class VirtualLayoutTree {
     if (headerSlot != null) headerSlot = bind(headerSlot) as BlockBox;
     if (footerSlot != null) footerSlot = bind(footerSlot) as BlockBox;
 
+    // The footnote slot (TS `materializePage`): bodies stacked below the
+    // separator gap, fresh numbered bodies with their hanging marker.
+    final footnotes = plan.footnotes;
+    var footnoteSlot = footnotes == null
+        ? null
+        : buildFootnoteSlot(
+            slice: footnotes,
+            config: secCfg,
+            bottomInset: plan.bottomInset,
+            pageIndex: plan.pageIndex,
+            writingMode: plan.rootStyle.writingMode,
+            direction: plan.rootStyle.direction,
+            computedStyle: plan.rootStyle,
+            markerTextOf: (id) => _footnoteMarkers[id],
+            styleOf: _footnoteBodies?.styleOf,
+            measureMarker: fieldMeasurerFromShaper(config.shaper),
+          );
+    if (footnoteSlot != null) footnoteSlot = bind(footnoteSlot) as BlockBox;
+
     return createPageBox(
       key:
           '${plan.section.sectionId?.value ?? _state.rootId.value}-page-${plan.pageIndex}',
@@ -452,6 +686,7 @@ class VirtualLayoutTree {
       children: children,
       headerSlot: headerSlot,
       footerSlot: footerSlot,
+      footnoteSlot: footnoteSlot,
       pageIndex: plan.pageIndex,
       computedStyle: plan.rootStyle,
       effectiveTopInset: plan.topInset,
@@ -565,6 +800,43 @@ class VirtualLayoutTree {
       fieldWidths: fieldWidths,
     );
   }
+}
+
+bool _sameMarkers(Map<BlockId, String> a, Map<BlockId, String> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (final e in a.entries) {
+    if (b[e.key] != e.value) return false;
+  }
+  return true;
+}
+
+bool _samePageNumbers(Map<BlockId, int> a, Map<BlockId, int>? b) {
+  if (b == null || a.length != b.length) return false;
+  for (final e in a.entries) {
+    if (b[e.key] != e.value) return false;
+  }
+  return true;
+}
+
+/// Whether two pages' footnote slots are interchangeable (same reserved
+/// height and the same body fragments, by reference).
+bool _sameFootnotes(FootnotePageSlice? a, FootnotePageSlice? b) {
+  if (a == null || b == null) return a == null && b == null;
+  if (a.footnoteSlotHeight != b.footnoteSlotHeight ||
+      a.footnotes.length != b.footnotes.length) {
+    return false;
+  }
+  for (var i = 0; i < a.footnotes.length; i++) {
+    final x = a.footnotes[i];
+    final y = b.footnotes[i];
+    if (x.contentBlockId != y.contentBlockId ||
+        x.isFresh != y.isFresh ||
+        x.box.blockSize != y.box.blockSize) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool _sameValues(Map<String, String> a, Map<String, String> b) {
