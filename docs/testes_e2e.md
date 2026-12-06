@@ -40,8 +40,8 @@ No Linux, instale também as dependências do sistema:
 - Em falha, o `playwright_test` guarda em `build/e2e-artifacts/` um screenshot
   (`<teste>-chromium.png`) e um trace (`<teste>-chromium/trace.zip`, com os
   passos de teclado e mouse); a mensagem da falha diz onde estão os arquivos
-  (abra com `dart run playwright_trace_viewer_ui:show_trace <arquivo>` ou
-  `npx playwright show-trace <arquivo>`).
+  (abra com `dart run playwright show-trace <arquivo>`; `--no-open` só sobe o
+  servidor do visualizador, sem abrir o navegador).
 
 Variáveis úteis:
 
