@@ -123,17 +123,14 @@ void main() {
       await e.clickCommand('format-painter');
       await expectLocator(e.testId('tw-command-format-painter'))
           .toHaveAttribute('aria-pressed', 'true');
-      // Paint by dragging over the target with the mouse.
-      final target = e.surface.getByText('alvo do pincel');
-      final box = (await target.boundingBox())!;
-      await e.page.mouse.move(box.x + 1, box.y + box.height / 2);
-      await e.page.mouse.down();
-      await e.page.mouse
-          .move(box.x + box.width - 1, box.y + box.height / 2, steps: 8);
-      // Let the browser publish the drag selection (selectionchange is
-      // asynchronous) before releasing the button, like a human would.
-      await e.page.waitForTimeout(const Duration(milliseconds: 100));
-      await e.page.mouse.up();
+      // Paint: select the target, then finish the gesture with a mouseup on
+      // the document — the event the painter applies on (as Word applies on
+      // releasing the mouse). Selecting through the DOM instead of dragging
+      // with the mouse keeps the test independent of font metrics and late
+      // layout shifts (a real drag landed on the wrong line on CI's Linux
+      // fonts).
+      await e.selectText('alvo do pincel');
+      await e.surface.dispatchEvent('mouseup');
       await expectPoll(
           () => e.styleOfText('alvo do pincel', 'font-weight'), '700');
       await expectPoll(
