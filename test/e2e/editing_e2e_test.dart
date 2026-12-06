@@ -1,6 +1,8 @@
 @Tags(['e2e'])
 library;
 
+import 'dart:io' show Platform;
+
 import 'support/editor_harness.dart';
 
 const _initial =
@@ -123,7 +125,15 @@ void main() {
       await expectPoll(
           () => e.styleOfText('Taleweaver', 'font-style'), 'italic');
       expect(await e.styleOfText('Taleweaver', 'font-weight'), '400');
-    }, mac: true);
+    },
+        mac: true,
+        // Emulating macOS only fakes `navigator.platform`: on a Linux or
+        // Windows host Chrome still binds Ctrl+B natively in contenteditable
+        // (a `formatBold` beforeinput the editor rightly applies). The claim
+        // holds only where the browser's own keybindings are macOS's.
+        skip: Platform.isMacOS
+            ? null
+            : 'só verificável num host macOS (atalhos nativos do Chrome)');
 
     editorTest('colar HTML e texto puro da área de transferência', (e) async {
       await e.focusEnd();
