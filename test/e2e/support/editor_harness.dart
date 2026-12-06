@@ -27,11 +27,16 @@ const String _skipReason =
     'Testes E2E desligados: defina RUN_E2E=1 (requer `dart run playwright '
     'install chromium`).';
 
-const PlaywrightTestOptions _options = PlaywrightTestOptions(
+final PlaywrightTestOptions _options = PlaywrightTestOptions(
   viewport: (width: 1440, height: 960),
   locale: 'pt-BR',
   timezoneId: 'America/Sao_Paulo',
   artifactsPath: e2eArtifactsDir,
+  // A Playwright trace (`trace.zip`) of every test, kept only for failures;
+  // `E2E_TRACE=0` turns it off.
+  trace: Platform.environment['E2E_TRACE'] == '0'
+      ? TraceMode.off
+      : TraceMode.retainOnFailure,
 );
 
 EditorServer? _server;
@@ -98,11 +103,6 @@ void editorTest(
           }
         }),
       ];
-      final tracing = Platform.environment['E2E_TRACE'] != '0';
-      if (tracing) {
-        await t.context.tracing
-            .start(title: description, screenshots: true, snapshots: true);
-      }
       final editor =
           EditorPage._(page, t.context, _server!.baseUrl, mac ?? _defaultMac);
       try {
@@ -112,18 +112,7 @@ void editorTest(
           fail('Erro(s) não capturado(s) na página:\n'
               '${pageErrors.map((e) => '${e.name}: ${e.message}\n${e.stack}').join('\n---\n')}');
         }
-        if (tracing) await t.context.tracing.stop();
       } catch (_) {
-        if (tracing) {
-          final file = '$e2eArtifactsDir/${_slug(description)}-trace.zip';
-          try {
-            await Directory(e2eArtifactsDir).create(recursive: true);
-            await t.context.tracing.stop(path: file);
-            stderr.writeln('[e2e] trace: $file');
-          } catch (error) {
-            stderr.writeln('[e2e] falha ao salvar o trace: $error');
-          }
-        }
         if (consoleErrors.isNotEmpty) {
           stderr.writeln('[e2e] console.error durante "$description":\n'
               '${consoleErrors.join('\n')}');
@@ -141,11 +130,6 @@ void editorTest(
     tags: 'e2e',
   );
 }
-
-String _slug(String text) => text
-    .replaceAll(RegExp(r'[^A-Za-z0-9]+'), '-')
-    .replaceAll(RegExp(r'^-+|-+$'), '')
-    .toLowerCase();
 
 /// Page object over the Word editor demo.
 class EditorPage {

@@ -37,7 +37,9 @@ No Linux, instale também as dependências do sistema:
   `clickRibbonTab`, `clickCommand`, `paste`, `captureDownload`, `chooseFile`,
   `documentText`, `paragraphs`, ...). Seletores preferidos: `data-testid`.
 - Erros não capturados da página fazem o teste falhar.
-- Em falha, ficam em `build/e2e-artifacts/` um screenshot e um `trace.zip`
+- Em falha, o `playwright_test` guarda em `build/e2e-artifacts/` um screenshot
+  (`<teste>-chromium.png`) e um trace (`<teste>-chromium/trace.zip`, com os
+  passos de teclado e mouse); a mensagem da falha diz onde estão os arquivos
   (abra com `dart run playwright_trace_viewer_ui:show_trace <arquivo>` ou
   `npx playwright show-trace <arquivo>`).
 
@@ -48,7 +50,7 @@ Variáveis úteis:
 | `RUN_E2E=1` | Liga a suíte |
 | `E2E_DART2JS_OPT=-O2` | Muda o nível de otimização do dart2js (padrão `-O1`) |
 | `E2E_MAIN_JS=/caminho/main.dart.js` | Usa um bundle já compilado |
-| `E2E_TRACE=0` | Desliga o trace (mais rápido) |
+| `E2E_TRACE=0` | Não grava o trace (mais rápido) |
 | `E2E_PRIMARY_MODIFIER=Meta` | Emula um Mac em toda a suíte: `Mod+...` vira Cmd (padrão: plataforma não-Mac, `Control`) |
 
 A plataforma vista pelo editor (`navigator.platform` e
