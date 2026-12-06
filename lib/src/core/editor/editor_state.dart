@@ -310,7 +310,25 @@ EditorState _reducePasteText(
         blockId: position.blockId, offset: position.offset + first.length);
   }
 
-  if (firstLine.length > 1) {
+  final pasteTree = resolveBlock(state, position.blockId)?.kind;
+  if (firstLine.length > 1 &&
+      pasteTree != null &&
+      pasteTree != ResolvedBlockKind.main) {
+    // A footnote body / header tree: `insertBlocksAfter` writes only the
+    // main tree, so split line by line (the split keeps the caret block's id
+    // on the tail).
+    for (final line in firstLine.skip(1)) {
+      final split = splitBlockAtPosition(state, position, productionAllocator);
+      state = split.state;
+      dirty.addAll(split.dirtyIds);
+      position = Position(blockId: position.blockId, offset: 0);
+      if (line.isEmpty) continue;
+      final inserted = insertText(state, position, line, typingAttrs);
+      state = inserted.state;
+      dirty.addAll(inserted.dirtyIds);
+      position = Position(blockId: position.blockId, offset: line.length);
+    }
+  } else if (firstLine.length > 1) {
     final source = getBlock(state, position.blockId);
     if (source != null &&
         source.inlineContent != null &&

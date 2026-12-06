@@ -55,23 +55,32 @@ void main() {
     });
 
     editorTest('tamanho da fonte pela lista e por Ctrl+] / Ctrl+[', (e) async {
-      Future<double> size(String needle) async => double.parse(
-          (await e.styleOfText(needle, 'font-size')).replaceAll('px', ''));
-      final base = await size('Taleweaver');
+      // Computed CSS font-size in points (the browser reports px at 96 dpi).
+      Future<double> pt(String needle) async =>
+          double.parse(
+              (await e.styleOfText(needle, 'font-size')).replaceAll('px', '')) *
+          0.75;
+      // Unformatted text is Word's 12pt default (16px), like print/PDF.
+      expect(await pt('Taleweaver'), closeTo(12, 0.01));
+      await expectLocator(e.testId('tw-command-font-size')).toHaveValue('12');
       await e.selectText('Taleweaver');
       await e.testId('tw-command-font-size').selectOption('24');
-      // The digital view renders the point value as CSS px (24 -> 24px),
-      // so only the relative sizes are asserted here.
-      await expectPoll(() => size('Taleweaver'), greaterThan(base));
-      final at24 = await size('Taleweaver');
-      expect(await size('Este documento'), base);
+      // 24pt = 32px.
+      await expectPoll(() => e.styleOfText('Taleweaver', 'font-size'), '32px');
+      expect(await pt('Este documento'), closeTo(12, 0.01));
       await e.selectText('Taleweaver');
       await e.press('Mod+BracketRight');
-      await expectPoll(() => size('Taleweaver'), greaterThan(at24));
+      await expectPoll(() => pt('Taleweaver'), closeTo(25, 0.01));
       await expectLocator(e.testId('tw-command-font-size')).toHaveValue('25');
       await e.press('Mod+BracketLeft');
-      await expectPoll(() => size('Taleweaver'), at24);
+      await expectPoll(() => e.styleOfText('Taleweaver', 'font-size'), '32px');
       await expectLocator(e.testId('tw-command-font-size')).toHaveValue('24');
+      // Aumentar/Diminuir fonte step through Word's ladder (24 → 26 → 24).
+      await e.clickCommand('font-grow');
+      await expectPoll(() => pt('Taleweaver'), closeTo(26, 0.01));
+      await expectLocator(e.testId('tw-command-font-size')).toHaveValue('26');
+      await e.clickCommand('font-shrink');
+      await expectPoll(() => pt('Taleweaver'), closeTo(24, 0.01));
     });
 
     editorTest('família da fonte pela lista', (e) async {
@@ -116,7 +125,12 @@ void main() {
       await expectLocator(dialog).toHaveCount(0);
       await expectPoll(() => e.styleOfText('Taleweaver', 'font-weight'), '700');
       expect(await e.styleOfText('Taleweaver', 'font-style'), 'italic');
-      expect(await e.styleOfText('Taleweaver', 'font-size'), '20px');
+      // The dialog speaks points: 20pt = 26.67px.
+      expect(
+          double.parse((await e.styleOfText('Taleweaver', 'font-size'))
+                  .replaceAll('px', '')) *
+              0.75,
+          closeTo(20, 0.01));
       expect(
           await e.styleOfText('Taleweaver', 'font-variant-caps'), 'small-caps');
 

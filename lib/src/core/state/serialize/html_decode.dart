@@ -3,6 +3,7 @@
 /// Port of `serialize/html-decode.ts`.
 library;
 
+import '../../styles/font_size_units.dart';
 import '../../url_safety.dart';
 import '../block_id.dart';
 import '../bookmarks.dart';
@@ -71,9 +72,10 @@ const _booleanMarkTags = {
 
 void _accumulateNode(
   HtmlNode node,
-  Map<String, dynamic> activeAttrs,
+  Map<String, dynamic> inheritedAttrs,
   List<InlineItem> out,
 ) {
+  var activeAttrs = inheritedAttrs;
   if (node.kind == HtmlNodeKind.text) {
     final value = node.data.replaceAll(_wsCollapse, ' ');
     if (value.isNotEmpty) {
@@ -83,6 +85,13 @@ void _accumulateNode(
     return;
   }
   if (node.kind != HtmlNodeKind.element) return;
+
+  // DART: inline `font-size` (Word / browsers put it on spans, in pt or px)
+  // → the `fontSize` attr in the model's px (font_size_units.dart).
+  final fontSize = htmlFontSizeToPx(node.getStyleProperty('fontSize'));
+  if (fontSize != null) {
+    activeAttrs = {...activeAttrs, 'fontSize': fontSize};
+  }
 
   final tag = node.tagName;
   if (tag == 'BR') {
@@ -599,4 +608,18 @@ State decodeHtml(
   final root =
       ContainerBlockNode(type: 'document', attrs: {}, children: acc.blocks);
   return buildDocumentFromTree(root, acc.listDefs, allocator);
+}
+
+/// A CSS `font-size` value in `pt` or `px` (`'14.0pt'`, `'18px'`) as the
+/// model's px `fontSize`; `null` for keywords, relative units or garbage.
+double? htmlFontSizeToPx(String? css) {
+  if (css == null) return null;
+  final match = RegExp(r'^\s*([0-9]*\.?[0-9]+)\s*(px|pt)\s*(!important)?\s*$',
+          caseSensitive: false)
+      .firstMatch(css);
+  final amount = match == null ? null : double.tryParse(match.group(1)!);
+  if (amount == null || amount <= 0) return null;
+  return match!.group(2)!.toLowerCase() == 'pt'
+      ? fontSizePtToPx(amount)
+      : amount;
 }

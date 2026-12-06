@@ -1,5 +1,24 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-06 (l) — bugs da suíte E2E:
+- **Mac**: plataforma detectada (`isMacLikePlatform`), `TaleweaverEditorOptions.mac`;
+  todos os atalhos usam o modificador primário; E2E emulando Mac.
+- **Barra de status**: "Página X de Y" acompanha o caret do teclado.
+- **Troca de documento** (Abrir DOCX/Delta, Novo, autosave): host compara
+  identidade do documento e remonta o paginador.
+- **Faixa de opções**: foco volta ao documento; navegação WAI-ARIA por teclado.
+- **Diálogos**: Esc fecha de qualquer controle.
+- **Notas na visão digital**: notas de rodapé no pé da página e notas de fim
+  no fim, editáveis no lugar (host por corpo de nota), duplo clique entre nota
+  e referência; colar várias linhas em nota/cabeçalho.
+- **Tamanho de fonte**: modelo em px (TS), UI/DOCX/colagem em pt; CSS padrão
+  12pt = 16px como na impressão; escada de tamanhos do Word.
+- **Pendente**: margens/recuos/espaçamento pt×px (DOCX/diálogos × cascade/régua);
+  entrelinha (1.45 tela × 1.2 impressão) e fonte (Calibri × Inter) entre tela e
+  impressão; notas nunca divididas entre páginas na visão digital.
+- **Validação**: format, analyze (0), `dart test` (5989 passed, 144 skipped),
+  Chrome (442 passed, 6 skipped), E2E (49 passed, também com Meta), JS OK.
+
 Checkpoint 2026-12-06 (k) — editor no nível do Word:
 - **Caractere**: sobrescrito/subscrito, versalete, maiúsculas, oculto
   (modelo → DOM → impressão/PDF → DOCX), Aa, diálogo Fonte, atalhos Word;

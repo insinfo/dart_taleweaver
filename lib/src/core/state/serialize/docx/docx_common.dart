@@ -6,18 +6,37 @@ library;
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../../styles/font_size_units.dart';
+
 /// Font family / size the editor shows for an unformatted run. The exported
 /// `docDefaults` declare them, and the importer does not materialise a
 /// style-derived value that merely restates them.
+///
+/// [docxBaselineFontSize] is in **points** (Word's 12pt); the model's
+/// `fontSize` is px, so the same baseline as a model value is
+/// [docxBaselineFontSizePx] (the cascade's initial 16px).
 const String docxBaselineFont = 'Calibri';
-const double docxBaselineFontSize = 12;
+const double docxBaselineFontSize = defaultFontSizePt;
+
+/// [docxBaselineFontSize] as a model `fontSize` (px).
+final double docxBaselineFontSizePx = fontSizePtToPx(docxBaselineFontSize);
+
+/// Model `fontSize` (px) for an OOXML `w:sz` / `w:szCs` value (half-points):
+/// `w:sz="22"` → 11pt → 14.67px.
+double docxFontSizeFromHalfPoints(num halfPoints) =>
+    fontSizePtToPx(halfPoints / 2);
+
+/// OOXML `w:sz` (half-points) for a model `fontSize` (px): 16px → 12pt → 24.
+int docxHalfPointsFromFontSize(num px) => (fontSizePxToPt(px) * 2).round();
 
 /// Paragraph spacing the exported `Normal` style declares (the editor's
 /// default paragraph look), likewise not materialised on import.
 const double docxBaselineSpaceAfter = 6;
 const double docxBaselineLineHeight = 1.2;
 
-/// Default heading sizes of the editor's heading component (points).
+/// Default heading sizes of the editor's heading component, as model
+/// `fontSize` values (**px**, `components/heading.dart`): Título 1 = 32px =
+/// 24pt, exported as `w:sz="48"`.
 const Map<int, double> docxHeadingSizes = {
   1: 32.0,
   2: 28.0,

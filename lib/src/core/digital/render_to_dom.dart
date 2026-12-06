@@ -505,6 +505,13 @@ void _stampInlineEmbed(
 ) {
   if (stampBlockIds && box.metadata?.embedType != null) {
     element.setAttribute('data-inline-embed', '');
+    // A foot/endnote call marker names its note body, so the Word shell can
+    // place the note on the marker's page and jump between the two.
+    final note = box.metadata?.contentBlockId;
+    if (box.metadata?.embedType == 'footnote-anchor' && note != null) {
+      element.setAttribute(
+          'data-tw-note-ref', note is BlockId ? note.value : '$note');
+    }
   }
 }
 
@@ -1673,6 +1680,42 @@ web.Element renderTemplateBodyToDom(
     pageNumber: pageNumber,
     pageCount: pageCount,
     pageNumberFormat: pageNumberFormat,
+  ).root);
+  final node = renderNodeToDom(
+    root,
+    document,
+    stampBlockIds: true,
+    endMarks:
+        endMarkLookupFor(state, components, suggestionView: suggestionView),
+    decorations: decorations,
+  );
+  if (node != null && node.nodeType == web.Node.ELEMENT_NODE) {
+    return node as web.Element;
+  }
+  final wrapper = document.createElement('div');
+  if (node != null) wrapper.appendChild(node);
+  return wrapper;
+}
+
+/// Renders one foot/endnote body from `embedContents` into a browser DOM
+/// subtree, with the same cascade, keys and selection stamps as the main
+/// document, so a [DigitalEditorHost] can edit the note in place while
+/// sharing its controller with the document host.
+web.Element renderEmbedBodyToDom(
+  State state,
+  BlockId bodyRootId,
+  ComponentRegistry components,
+  AttrRegistry attrs,
+  web.Document document, {
+  SuggestionView suggestionView = SuggestionView.suggesting,
+  DecorationSet? decorations,
+}) {
+  final root = cascadePass(renderEmbedBody(
+    state,
+    bodyRootId,
+    components,
+    attrs: attrs,
+    suggestionView: suggestionView,
   ).root);
   final node = renderNodeToDom(
     root,

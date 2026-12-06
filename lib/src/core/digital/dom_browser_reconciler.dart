@@ -23,6 +23,10 @@ class DigitalDomReconciler {
   /// When supplied, this reconciler renders one header/footer template body
   /// instead of the main document tree.
   final BlockId? templateBodyId;
+
+  /// When supplied, this reconciler renders one foot/endnote body from
+  /// `embedContents` instead of the main document tree.
+  final BlockId? embedBodyId;
   int templatePageNumber;
   int templatePageCount;
   SuggestionView suggestionView;
@@ -42,6 +46,7 @@ class DigitalDomReconciler {
     required this.attrs,
     this.suggestionView = SuggestionView.suggesting,
     this.templateBodyId,
+    this.embedBodyId,
     this.templatePageNumber = 1,
     this.templatePageCount = 1,
   });
@@ -201,6 +206,11 @@ class DigitalDomReconciler {
   }
 
   web.Element _render(State state) {
+    final embed = embedBodyId;
+    if (embed != null) {
+      return renderEmbedBodyToDom(state, embed, components, attrs, document,
+          suggestionView: suggestionView, decorations: _decorations);
+    }
     final template = templateBodyId;
     if (template != null) {
       return renderTemplateBodyToDom(

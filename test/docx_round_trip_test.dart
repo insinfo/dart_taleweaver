@@ -57,8 +57,9 @@ void main() {
           tx('named ', {'highlight': '#ffff00'}),
           tx('custom ', {'highlight': '#fff59d'}),
           tx('shade ', {'backgroundColor': '#eeeeee'}),
-          tx('size ', {'fontSize': 18.0}),
-          tx('half ', {'fontSize': 10.5}),
+          // Model px of Word point sizes: 18pt = 24px, 10.5pt = 14px.
+          tx('size ', {'fontSize': 24.0}),
+          tx('half ', {'fontSize': 14.0}),
           tx('font ', {'fontFamily': 'Georgia'}),
           tx('caps ', {'textTransform': 'uppercase'}),
           tx('spaced ', {'letterSpacing': 1.5}),

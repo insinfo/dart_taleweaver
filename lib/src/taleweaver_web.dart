@@ -18,6 +18,7 @@ export 'core/print/image_cache.dart';
 export 'core/print/offscreen_surface.dart';
 export 'core/digital/digital_editor_host.dart';
 export 'core/digital/digital_editor_host_config.dart';
+export 'core/digital/platform_modifier.dart';
 export 'core/digital/dom_browser_reconciler.dart';
 export 'core/digital/render_to_dom.dart';
 export 'core/digital/word_editor.dart';

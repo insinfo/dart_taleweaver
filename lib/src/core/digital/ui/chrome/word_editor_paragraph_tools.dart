@@ -95,7 +95,7 @@ extension _TaleweaverParagraphTools on TaleweaverEditor {
     final command = paragraphShortcutCommand(
       key: key.key,
       code: key.code,
-      ctrl: key.ctrlKey || key.metaKey,
+      ctrl: _isPrimaryModifier(key),
       shift: key.shiftKey,
       alt: key.altKey,
     );

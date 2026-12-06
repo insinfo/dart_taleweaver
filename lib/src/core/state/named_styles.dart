@@ -164,7 +164,8 @@ class NamedStyle {
   int get hashCode => Object.hash(id, name, type, basedOn, next);
 }
 
-/// The heading component's built-in font sizes (`components/heading.dart`).
+/// The heading component's built-in font sizes (`components/heading.dart`),
+/// in the model's px (Título 1 = 32px = 24pt; see font_size_units.dart).
 const Map<int, double> _headingFontSizes = {
   1: 32.0,
   2: 28.0,
@@ -188,7 +189,8 @@ NamedStyle _heading(int level) => NamedStyle(
 /// The built-in catalog (Word's default quick styles, pt-BR names).
 ///
 /// Values use the model's units (lengths and font sizes as the attrs store
-/// them). `Normal` is deliberately empty: an unstyled paragraph renders with
+/// them; `fontSize` is CSS px, so Word's point sizes are written `pt * 4 /
+/// 3`). `Normal` is deliberately empty: an unstyled paragraph renders with
 /// the components' own defaults, exactly as before styles existed; the
 /// heading entries restate the heading component's size and weight, so they
 /// too change nothing until the user modifies them.
@@ -216,7 +218,7 @@ final List<NamedStyle> builtinNamedStyles = List.unmodifiable([
     builtin: true,
     paragraphAttrs: {'marginBlockEnd': 4, 'lineHeight': 1},
     runAttrs: {
-      'fontSize': 28,
+      'fontSize': 28 * 4 / 3, // 28pt, Word's Title
       'fontFamily': 'Calibri Light',
       'letterSpacing': -0.5,
     },
@@ -228,7 +230,11 @@ final List<NamedStyle> builtinNamedStyles = List.unmodifiable([
     next: normalStyleId,
     builtin: true,
     paragraphAttrs: {'marginBlockEnd': 8},
-    runAttrs: {'fontSize': 15, 'color': '#5a5a5a', 'letterSpacing': 0.75},
+    runAttrs: {
+      'fontSize': 11 * 4 / 3, // 11pt, Word's Subtitle
+      'color': '#5a5a5a',
+      'letterSpacing': 0.75,
+    },
   ),
   const NamedStyle(
     id: 'Quote',

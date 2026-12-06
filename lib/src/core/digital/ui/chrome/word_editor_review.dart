@@ -1171,7 +1171,7 @@ class _WordReview {
         dialog.contains(target as web.Node)) {
       return;
     }
-    final primary = key.ctrlKey || key.metaKey;
+    final primary = e._isPrimaryModifier(key);
     bool handled = false;
     if (primary && key.altKey && !key.shiftKey && key.code == 'KeyM') {
       if (canEdit) comments.startDraft();

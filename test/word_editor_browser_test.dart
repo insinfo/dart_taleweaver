@@ -1,6 +1,7 @@
 @TestOn('browser')
 
 import 'dart:async';
+import 'dart:js_interop';
 
 import 'package:test/test.dart';
 import 'package:web/web.dart' as web;
@@ -801,7 +802,8 @@ void main() {
           .whereType<TextItem>()
           .firstWhere((item) => item.text.contains('forte'));
       expect(selectedRun.attrs['bold'], isTrue);
-      expect(selectedRun.attrs['fontSize'], 18.0);
+      // The size box speaks points; the model stores px (18pt = 24px).
+      expect(selectedRun.attrs['fontSize'], 24.0);
       expect(size.value, '18');
       expect(
           _command(editor.root, 'bold').getAttribute('aria-pressed'), 'true');
@@ -813,6 +815,67 @@ void main() {
       expect(
           _command(editor.root, 'bold').getAttribute('aria-pressed'), 'false');
       expect(size.value, '12');
+    });
+
+    test('24 in the ribbon size box renders 24pt (computed 32px)', () {
+      final container = _appendContainer();
+      final editor = TaleweaverEditor.mount(
+        container,
+        options: const TaleweaverEditorOptions(initialText: 'grande normal'),
+      );
+      addTearDown(() {
+        editor.destroy();
+        container.remove();
+      });
+      final size =
+          editor.root.querySelector('select[aria-label="Tamanho da fonte"]')
+              as web.HTMLSelectElement;
+      // Word's point list, with the pt-BR decimal comma on 10,5.
+      final options = [
+        for (var i = 0; i < size.options.length; i++)
+          (size.options.item(i)! as web.HTMLOptionElement),
+      ];
+      expect(options.map((o) => o.value).take(6),
+          ['8', '9', '10', '10.5', '11', '12']);
+      expect(options[3].textContent, '10,5');
+      expect(options.last.value, '72');
+      expect(size.value, '12');
+
+      final blockId = editor.editorState.selection.anchor.blockId;
+      editor.dispatch(SetSelectionAction(Selection(
+        anchor: Position(blockId: blockId, offset: 0),
+        focus: Position(blockId: blockId, offset: 6),
+      )));
+      size.value = '24';
+      size.dispatchEvent(web.Event('change'));
+      final run = getBlock(editor.editorState.state, blockId)!
+          .inlineContent!
+          .items
+          .whereType<TextItem>()
+          .first;
+      expect(run.text, 'grande');
+      expect(run.attrs['fontSize'], 32.0);
+
+      String computedSize(String needle) {
+        final surface =
+            editor.root.querySelector('[data-testid="tw-editor-surface"]')!;
+        final walker = web.document.createTreeWalker(surface, 4);
+        for (var node = walker.nextNode();
+            node != null;
+            node = walker.nextNode()) {
+          if ((node as web.Text).data.contains(needle)) {
+            return web.window
+                .getComputedStyle(node.parentElement!)
+                .getPropertyValue('font-size');
+          }
+        }
+        fail('text "$needle" not found');
+      }
+
+      expect(computedSize('grande'), '32px'); // 24pt
+      // Unformatted text renders at the 12pt default (16px), like print.
+      expect(computedSize('normal'), '16px');
+      expect(size.value, '24');
     });
 
     test('Arquivo ribbon exposes DOCX and Delta integrations', () {
@@ -1157,6 +1220,299 @@ void main() {
       );
     });
   });
+
+  group('TaleweaverEditor primary modifier, focus and dialogs', () {
+    TaleweaverEditor mountEditor(
+            {bool? mac, String text = 'Documento de atalhos.'}) =>
+        _mountShell(TaleweaverEditorOptions(
+            initialText: text, height: '640px', mac: mac));
+
+    test('detects Apple platforms from userAgentData, platform and UA', () {
+      web.Navigator navigator(Map<String, Object?> fields) =>
+          fields.jsify() as web.Navigator;
+      expect(
+          isMacLikePlatform(navigator({
+            'userAgentData': {'platform': 'macOS'},
+            'platform': 'Linux x86_64',
+            'userAgent': 'X11',
+          })),
+          isTrue);
+      expect(
+          isMacLikePlatform(navigator({
+            'userAgentData': {'platform': 'Windows'},
+            'platform': 'MacIntel',
+            'userAgent': 'Macintosh',
+          })),
+          isFalse);
+      expect(
+          isMacLikePlatform(
+              navigator({'platform': 'MacIntel', 'userAgent': 'X11'})),
+          isTrue);
+      expect(
+          isMacLikePlatform(
+              navigator({'platform': 'iPhone', 'userAgent': 'Mobile'})),
+          isTrue);
+      expect(
+          isMacLikePlatform(navigator({
+            'platform': 'Win32',
+            'userAgent': 'Mozilla/5.0 (Windows NT 10.0)',
+          })),
+          isFalse);
+      expect(
+          isMacLikePlatform(navigator({
+            'platform': '',
+            'userAgent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
+          })),
+          isTrue);
+    });
+
+    test('Cmd is the primary modifier on a Mac (document and shell keys)', () {
+      final editor = mountEditor(mac: true);
+      expect(editor.usesMacShortcuts, isTrue);
+      final id = editor.editorState.selection.focus.blockId;
+      void selectWord() => editor.dispatch(SetSelectionAction(Selection(
+            anchor: Position(blockId: id, offset: 0),
+            focus: Position(blockId: id, offset: 9),
+          )));
+
+      selectWord();
+      // Ctrl+B keeps its native macOS meaning: no formatting.
+      expect(_shellKey(editor, 'b', code: 'KeyB', ctrl: true).defaultPrevented,
+          isFalse);
+      expect(_firstRunAttrs(editor)['bold'], isNot(true));
+      _shellKey(editor, 'b', code: 'KeyB', meta: true);
+      expect(_firstRunAttrs(editor)['bold'], isTrue);
+      _shellKey(editor, 'z', code: 'KeyZ', meta: true);
+      expect(_firstRunAttrs(editor)['bold'], isNot(true));
+      _shellKey(editor, 'z', code: 'KeyZ', meta: true, shift: true);
+      expect(_firstRunAttrs(editor)['bold'], isTrue);
+
+      // Cmd+Enter: page break.
+      editor.dispatch(const MoveDocumentBoundaryAction('end'));
+      _shellKey(editor, 'Enter', code: 'Enter', meta: true);
+      expect(
+          iterateLeafBlocksInDocumentOrder(editor.editorState.state)
+              .any((block) => block.attrs['breakBefore'] == 'page'),
+          isTrue);
+
+      // Shell shortcuts: Ctrl+G does nothing, Cmd+G opens "Ir para".
+      _shellKey(editor, 'g', code: 'KeyG', ctrl: true);
+      expect(
+          editor.root.querySelector('[data-testid="tw-goto-dialog"]'), isNull);
+      _shellKey(editor, 'g', code: 'KeyG', meta: true);
+      expect(editor.root.querySelector('[data-testid="tw-goto-dialog"]'),
+          isNotNull);
+    });
+
+    test('Ctrl is the primary modifier elsewhere (Cmd does nothing)', () {
+      final editor = mountEditor(mac: false);
+      expect(editor.usesMacShortcuts, isFalse);
+      final id = editor.editorState.selection.focus.blockId;
+      editor.dispatch(SetSelectionAction(Selection(
+        anchor: Position(blockId: id, offset: 0),
+        focus: Position(blockId: id, offset: 9),
+      )));
+      _shellKey(editor, 'b', code: 'KeyB', meta: true);
+      expect(_firstRunAttrs(editor)['bold'], isNot(true));
+      _shellKey(editor, 'g', code: 'KeyG', meta: true);
+      expect(
+          editor.root.querySelector('[data-testid="tw-goto-dialog"]'), isNull);
+      _shellKey(editor, 'b', code: 'KeyB', ctrl: true);
+      expect(_firstRunAttrs(editor)['bold'], isTrue);
+      _shellKey(editor, 'g', code: 'KeyG', ctrl: true);
+      expect(editor.root.querySelector('[data-testid="tw-goto-dialog"]'),
+          isNotNull);
+    });
+
+    test('"Página X de Y" follows a keyboard caret after a page break',
+        () async {
+      final editor = mountEditor(mac: false);
+      final status = editor.root.querySelector('[data-testid="tw-status-page"]')
+          as web.HTMLElement;
+      editor.focus();
+      editor.dispatch(const MoveDocumentBoundaryAction('end'));
+      _shellKey(editor, 'Enter', code: 'Enter', ctrl: true);
+      editor.dispatch(const InsertTextAction('Na segunda página'));
+      await _until(() => status.textContent == 'Página 2 de 2');
+      expect(status.textContent, 'Página 2 de 2');
+      editor.dispatch(const MoveDocumentBoundaryAction('start'));
+      await _until(() => status.textContent == 'Página 1 de 2');
+      expect(status.textContent, 'Página 1 de 2');
+      editor.dispatch(const MoveDocumentBoundaryAction('end'));
+      await _until(() => status.textContent == 'Página 2 de 2');
+      expect(status.textContent, 'Página 2 de 2');
+    });
+
+    test('replaceDocument re-renders a document with the same revision', () {
+      final editor = mountEditor(text: 'Texto antigo do documento.');
+      // A fresh document at the same revision number as the mounted one
+      // (revisions count per document): the surface must still follow it.
+      final replacement = DigitalEditorController()
+        ..dispatch(const PasteTextAction('Documento novo importado.'));
+      expect(replacement.editor.state.doc.revision,
+          editor.editorState.state.doc.revision);
+      editor.replaceDocument(replacement.editor);
+      final surface =
+          editor.root.querySelector('[data-testid="tw-editor-surface"]')!;
+      expect(surface.textContent, contains('Documento novo importado.'));
+      expect(surface.textContent, isNot(contains('Texto antigo')));
+      expect(
+          editor.root
+              .querySelector('[data-testid="tw-status-words"]')!
+              .textContent,
+          '3 palavras');
+      // Editing continues on the new document.
+      editor.dispatch(const MoveDocumentBoundaryAction('end'));
+      editor.dispatch(const InsertTextAction(' Fim.'));
+      expect(surface.textContent, contains('Documento novo importado. Fim.'));
+    });
+
+    test('ribbon tabs return the focus to the document after a click', () {
+      final editor = mountEditor();
+      final surface =
+          editor.root.querySelector('[data-testid="tw-editor-surface"]')
+              as web.HTMLElement;
+      final home = _button(editor.root, 'tw-ribbon-tab-home');
+      final insert = _button(editor.root, 'tw-ribbon-tab-insert');
+      final layout = _button(editor.root, 'tw-ribbon-tab-layout');
+
+      // A mouse press never moves the focus to a tab.
+      final press = web.PointerEvent(
+          'pointerdown',
+          web.PointerEventInit(
+              button: 0, bubbles: true, cancelable: true, detail: 1));
+      insert.dispatchEvent(press);
+      expect(press.defaultPrevented, isTrue);
+
+      // Focus stranded on a tab (keyboard navigation) + a mouse click: the
+      // document gets it back.
+      insert.focus();
+      insert.dispatchEvent(web.MouseEvent('click',
+          web.MouseEventInit(detail: 1, bubbles: true, cancelable: true)));
+      expect(insert.getAttribute('aria-selected'), 'true');
+      expect(surface.contains(web.document.activeElement), isTrue);
+
+      // A ribbon command clicked while a tab holds the focus, too.
+      layout.focus();
+      _command(editor.root, 'page-break').dispatchEvent(web.MouseEvent('click',
+          web.MouseEventInit(detail: 1, bubbles: true, cancelable: true)));
+      expect(surface.contains(web.document.activeElement), isTrue);
+
+      // Keyboard activation (Enter/Space → click with detail 0) stays in
+      // the ribbon; arrows move between tabs (roving tab index); Esc leaves.
+      home.focus();
+      home.dispatchEvent(web.MouseEvent('click',
+          web.MouseEventInit(detail: 0, bubbles: true, cancelable: true)));
+      expect(home.getAttribute('aria-selected'), 'true');
+      expect(web.document.activeElement, home);
+      expect(home.tabIndex, 0);
+      expect(insert.tabIndex, -1);
+      _keyOn(home, 'ArrowRight');
+      expect(web.document.activeElement, insert);
+      expect(insert.getAttribute('aria-selected'), 'true');
+      expect(insert.tabIndex, 0);
+      _keyOn(insert, 'ArrowLeft');
+      expect(web.document.activeElement, home);
+      _keyOn(home, 'Home');
+      expect(
+          _button(editor.root, 'tw-ribbon-tab-file')
+              .getAttribute('aria-selected'),
+          'true');
+      _keyOn(web.document.activeElement! as web.HTMLElement, 'ArrowLeft');
+      // Wraps to the last visible tab (contextual tabs are hidden).
+      expect(
+          _button(editor.root, 'tw-ribbon-tab-view')
+              .getAttribute('aria-selected'),
+          'true');
+      _keyOn(web.document.activeElement! as web.HTMLElement, 'Escape');
+      expect(surface.contains(web.document.activeElement), isTrue);
+    });
+
+    test('Esc closes a dialog from any control inside it', () {
+      final editor = mountEditor(mac: false);
+      web.HTMLElement? findDialog() =>
+          editor.root.querySelector('[data-testid="tw-find-dialog"]')
+              as web.HTMLElement?;
+
+      _command(editor.root, 'find').click();
+      expect(findDialog(), isNotNull);
+      final next = _button(editor.root, 'tw-find-next')..focus();
+      expect(_keyOn(next, 'Escape').defaultPrevented, isTrue);
+      expect(findDialog(), isNull);
+
+      _command(editor.root, 'find').click();
+      final wholeWord =
+          editor.root.querySelector('[data-testid="tw-find-whole-word"]')
+              as web.HTMLElement;
+      _keyOn(wholeWord, 'Escape');
+      expect(findDialog(), isNull);
+      final surface =
+          editor.root.querySelector('[data-testid="tw-editor-surface"]')
+              as web.HTMLElement;
+      expect(surface.contains(web.document.activeElement), isTrue);
+
+      // Other keys inside the dialog are left alone.
+      _command(editor.root, 'find').click();
+      _keyOn(_button(editor.root, 'tw-find-next'), 'a');
+      expect(findDialog(), isNotNull);
+    });
+  });
+}
+
+TaleweaverEditor _mountShell(TaleweaverEditorOptions options) {
+  final container = _appendContainer();
+  final editor = TaleweaverEditor.mount(container, options: options);
+  addTearDown(() {
+    editor.destroy();
+    container.remove();
+  });
+  return editor;
+}
+
+/// A keydown on the document surface (the shell listens in capture phase on
+/// its root, the document host on the surface).
+web.KeyboardEvent _shellKey(TaleweaverEditor editor, String key,
+    {String code = '',
+    bool ctrl = false,
+    bool meta = false,
+    bool shift = false}) {
+  final surface =
+      editor.root.querySelector('[data-testid="tw-editor-surface"]')!;
+  final event = web.KeyboardEvent(
+    'keydown',
+    web.KeyboardEventInit(
+      key: key,
+      code: code,
+      ctrlKey: ctrl,
+      metaKey: meta,
+      shiftKey: shift,
+      bubbles: true,
+      cancelable: true,
+    ),
+  );
+  surface.dispatchEvent(event);
+  return event;
+}
+
+web.KeyboardEvent _keyOn(web.EventTarget target, String key) {
+  final event = web.KeyboardEvent('keydown',
+      web.KeyboardEventInit(key: key, bubbles: true, cancelable: true));
+  target.dispatchEvent(event);
+  return event;
+}
+
+Map<String, dynamic> _firstRunAttrs(TaleweaverEditor editor) {
+  final block = iterateLeafBlocksInDocumentOrder(editor.editorState.state)
+      .firstWhere((b) => b.inlineContent?.items.isNotEmpty ?? false);
+  return block.inlineContent!.items.first.attrs;
+}
+
+Future<void> _until(bool Function() done,
+    {Duration timeout = const Duration(seconds: 3)}) async {
+  final end = DateTime.now().add(timeout);
+  while (!done() && DateTime.now().isBefore(end)) {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
 }
 
 web.HTMLElement _appendContainer() {

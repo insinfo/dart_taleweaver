@@ -489,9 +489,14 @@ extension _TaleweaverStylesGallery on TaleweaverEditor {
     final font = input('tw-style-font', 'Fonte',
         run['fontFamily'] is String ? run['fontFamily'] as String : '')
       ..placeholder = '(herdada)';
-    final size = input('tw-style-size', 'Tamanho (pt)', num0(run['fontSize']),
-        type: 'number')
-      ..placeholder = '(herdado)';
+    // The field speaks points; the model `fontSize` is px
+    // (font_size_units.dart).
+    final initialSizePt = fontSizeAttrToPt(run['fontSize']);
+    final initialSizeText =
+        initialSizePt == null ? '' : formatFontSizePt(initialSizePt);
+    final size =
+        input('tw-style-size', 'Tamanho (pt)', initialSizeText, type: 'number')
+          ..placeholder = '(herdado)';
     final bold = checkbox('tw-style-bold', run['bold'] == true);
     final italic = checkbox('tw-style-italic', run['italic'] == true);
     final underline = checkbox('tw-style-underline', run['underline'] == true);
@@ -541,7 +546,7 @@ extension _TaleweaverStylesGallery on TaleweaverEditor {
       final s = previewText.style;
       s.setProperty('font-family', font.value.trim());
       final pt = _parseNumber(size.value);
-      s.setProperty('font-size', pt == null ? '' : '${math.min(pt, 32)}px');
+      s.setProperty('font-size', pt == null ? '' : '${math.min(pt, 24)}pt');
       s.setProperty('font-weight', bold.checked ? '700' : '');
       s.setProperty('font-style', italic.checked ? 'italic' : '');
       s.setProperty(
@@ -611,7 +616,10 @@ extension _TaleweaverStylesGallery on TaleweaverEditor {
         size.focus();
         return;
       }
-      put(outRun, 'fontSize', pt);
+      // An untouched field keeps the stored px exactly (no pt round trip).
+      if (size.value.trim() != initialSizeText) {
+        put(outRun, 'fontSize', pt == null ? null : fontSizePtToPx(pt));
+      }
       put(outRun, 'bold', bold.checked ? true : null);
       put(outRun, 'italic', italic.checked ? true : null);
       put(outRun, 'underline', underline.checked ? true : null);

@@ -43,6 +43,7 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
       document: _document,
       initialTab: _activeTab,
       onTabActivated: (id) => _activeTab = id,
+      onReturnFocus: () => _returnFocusFromRibbon(fromBody: true),
       tabs: const [
         WordEditorRibbonTab('file', 'Arquivo'),
         WordEditorRibbonTab('home', 'Página Inicial'),
@@ -111,10 +112,10 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
     final firstFontRow = _element('div', 'tw-editor__ribbon-row')
       ..appendChild(_fontFamilySelect())
       ..appendChild(_fontSizeSelect())
-      ..appendChild(_commandCallback(
-          'font-grow', 'Aumentar fonte', () => _adjustFontSize(1)))
-      ..appendChild(_commandCallback(
-          'font-shrink', 'Diminuir fonte', () => _adjustFontSize(-1)));
+      ..appendChild(_commandCallback('font-grow', 'Aumentar fonte',
+          () => _stepFontSizeOnLadder(grow: true)))
+      ..appendChild(_commandCallback('font-shrink', 'Diminuir fonte',
+          () => _stepFontSizeOnLadder(grow: false)));
     final secondFontRow = _element('div', 'tw-editor__ribbon-row')
       ..appendChild(_command('bold', 'Negrito', const ToggleStyleAction('bold'),
           text: true))
@@ -621,7 +622,7 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
         }).toJS);
     button.addEventListener(
         'click',
-        ((web.Event _) {
+        ((web.Event event) {
           if (_mode == TaleweaverEditorMode.viewer &&
               !{
                 'editor',
@@ -638,6 +639,12 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
           }
           _restoreRibbonSelection();
           callback();
+          // A mouse click on a command after keyboard navigation of the
+          // ribbon: the focus goes back to the document (Word).
+          if (event.isA<web.MouseEvent>() &&
+              (event as web.MouseEvent).detail > 0) {
+            _returnFocusFromRibbon();
+          }
         }).toJS);
     _commands[id] = button;
     return button;
@@ -677,31 +684,21 @@ extension _TaleweaverEditorRibbonPanels on TaleweaverEditor {
     _fontSize = _document.createElement('select') as web.HTMLSelectElement
       ..setAttribute('aria-label', 'Tamanho da fonte')
       ..setAttribute('data-testid', 'tw-command-font-size');
-    for (final size in const [
-      '9',
-      '10',
-      '11',
-      '12',
-      '14',
-      '16',
-      '18',
-      '20',
-      '24',
-      '28',
-      '32'
-    ]) {
+    // Word's size list, in points. Option values use `.` (`10.5`), labels
+    // the pt-BR comma (`10,5`); the model stores px (font_size_units.dart).
+    for (final pt in wordFontSizesPt) {
       _fontSize!.appendChild(_document.createElement('option')
-        ..setAttribute('value', size)
-        ..textContent = size);
+        ..setAttribute('value', formatFontSizePt(pt))
+        ..textContent = formatFontSizePtLabel(pt));
     }
-    _fontSize!.value = '12';
+    _fontSize!.value = formatFontSizePt(defaultFontSizePt);
     _fontSize!.addEventListener(
         'change',
         ((web.Event _) {
-          final size = double.tryParse(_fontSize!.value);
-          if (_mode == TaleweaverEditorMode.editor && size != null) {
+          final pt = parseFontSizePt(_fontSize!.value);
+          if (_mode == TaleweaverEditorMode.editor && pt != null) {
             _restoreRibbonSelection();
-            dispatch(SetFontSizeAction(size));
+            dispatch(SetFontSizeAction(fontSizePtToPx(pt)));
           }
         }).toJS);
     wrapper.appendChild(_fontSize!);

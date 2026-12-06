@@ -52,6 +52,9 @@ extension _TaleweaverEditorShortcuts on TaleweaverEditor {
     // Capture phase: shell shortcuts see the key before the document host,
     // and claim it with preventDefault (the host then skips it).
     _listenInteraction(root, 'keydown', _onShellKeyDown, capture: true);
+    // Bubble phase: after the dialog's own handlers (a field's Esc, a
+    // dialog that reverts a preview on cancel) had their chance.
+    _listenInteraction(root, 'keydown', _onDialogEscape);
     _installContextMenu();
     _offerAutosaveRecovery();
   }
@@ -129,7 +132,7 @@ extension _TaleweaverEditorShortcuts on TaleweaverEditor {
     final key = event as web.KeyboardEvent;
     if (key.defaultPrevented || key.isComposing || key.keyCode == 229) return;
     final interaction = _interaction;
-    final mod = key.ctrlKey || key.metaKey;
+    final mod = _isPrimaryModifier(key);
     final lower = key.key.toLowerCase();
 
     // An open context menu owns navigation keys.
@@ -271,6 +274,28 @@ extension _TaleweaverEditorShortcuts on TaleweaverEditor {
         _moveToAdjacentCell(forward: !key.shiftKey);
       }
       return;
+    }
+  }
+
+  /// Esc closes the open dialog or popup from anywhere inside it (buttons,
+  /// checkboxes, selects...), not only from the fields that handle it
+  /// themselves, and returns the focus to the document.
+  void _onDialogEscape(web.Event event) {
+    if (_destroyed) return;
+    final key = event as web.KeyboardEvent;
+    if (key.key != 'Escape' || key.defaultPrevented || key.isComposing) {
+      return;
+    }
+    final interaction = _interaction;
+    if (_dialog != null && _eventInside(key, _dialog)) {
+      _claim(key);
+      _closeDialog();
+      focus();
+    } else if (interaction.popup != null &&
+        _eventInside(key, interaction.popup)) {
+      _claim(key);
+      _closePopup();
+      focus();
     }
   }
 

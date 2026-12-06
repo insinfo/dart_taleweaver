@@ -158,6 +158,83 @@ class WordPaginationPagePosition {
   });
 }
 
+/// One foot- or endnote the physical-page projection reserves room for.
+///
+/// The note's editable surface lives outside the document surface (see
+/// `word_notes.dart`); the paginator only measures where its call marker
+/// landed, reserves [height] at the foot of that page (endnotes: after the
+/// last block) and reports the reserved box through
+/// [WordPaginationController.onNoteSlots].
+class WordPaginationNote {
+  /// The note body root ID (`footnote-body` in `embedContents`).
+  final String id;
+
+  /// The call marker element in the authoritative document DOM (footnotes).
+  final web.Element? anchor;
+
+  /// The note's rendered height in unzoomed CSS pixels.
+  final double height;
+
+  /// The main-tree section owning the call marker (endnotes collected per
+  /// section).
+  final String? sectionId;
+
+  const WordPaginationNote({
+    required this.id,
+    required this.height,
+    this.anchor,
+    this.sectionId,
+  });
+}
+
+/// The notes of the current document, in document order.
+class WordPaginationNotes {
+  final List<WordPaginationNote> footnotes;
+  final List<WordPaginationNote> endnotes;
+
+  /// Endnotes are collected at the end of each section rather than at the
+  /// end of the document.
+  final bool endnotesPerSection;
+
+  const WordPaginationNotes({
+    this.footnotes = const <WordPaginationNote>[],
+    this.endnotes = const <WordPaginationNote>[],
+    this.endnotesPerSection = false,
+  });
+
+  static const WordPaginationNotes none = WordPaginationNotes();
+}
+
+/// Where a note is drawn: [element] is an inert box of the note's height in
+/// the page projection (above the footer of [pageNumber] for a footnote,
+/// after the document text for an endnote).
+class WordPaginationNoteSlot {
+  final String id;
+  final web.HTMLElement element;
+  final int pageNumber;
+  final bool endnote;
+
+  const WordPaginationNoteSlot({
+    required this.id,
+    required this.element,
+    required this.pageNumber,
+    required this.endnote,
+  });
+}
+
+/// Gap above the stacked footnotes of a page, holding the short separator
+/// rule (print layout `footnoteSeparatorHeight`).
+const double wordNoteSeparatorHeight = 13;
+
+/// Body height a page keeps above its footnote area before further notes
+/// continue on the next page.
+const double _minimumBodyBelowNotes = 48;
+
+/// Bound on consecutive note relayouts for one document revision: placing a
+/// note can push its own call marker to the next page; the assignment is
+/// monotonic, so this only guards a pathological layout.
+const int _maxNoteRelayouts = 8;
+
 /// Generated browser-only pagination state associated with one keyed section
 /// element. It never owns or clones the section's model children.
 class _SectionPager {
@@ -225,7 +302,22 @@ class WordPaginationController {
   final ({int number, String format}) Function(
       EditorState state, int pageNumber)? pageLabelFor;
 
+  /// Foot/endnotes to project (`null` = no note areas).
+  final WordPaginationNotes Function()? notes;
+
+  /// Receives the reserved note boxes after every converged measurement.
+  final void Function(List<WordPaginationNoteSlot> slots)? onNoteSlots;
+
   web.HTMLElement? _decoration;
+  // Footnote page assignment (body id → page of its call marker) and the
+  // resulting per-page stacks (overflow continues on the next page).
+  Map<String, int> _footnotePage = const <String, int>{};
+  Map<int, List<WordPaginationNote>> _footnotesByPage =
+      const <int, List<WordPaginationNote>>{};
+  final Map<int, double> _pageContentHeights = <int, double>{};
+  final List<web.HTMLElement> _endnoteDecorations = <web.HTMLElement>[];
+  int? _noteRelayoutRevision;
+  int _noteRelayouts = 0;
   final List<_SectionPager> _sectionPagers = <_SectionPager>[];
   final List<_ManualPageBreakDecoration> _manualPageBreakDecorations =
       <_ManualPageBreakDecoration>[];
@@ -264,6 +356,8 @@ class WordPaginationController {
     this.onPageCountChanged,
     this.templateForPage,
     this.pageLabelFor,
+    this.notes,
+    this.onNoteSlots,
   }) : _metrics = metrics;
 
   WordPaginationMetrics get metrics => _metrics;
@@ -328,6 +422,13 @@ class WordPaginationController {
   }
 
   bool get enabled => _enabled;
+
+  /// Asks for a fresh measurement after a note's rendered height changed
+  /// (typing in a note never changes the main document's DOM height).
+  void invalidateNotes() {
+    if (_destroyed || !_enabled) return;
+    _schedule();
+  }
 
   /// Updates the scale used to normalize [web.DOMRect] offsets.
   ///
@@ -427,6 +528,7 @@ class WordPaginationController {
       _clearManualPageBreakDecorations();
       _clearSectionPagers();
       _clearSectionBreakDecorations();
+      _clearEndnoteDecorations();
       _restoreRootDisplay();
       surface.removeAttribute('data-tw-pages');
       surface.removeAttribute('data-page-count');
@@ -449,6 +551,7 @@ class WordPaginationController {
     _clearManualPageBreakDecorations();
     _clearSectionPagers();
     _clearSectionBreakDecorations();
+    _clearEndnoteDecorations();
     _restoreRootDisplay();
     surface.removeAttribute('data-tw-pages');
     surface.removeAttribute('data-page-count');
@@ -512,7 +615,8 @@ class WordPaginationController {
     try {
       _prepareSurface();
       if (_sectionPagers.isNotEmpty) {
-        _measureSectionPagers();
+        if (_measureSectionPagers()) return;
+        _settleNotes();
         return;
       }
       if (decoration == null) return;
@@ -572,6 +676,7 @@ class WordPaginationController {
         _schedule();
       } else {
         _setMinimumHeight();
+        _settleNotes();
       }
     } finally {
       _measuring = false;
@@ -630,6 +735,7 @@ class WordPaginationController {
     _decoration = decoration;
     _rebuildSectionBreakDecorations(root);
     _rebuildManualPageBreakDecorations(root);
+    _rebuildEndnoteDecorations(root);
     _setMinimumHeight();
   }
 
@@ -731,6 +837,7 @@ class WordPaginationController {
       ..setAttribute('data-page-count', '$total')
       ..setAttribute('data-tw-section-pages', 'true');
     _rebuildManualPageBreakDecorations(root);
+    _rebuildEndnoteDecorations(root);
     if (previousTotal != total) onPageCountChanged?.call(total);
     return true;
   }
@@ -811,9 +918,11 @@ class WordPaginationController {
       ..removeAttribute('data-tw-section-page-count');
   }
 
-  void _measureSectionPagers() {
+  /// Returns whether the section chains were rebuilt (a new measurement is
+  /// already scheduled).
+  bool _measureSectionPagers() {
     final state = _state;
-    if (state == null || _sectionPagers.isEmpty) return;
+    if (state == null || _sectionPagers.isEmpty) return false;
     for (final pager in _sectionPagers) {
       final manualBreaks = _layoutManualPageBreakDecorations(
         pager.decoration,
@@ -832,7 +941,7 @@ class WordPaginationController {
         final root = renderRoot();
         if (root != null) _rebuildSectionPagers(state, root);
         _schedule();
-        return;
+        return true;
       }
       final lastBreaker = pager.decoration.lastElementChild
           ?.querySelector('[data-tw-page-breaker]');
@@ -868,10 +977,11 @@ class WordPaginationController {
         final root = renderRoot();
         if (root != null) _rebuildSectionPagers(state, root);
         _schedule();
-        return;
+        return true;
       }
       _setSectionMinimumHeight(pager);
     }
+    return false;
   }
 
   void _setSectionMinimumHeight(_SectionPager pager) {
@@ -961,6 +1071,13 @@ class WordPaginationController {
       ..zIndex = '2';
 
     if (localIndex > 0) {
+      _attachFootnoteArea(
+        wrapper,
+        spacer,
+        breaker,
+        pageNumber: pageStart + localIndex - 1,
+        metrics: metrics,
+      );
       breaker.appendChild(_buildProfileFooter(
         state,
         profile,
@@ -1364,6 +1481,13 @@ class WordPaginationController {
       ..zIndex = '2';
 
     if (index > 0) {
+      _attachFootnoteArea(
+        wrapper,
+        spacer,
+        breaker,
+        pageNumber: index,
+        metrics: metrics,
+      );
       breaker.appendChild(_buildFooter(state, index));
       breaker.appendChild(_buildGap());
     }
@@ -1484,6 +1608,360 @@ class WordPaginationController {
     }
 
     clear(root);
+  }
+
+  // ── Foot- and endnotes ────────────────────────────────────────────────
+
+  /// Reserves the footnote area of [pageNumber] at the top of the breaker
+  /// that draws its footer: the spacer above shrinks by the same height, so
+  /// the page's text ends where its notes begin.
+  void _attachFootnoteArea(
+    web.HTMLElement wrapper,
+    web.HTMLElement spacer,
+    web.HTMLElement breaker, {
+    required int pageNumber,
+    required WordPaginationMetrics metrics,
+  }) {
+    _pageContentHeights[pageNumber] = metrics.contentHeight;
+    wrapper.setAttribute('data-tw-footer-page', '$pageNumber');
+    spacer.setAttribute(
+        'data-tw-content-height', metrics.contentHeight.toStringAsFixed(2));
+    final area = document.createElement('div') as web.HTMLElement
+      ..className = 'tw-editor__page-notes'
+      ..setAttribute('data-tw-note-area', '')
+      ..setAttribute('data-page-number', '$pageNumber');
+    area.style
+      ..position = 'relative'
+      ..boxSizing = 'border-box'
+      ..width = '100%'
+      ..paddingLeft = _px(metrics.marginLeft)
+      ..paddingRight = _px(metrics.marginRight);
+    breaker.appendChild(area);
+    _fillFootnoteArea(area, pageNumber);
+    spacer.style.marginTop = _px(math
+        .max(0, metrics.contentHeight - _footnoteAreaHeight(pageNumber))
+        .toDouble());
+  }
+
+  double _footnoteAreaHeight(int pageNumber) {
+    final notes = _footnotesByPage[pageNumber];
+    if (notes == null || notes.isEmpty) return 0;
+    return notes.fold<double>(
+        wordNoteSeparatorHeight, (sum, note) => sum + note.height);
+  }
+
+  void _fillFootnoteArea(web.HTMLElement area, int pageNumber) {
+    while (area.firstChild != null) {
+      area.removeChild(area.firstChild!);
+    }
+    final notes = _footnotesByPage[pageNumber];
+    if (notes == null || notes.isEmpty) {
+      area.style.height = '0';
+      return;
+    }
+    area.style.height = _px(_footnoteAreaHeight(pageNumber));
+    area.appendChild(_noteSeparator());
+    for (final note in notes) {
+      area.appendChild(_noteBox(note, pageNumber: pageNumber, endnote: false));
+    }
+  }
+
+  web.HTMLElement _noteSeparator() {
+    final separator = document.createElement('div') as web.HTMLElement
+      ..className = 'tw-editor__note-separator';
+    separator.style
+      ..position = 'relative'
+      ..height = _px(wordNoteSeparatorHeight)
+      ..boxSizing = 'border-box';
+    final rule = document.createElement('div') as web.HTMLElement;
+    rule.style
+      ..position = 'absolute'
+      ..left = '0'
+      ..top = _px((wordNoteSeparatorHeight / 2).floorToDouble())
+      ..width = '33%'
+      ..borderTop = '1px solid #5f6368';
+    separator.appendChild(rule);
+    return separator;
+  }
+
+  web.HTMLElement _noteBox(
+    WordPaginationNote note, {
+    required int pageNumber,
+    required bool endnote,
+  }) {
+    final box = document.createElement('div') as web.HTMLElement
+      ..className = 'tw-editor__note-slot'
+      ..setAttribute('data-tw-note-box', '')
+      ..setAttribute('data-tw-note-id', note.id)
+      ..setAttribute('data-page-number', '$pageNumber');
+    if (endnote) box.setAttribute('data-tw-endnote', '');
+    box.style
+      ..height = _px(note.height)
+      ..boxSizing = 'border-box';
+    return box;
+  }
+
+  /// Converges the note projection after the page count settled: footnote
+  /// areas follow their call markers, endnotes follow the text. A change
+  /// reflows the text, so it is measured again in a fresh frame; once
+  /// stable, the reserved boxes are reported to the shell.
+  void _settleNotes() {
+    final provider = notes;
+    if (provider == null) return;
+    final revision = _lastRevision;
+    if (revision != _noteRelayoutRevision) {
+      _noteRelayoutRevision = revision;
+      _noteRelayouts = 0;
+    }
+    if (_noteRelayouts < _maxNoteRelayouts) {
+      final current = provider();
+      final footnotesChanged = _layoutFootnotes(current.footnotes);
+      final endnotesChanged = _layoutEndnotes(current);
+      if (footnotesChanged || endnotesChanged) {
+        _noteRelayouts++;
+        _schedule();
+        return;
+      }
+    }
+    _noteRelayouts = 0;
+    _emitNoteSlots();
+  }
+
+  /// Assigns every footnote to the page of its call marker and stacks each
+  /// page's notes (overflow continues on the next page). Returns whether the
+  /// reserved areas changed.
+  bool _layoutFootnotes(List<WordPaginationNote> footnotes) {
+    final lastPage = math.max(1, _pageCount);
+    final assigned = <String, int>{};
+    final claimed = <int, double>{};
+    for (final note in footnotes) {
+      final previous = _footnotePage[note.id];
+      final anchor = note.anchor;
+      int? measured;
+      var anchorBottom = 0.0;
+      if (anchor != null && anchor.isConnected) {
+        final rect = anchor.getBoundingClientRect();
+        if (rect.width > 0 || rect.height > 0) {
+          measured = pagePositionForVisualY(rect.top)?.pageNumber;
+          anchorBottom = rect.bottom;
+        }
+      }
+      var page = measured ?? previous ?? 1;
+      // The marker sits on an earlier page than its note: either text was
+      // removed before it, or the note itself pushed the marker's line down
+      // when it was placed there. Move back only when the note fits below
+      // the marker, otherwise the two would keep pushing each other.
+      if (measured != null &&
+          previous != null &&
+          measured < previous &&
+          !_footnoteFits(note, measured, anchorBottom, claimed)) {
+        page = previous;
+      }
+      assigned[note.id] = page.clamp(1, lastPage).toInt();
+    }
+    _footnotePage = assigned;
+
+    final grouped = <int, List<WordPaginationNote>>{};
+    for (final note in footnotes) {
+      grouped.putIfAbsent(assigned[note.id]!, () => []).add(note);
+    }
+    final layout = <int, List<WordPaginationNote>>{};
+    var carry = <WordPaginationNote>[];
+    for (var page = 1; page <= lastPage; page++) {
+      final queue = [...carry, ...?grouped[page]];
+      carry = <WordPaginationNote>[];
+      if (queue.isEmpty) continue;
+      final limit = (_pageContentHeights[page] ?? metrics.contentHeight) -
+          _minimumBodyBelowNotes;
+      var used = wordNoteSeparatorHeight;
+      final placed = <WordPaginationNote>[];
+      for (final note in queue) {
+        if (carry.isNotEmpty ||
+            (page < lastPage &&
+                placed.isNotEmpty &&
+                used + note.height > limit)) {
+          carry.add(note);
+          continue;
+        }
+        placed.add(note);
+        used += note.height;
+      }
+      layout[page] = placed;
+    }
+    if (_sameFootnoteLayout(layout, _footnotesByPage)) return false;
+    _footnotesByPage = layout;
+    _applyFootnoteAreas();
+    return true;
+  }
+
+  bool _footnoteFits(
+    WordPaginationNote note,
+    int page,
+    double anchorBottom,
+    Map<int, double> claimed,
+  ) {
+    final area =
+        surface.querySelector('[data-tw-note-area][data-page-number="$page"]');
+    if (area == null) return false;
+    final already = claimed[page] ?? 0;
+    final empty = (_footnotesByPage[page]?.isEmpty ?? true) && already == 0;
+    final required = note.height + (empty ? wordNoteSeparatorHeight : 0);
+    final available =
+        _layoutOffset(area.getBoundingClientRect().top - anchorBottom) -
+            already;
+    if (!available.isFinite || available + .5 < required) return false;
+    claimed[page] = already + required;
+    return true;
+  }
+
+  static bool _sameFootnoteLayout(
+    Map<int, List<WordPaginationNote>> a,
+    Map<int, List<WordPaginationNote>> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      final other = b[entry.key];
+      if (other == null || other.length != entry.value.length) return false;
+      for (var i = 0; i < other.length; i++) {
+        final x = entry.value[i];
+        final y = other[i];
+        if (x.id != y.id || (x.height - y.height).abs() > .5) return false;
+      }
+    }
+    return true;
+  }
+
+  void _applyFootnoteAreas() {
+    final wrappers = surface.querySelectorAll('[data-tw-footer-page]');
+    for (var index = 0; index < wrappers.length; index++) {
+      final wrapper = wrappers.item(index);
+      if (wrapper is! web.HTMLElement) continue;
+      final page = int.tryParse(wrapper.getAttribute('data-tw-footer-page')!);
+      final spacer = wrapper.querySelector('[data-tw-content-height]');
+      final area = wrapper.querySelector('[data-tw-note-area]');
+      if (page == null || spacer is! web.HTMLElement) continue;
+      if (area is! web.HTMLElement) continue;
+      final contentHeight = double.tryParse(
+              spacer.getAttribute('data-tw-content-height') ?? '') ??
+          metrics.contentHeight;
+      _fillFootnoteArea(area, page);
+      spacer.style.marginTop = _px(
+          math.max(0, contentHeight - _footnoteAreaHeight(page)).toDouble());
+    }
+  }
+
+  String _endnoteSignature = '';
+
+  static String _endnoteSignatureOf(WordPaginationNotes current) {
+    final out = StringBuffer(current.endnotesPerSection ? 's' : 'd');
+    for (final note in current.endnotes) {
+      out.write('|${note.id}:${note.sectionId}:'
+          '${(note.height * 2).round()}');
+    }
+    return out.toString();
+  }
+
+  bool _layoutEndnotes(WordPaginationNotes current) {
+    if (_endnoteSignatureOf(current) == _endnoteSignature) return false;
+    final root = renderRoot();
+    if (root == null) return false;
+    _rebuildEndnoteDecorations(root, current);
+    return true;
+  }
+
+  /// Appends the inert endnote boxes after the document text (or after each
+  /// section's text). Each box is its own block formatting context, so a box
+  /// that does not fit above a page's footer moves past the page break as a
+  /// whole instead of overlapping it.
+  void _rebuildEndnoteDecorations(web.Element root,
+      [WordPaginationNotes? current]) {
+    _clearEndnoteDecorations();
+    final provider = notes;
+    if (provider == null) return;
+    final value = current ?? provider();
+    _endnoteSignature = _endnoteSignatureOf(value);
+    if (value.endnotes.isEmpty) return;
+    final targets = <web.Element, List<WordPaginationNote>>{};
+    if (_sectionPagers.isNotEmpty) {
+      final last = _sectionPagers.last.section;
+      for (final note in value.endnotes) {
+        web.Element target = last;
+        if (value.endnotesPerSection) {
+          for (final pager in _sectionPagers) {
+            if (pager.profile.sectionId.value == note.sectionId) {
+              target = pager.section;
+              break;
+            }
+          }
+        }
+        targets.putIfAbsent(target, () => []).add(note);
+      }
+    } else {
+      targets[root] = value.endnotes;
+    }
+    for (final entry in targets.entries) {
+      final area = document.createElement('div') as web.HTMLElement
+        ..className = 'tw-editor__endnotes'
+        ..setAttribute('data-tw-endnote-area', '')
+        ..setAttribute('contenteditable', 'false')
+        ..setAttribute('aria-hidden', 'true');
+      area.style
+        ..display = 'block'
+        ..margin = '0'
+        ..padding = '0'
+        ..pointerEvents = 'none'
+        ..userSelect = 'none';
+      var first = true;
+      for (final note in entry.value) {
+        final slot = document.createElement('div') as web.HTMLElement;
+        slot.style
+          ..display = 'flow-root'
+          ..width = '100%';
+        if (first) slot.appendChild(_noteSeparator());
+        first = false;
+        slot.appendChild(_noteBox(note, pageNumber: 0, endnote: true));
+        area.appendChild(slot);
+      }
+      entry.key.appendChild(area);
+      _endnoteDecorations.add(area);
+    }
+  }
+
+  void _clearEndnoteDecorations() {
+    for (final area in _endnoteDecorations) {
+      // A reconcile may have recycled the node as a document element (it
+      // then lost the generated attribute): never remove model content.
+      if (area.hasAttribute('data-tw-endnote-area')) area.remove();
+    }
+    _endnoteDecorations.clear();
+    _endnoteSignature = '';
+  }
+
+  void _emitNoteSlots() {
+    final callback = onNoteSlots;
+    if (callback == null) return;
+    final boxes = surface.querySelectorAll('[data-tw-note-box]');
+    final slots = <WordPaginationNoteSlot>[];
+    for (var index = 0; index < boxes.length; index++) {
+      final box = boxes.item(index);
+      if (box is! web.HTMLElement) continue;
+      final id = box.getAttribute('data-tw-note-id');
+      if (id == null) continue;
+      final endnote = box.hasAttribute('data-tw-endnote');
+      var page = int.tryParse(box.getAttribute('data-page-number') ?? '') ?? 0;
+      if (endnote) {
+        page = pagePositionForVisualY(box.getBoundingClientRect().top)
+                ?.pageNumber ??
+            page;
+      }
+      slots.add(WordPaginationNoteSlot(
+        id: id,
+        element: box,
+        pageNumber: page,
+        endnote: endnote,
+      ));
+    }
+    callback(slots);
   }
 
   void _removeDecoration() {

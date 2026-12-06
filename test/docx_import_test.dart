@@ -7,6 +7,7 @@ import 'package:taleweaver/src/core/state/block_id.dart';
 import 'package:taleweaver/src/core/state/named_styles.dart';
 import 'package:taleweaver/src/core/state/serialize/docx/docx_zip.dart';
 import 'package:taleweaver/src/core/state/serialize/docx_serializer.dart';
+import 'package:taleweaver/src/core/styles/font_size_units.dart';
 import 'package:test/test.dart';
 
 import 'docx_test_support.dart';
@@ -51,7 +52,7 @@ const _styles = '''
 <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
 <w:style w:type="paragraph" w:styleId="Base"><w:name w:val="Base"/><w:basedOn w:val="Normal"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:color w:val="FF0000"/></w:rPr></w:style>
 <w:style w:type="paragraph" w:styleId="Derived"><w:name w:val="Derived"/><w:basedOn w:val="Base"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style>
-<w:style w:type="paragraph" w:styleId="Titulo1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="64"/></w:rPr></w:style>
+<w:style w:type="paragraph" w:styleId="Titulo1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:b/><w:sz w:val="48"/></w:rPr></w:style>
 <w:style w:type="character" w:styleId="Emph"><w:name w:val="Emph"/><w:rPr><w:i/><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/></w:rPr></w:style>
 ''';
 
@@ -426,12 +427,15 @@ void main() {
     });
     final styles = storedNamedStyles(r.state.doc);
     expect(styles['Derived']!.basedOn, 'Base');
-    expect(styles['Derived']!.runAttrs, {'bold': true, 'fontSize': 16.0});
+    // w:sz="32" = 16pt → the model's px (16 × 4/3).
+    expect(styles['Derived']!.runAttrs,
+        {'bold': true, 'fontSize': fontSizePtToPx(16)});
     expect(styles['Base']!.paragraphAttrs, {'textAlign': 'center'});
     expect(styles['Base']!.runAttrs, {'color': '#ff0000'});
     final derived = resolvedNamedStyleAttrs(getNamedStyles(r.state), 'Derived');
     expect(derived.paragraph, {'textAlign': 'center'});
-    expect(derived.run, {'color': '#ff0000', 'bold': true, 'fontSize': 16.0});
+    expect(derived.run,
+        {'color': '#ff0000', 'bold': true, 'fontSize': fontSizePtToPx(16)});
     // The table survives an export / re-import cycle.
     final again = decodeDocx(encodeDocx(r.state),
         allocator: createTestAllocator('styles-again'));

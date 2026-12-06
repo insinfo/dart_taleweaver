@@ -40,6 +40,7 @@ import '../state/serialize/quill_delta_codec.dart';
 import '../state/state.dart';
 import '../state/suggestions.dart';
 import '../state/table_context.dart';
+import '../styles/font_size_units.dart';
 import '../styles/tab_stops.dart';
 import '../url_safety.dart';
 import 'digital_editor_host.dart';
@@ -51,6 +52,7 @@ import 'ui/chrome/word_editor_title_bar.dart';
 import 'ui/ribbon/word_editor_ribbon.dart';
 import 'ui/word_editor_icons.dart';
 import 'word_pagination.dart';
+import 'word_notes.dart';
 // Review / view experience (comments, tracked changes, proofing, panes).
 import '../decorations/builtin_highlights.dart';
 import '../decorations/decorations.dart';
@@ -79,6 +81,7 @@ import '../numbering/multilevel_presets.dart';
 import '../state/named_styles.dart';
 import '../styles/line_height_rule.dart';
 import 'paragraph_shortcuts.dart';
+import 'platform_modifier.dart';
 
 part 'ui/chrome/word_editor_review.dart';
 part 'ui/chrome/word_editor_comments_pane.dart';
@@ -99,6 +102,7 @@ part 'ui/ribbon/word_editor_page_panels.dart';
 part 'ui/chrome/word_editor_paragraph_tools.dart';
 part 'ui/chrome/word_editor_paragraph_dialog.dart';
 part 'ui/ribbon/word_editor_styles_gallery.dart';
+part 'ui/chrome/word_editor_notes.dart';
 
 /// Whether the document is editable or is presented as a reader.
 enum TaleweaverEditorMode { editor, viewer }
@@ -218,6 +222,14 @@ class TaleweaverEditorOptions {
   final EditorState? initialEditorState;
   final String? initialText;
 
+  /// Primary shortcut modifier convention: `true` uses Cmd (`metaKey`) as on
+  /// macOS/iOS, `false` uses Ctrl. Null (the default) detects the platform
+  /// from the browser (`navigator.userAgentData.platform`,
+  /// `navigator.platform`, user agent). Every document and shell shortcut
+  /// (Cmd/Ctrl+Z, B, I, U, Enter, F, H, K, S...) follows it, including when
+  /// an external [controller] is supplied.
+  final bool? mac;
+
   /// CSS custom properties applied only to this editor root. Use this for
   /// branding such as `--tw-accent`, `--tw-canvas` and `--tw-paper`; no
   /// consumer stylesheet needs to know the shell's internal markup.
@@ -289,6 +301,7 @@ class TaleweaverEditorOptions {
     this.controller,
     this.initialEditorState,
     this.initialText,
+    this.mac,
     this.themeVariables = const {},
     this.hostStyles = const {},
     this.onChanged,
@@ -342,7 +355,11 @@ class TaleweaverEditor {
   late final DigitalEditorHost _documentHost;
   late final DigitalEditorController _controller;
   late final PageConfig _effectivePageConfig;
+
+  /// Whether Cmd (true) or Ctrl (false) is the primary shortcut modifier.
+  late final bool _mac;
   late final WordPaginationController _pagination;
+  late final WordNotesController _notes;
   late final TaleweaverEditorAssetLease _assetLease;
   DigitalEditorHost? _headerHost;
   DigitalEditorHost? _footerHost;
@@ -379,6 +396,15 @@ class TaleweaverEditor {
   Selection? _lastRibbonSelection;
   bool _destroyed = false;
   bool _dirty = false;
+
+  /// The shared document the paginator last projected; a different one
+  /// (DOCX/Delta import, "Novo documento", recovered autosave) remounts it.
+  Object? _paginatedDocument;
+
+  /// Deferred "Página X de Y" refresh, run once the paginator has laid out
+  /// the frame (see [_schedulePageStatusSync]).
+  Timer? _pageStatusTimer;
+  int? _pageStatusFrame;
 
   /// Warnings left by the last built-in file import, shown in the status
   /// bar once the replacement document is mounted.
@@ -419,6 +445,16 @@ class TaleweaverEditor {
   DigitalEditorController get controller => _controller;
   EditorState get editorState => _documentHost.editorState;
   bool get isDestroyed => _destroyed;
+
+  /// Whether shortcuts use Cmd (macOS/iOS) rather than Ctrl as the primary
+  /// modifier (see [TaleweaverEditorOptions.mac]).
+  bool get usesMacShortcuts => _mac;
+
+  /// Whether [key] holds the platform's primary modifier: Cmd on a Mac, Ctrl
+  /// elsewhere. Shell shortcuts use it so Ctrl+letter keeps its native macOS
+  /// (Emacs-style) editing meaning there.
+  bool _isPrimaryModifier(web.KeyboardEvent key) =>
+      _mac ? key.metaKey : key.ctrlKey;
   TaleweaverEditorMode get mode => _mode;
   TaleweaverDocumentView get documentView => _documentView;
   double get zoom => _zoom;
@@ -443,6 +479,8 @@ class TaleweaverEditor {
 
   void focus() {
     _assertAlive();
+    // A caret inside a foot/endnote belongs to that note's surface.
+    if (_notes.focusSelection()) return;
     _documentHost.focus();
   }
 
@@ -457,6 +495,7 @@ class TaleweaverEditor {
         mode == TaleweaverEditorMode.viewer || _review.forcesReadOnly);
     _headerHost?.setReadOnly(mode == TaleweaverEditorMode.viewer);
     _footerHost?.setReadOnly(mode == TaleweaverEditorMode.viewer);
+    _notes.setReadOnly(mode == TaleweaverEditorMode.viewer);
     _syncChrome(editorState);
     options.onModeChanged?.call(mode);
   }
@@ -470,6 +509,7 @@ class TaleweaverEditor {
     root.classList.toggle(
         'tw-editor--physical-pages', view == TaleweaverDocumentView.paginated);
     _pagination.setEnabled(view == TaleweaverDocumentView.paginated);
+    _notes.setPaginated(view == TaleweaverDocumentView.paginated);
     _syncSectionPaginationChrome(editorState);
     _scheduleSectionTemplateOverlay(editorState);
     _syncChrome(editorState);
@@ -531,9 +571,17 @@ class TaleweaverEditor {
     _templateOverlayAnimationFrame = null;
     _rulerResizeObserver?.disconnect();
     _rulerResizeObserver = null;
+    _pageStatusTimer?.cancel();
+    _pageStatusTimer = null;
+    final pageStatusFrame = _pageStatusFrame;
+    if (pageStatusFrame != null) {
+      web.window.cancelAnimationFrame(pageStatusFrame);
+    }
+    _pageStatusFrame = null;
     _disposeInteractionTools();
     _review.destroy();
     _pagination.destroy();
+    _notes.destroy();
     _headerHost?.destroy();
     _footerHost?.destroy();
     _documentHost.destroy();
@@ -591,9 +639,12 @@ class TaleweaverEditor {
     root.appendChild(shell);
     host.appendChild(root);
 
+    _mac = options.mac ??
+        isMacLikePlatform((_document.defaultView ?? web.window).navigator);
     _controller = options.controller ??
         DigitalEditorController(
           initial: options.initialEditorState,
+          mac: _mac,
           config: _effectiveEditorConfig(),
         );
     final text = options.initialText;
@@ -608,6 +659,7 @@ class TaleweaverEditor {
         editorConfig: _effectiveEditorConfig(),
         readOnly: _mode == TaleweaverEditorMode.viewer,
         suggestionView: options.suggestionView,
+        mac: _mac,
         surfaceClassName: 'tw-editor__document',
         ariaLabel: 'Conteúdo do documento',
         surfaceAttributes: {
@@ -622,6 +674,7 @@ class TaleweaverEditor {
     );
     _installObjectSelectionHandler();
     _syncTemplateSurfaces(editorState);
+    _notes = _createNotes()..update(editorState);
     _pagination = WordPaginationController(
       surface: _documentHost.surface,
       document: _document,
@@ -638,10 +691,13 @@ class TaleweaverEditor {
       onPageCountChanged: _handlePhysicalPageCount,
       templateForPage: _rootTemplateForPage,
       pageLabelFor: _rootPageLabel,
+      notes: _notes.paginationNotes,
+      onNoteSlots: _notes.placeSlots,
     )..mount(
         editorState,
         enabled: _documentView == TaleweaverDocumentView.paginated,
       );
+    _paginatedDocument = editorState.state.doc;
     _installRulerObservers();
     _installCharacterShortcuts();
     _installParagraphTools();
@@ -883,10 +939,37 @@ class TaleweaverEditor {
   /// Values are presented in centimetres because that is Word's familiar
   /// page-setup UI in pt-BR locales; the model remains points and JSON-safe.
   void _adjustFontSize(int delta) {
-    final attrs = _activeAttrs();
-    final current = attrs['fontSize'];
-    final size = (current is num ? current.toDouble() : 12) + delta;
-    dispatch(SetFontSizeAction(size.clamp(6, 96).toDouble()));
+    // Ctrl+] / Ctrl+[: one point at a time (Word), the model stores px.
+    final pt = (_effectiveFontSizePt() + delta).clamp(1, 1638).toDouble();
+    dispatch(SetFontSizeAction(fontSizePtToPx(pt)));
+  }
+
+  /// Aumentar/Diminuir fonte (ribbon, Ctrl+Shift+> / <): the next size on
+  /// Word's point ladder, written back to the model in px.
+  void _stepFontSizeOnLadder({required bool grow}) {
+    dispatch(SetFontSizeAction(fontSizePtToPx(
+        nextLadderFontSizePt(_effectiveFontSizePt(), grow: grow))));
+  }
+
+  /// The size (points) Word shows for the selection: the run's own
+  /// `fontSize`, else its character style's, else its paragraph style's
+  /// (Título 1 = 24pt), else the 12pt default. The model stores px.
+  double _effectiveFontSizePt([EditorState? state]) {
+    final current = state ?? editorState;
+    final attrs = _activeAttrs(current);
+    final direct = attrs['fontSize'];
+    if (direct != null) return fontSizeAttrToPt(direct) ?? defaultFontSizePt;
+    final styles = getNamedStyles(current.state);
+    final fromCharacter =
+        fontSizeAttrToPt(styledRunAttrs(styles, attrs)['fontSize']);
+    if (fromCharacter != null) return fromCharacter;
+    final block =
+        resolveBlock(current.state, _selectionContextPosition(current).blockId)
+            ?.block;
+    final fromParagraph = block == null
+        ? null
+        : fontSizeAttrToPt(paragraphStyleRunAttrs(styles, block)['fontSize']);
+    return fromParagraph ?? defaultFontSizePt;
   }
 
   /// Requests the browser clipboard command only after the controlled surface
@@ -933,11 +1016,22 @@ class TaleweaverEditor {
     _pagination
         .updateMetrics(_paginationMetrics(_rootPageConfigForState(state)));
     _syncTemplateSurfaces(state);
-    _pagination.update(state);
+    _notes.update(state);
+    if (identical(state.state.doc, _paginatedDocument)) {
+      _pagination.update(state);
+    } else {
+      // A whole-document replacement: revisions are per document, so the
+      // paginator could take the new tree for an unchanged one. Re-project
+      // it from scratch.
+      _paginatedDocument = state.state.doc;
+      _pagination.mount(state,
+          enabled: _documentView == TaleweaverDocumentView.paginated);
+    }
     _syncSectionPaginationChrome(state);
     _scheduleSectionTemplateOverlay(state);
     _syncRulers(state, page);
     _syncChrome(state);
+    _schedulePageStatusSync();
     options.onStateChanged?.call(state);
   }
 
@@ -959,6 +1053,24 @@ class TaleweaverEditor {
     dispatch(SetSelectionAction(selection));
   }
 
+  /// Gives the keyboard focus (and the remembered selection) back to the
+  /// document after a ribbon interaction, as Word does.
+  ///
+  /// Only when the focus is stranded on the ribbon itself (a tab or command
+  /// button) or, with [fromBody], on nothing at all: a dialog, popup, menu,
+  /// the header/footer being edited or any other control that took the focus
+  /// keeps it.
+  void _returnFocusFromRibbon({bool fromBody = false}) {
+    if (_destroyed || _dialog != null) return;
+    final active = _document.activeElement;
+    final markup = _ribbonMarkup;
+    final stranded = active == null || active == _document.body
+        ? fromBody
+        : markup != null &&
+            (markup.tabs.contains(active) || markup.ribbon.contains(active));
+    if (stranded) focus();
+  }
+
   void _handlePhysicalPageCount(int pageCount) {
     if (_destroyed) return;
     _physicalPageCount = pageCount;
@@ -969,6 +1081,30 @@ class TaleweaverEditor {
     _footerHost?.setTemplatePageValues(1, pageCount);
     _scheduleSectionTemplateOverlay(editorState);
     _syncPhysicalPageStatus(editorState);
+    _schedulePageStatusSync();
+  }
+
+  /// Re-reads "Página X de Y" after the paginator's next layout pass.
+  ///
+  /// A document edit rebuilds the page decorations (manual page breaks
+  /// included) and re-measures them a frame later, so the caret position
+  /// read synchronously in [_syncChrome] can still be the pre-layout one
+  /// (e.g. "Página 1" right after Ctrl+Enter). Debounced: one read after the
+  /// last change, past the paginator's own timer + animation frame.
+  void _schedulePageStatusSync() {
+    if (_destroyed) return;
+    _pageStatusTimer?.cancel();
+    final frame = _pageStatusFrame;
+    if (frame != null) web.window.cancelAnimationFrame(frame);
+    _pageStatusFrame = null;
+    _pageStatusTimer = Timer(const Duration(milliseconds: 40), () {
+      _pageStatusTimer = null;
+      if (_destroyed) return;
+      _pageStatusFrame = web.window.requestAnimationFrame(((double _) {
+        _pageStatusFrame = null;
+        if (!_destroyed) _syncPhysicalPageStatus(editorState);
+      }).toJS);
+    });
   }
 
   void _syncChrome(EditorState state) {
@@ -1094,7 +1230,7 @@ class TaleweaverEditor {
     _setPressed('image-align-left', wrap == 'left');
     _setPressed('image-align-right', wrap == 'right');
     _setPressed('image-wrap-inline', wrap == null || wrap == 'break');
-    _syncFontControls(attrs);
+    _syncFontControls(attrs, _effectiveFontSizePt(state));
     _syncCharacterFormatChrome(attrs);
     _review.sync(state);
     _syncParagraphChrome(state);
@@ -1104,20 +1240,20 @@ class TaleweaverEditor {
   /// custom font or size not present in the starter list; Word shows that
   /// actual value, so retain it as a generated option instead of leaving the
   /// select blank or stale from the previous caret location.
-  void _syncFontControls(Map<String, dynamic> attrs) {
+  void _syncFontControls(Map<String, dynamic> attrs, double sizePt) {
     final family = attrs['fontFamily'];
     final familyValue =
         family is String && family.trim().isNotEmpty ? family : 'Calibri';
     _setSelectValue(_fontFamily, familyValue);
 
-    final size = attrs['fontSize'];
-    final sizeValue = size is num && size.isFinite && size > 0
-        ? size.toStringAsFixed(size == size.roundToDouble() ? 0 : 1)
-        : '12';
-    _setSelectValue(_fontSize, sizeValue);
+    // The size box shows points; the model `fontSize` is px (see
+    // font_size_units.dart).
+    _setSelectValue(_fontSize, formatFontSizePt(sizePt),
+        label: formatFontSizePtLabel(sizePt));
   }
 
-  void _setSelectValue(web.HTMLSelectElement? select, String value) {
+  void _setSelectValue(web.HTMLSelectElement? select, String value,
+      {String? label}) {
     if (select == null) return;
     var found = false;
     for (var index = 0; index < select.options.length; index++) {
@@ -1130,7 +1266,7 @@ class TaleweaverEditor {
     if (!found) {
       select.appendChild(_document.createElement('option')
         ..setAttribute('value', value)
-        ..textContent = value);
+        ..textContent = label ?? value);
     }
     select.value = value;
   }
@@ -1420,6 +1556,7 @@ class TaleweaverEditor {
         readOnly: _mode == TaleweaverEditorMode.viewer,
         suggestionView: options.suggestionView,
         templateBodyId: currentId,
+        mac: _mac,
         templatePageNumber: 1,
         templatePageCount: _physicalPageCount,
         surfaceClassName: 'tw-editor__template-surface',

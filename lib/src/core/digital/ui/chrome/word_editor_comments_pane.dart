@@ -347,7 +347,7 @@ class _CommentsPane {
           final key = event as web.KeyboardEvent;
           // Keep editor shortcuts (and the document keymap) out of the box.
           key.stopPropagation();
-          if (key.key == 'Enter' && (key.ctrlKey || key.metaKey)) {
+          if (key.key == 'Enter' && e._isPrimaryModifier(key)) {
             key.preventDefault();
             onSubmit();
           } else if (key.key == 'Escape') {
@@ -558,7 +558,10 @@ String _changeDetail(_ReviewItem item) {
         'italic' => value == true ? 'Itálico' : 'Sem itálico',
         'underline' => value == true ? 'Sublinhado' : 'Sem sublinhado',
         'strikethrough' => value == true ? 'Tachado' : 'Sem tachado',
-        'fontSize' => 'Tamanho: $value pt',
+        'fontSize' => switch (fontSizeAttrToPt(value)) {
+            final pt? => 'Tamanho: ${formatFontSizePtLabel(pt)} pt',
+            _ => 'Tamanho',
+          },
         'fontFamily' => 'Fonte: $value',
         'color' || 'textColor' => 'Cor da fonte',
         'highlight' || 'backgroundColor' => 'Realce',

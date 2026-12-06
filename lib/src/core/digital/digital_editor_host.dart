@@ -45,6 +45,7 @@ import 'formatting_marks_style.dart';
 import 'html_parser.dart';
 import 'map_before_input.dart';
 import 'map_digital_key.dart';
+import 'platform_modifier.dart';
 import 'render_to_dom.dart'
     show createEndAnchor, endAnchorAttr, suggestionIdAttr;
 import 'rich_clipboard.dart';
@@ -141,6 +142,11 @@ class DigitalEditorHost {
   Selection? _lastSelectionNotification;
   late int _lastDocumentRevision;
 
+  /// The shared document last rendered. Revisions count per document, so a
+  /// replacement document (DOCX import, "Novo documento") can carry the same
+  /// revision number as the one it replaces: identity tells them apart.
+  TwDoc? _lastDocument;
+
   DigitalEditorHost._({
     required this.container,
     required this.surface,
@@ -176,7 +182,7 @@ class DigitalEditorHost {
         document ?? config.document ?? container.ownerDocument ?? web.document;
     final ownerWindow =
         config.window ?? ownerDocument.defaultView ?? web.window;
-    final mac = config.mac ?? _isMacPlatform(ownerWindow);
+    final mac = config.mac ?? isMacLikePlatform(ownerWindow.navigator);
     final components = config.componentRegistry ??
         config.editorConfig.componentRegistry ??
         controller?.config.componentRegistry ??
@@ -202,6 +208,7 @@ class DigitalEditorHost {
       attrs: attrs,
       suggestionView: config.suggestionView,
       templateBodyId: config.templateBodyId,
+      embedBodyId: config.embedBodyId,
       templatePageNumber: config.templatePageNumber,
       templatePageCount: config.templatePageCount,
     );
@@ -622,6 +629,7 @@ class DigitalEditorHost {
     );
     _lastSelectionNotification = controller.editor.selection;
     _lastDocumentRevision = controller.editor.state.doc.revision;
+    _lastDocument = controller.editor.state.doc;
     _controllerListener = _onControllerState;
     controller.addListener(_controllerListener);
     _observeRemoteChanges();
@@ -707,8 +715,11 @@ class DigitalEditorHost {
     if (_destroyed) return;
     _observeRemoteChanges();
     final revision = state.state.doc.revision;
-    final documentChanged = revision != _lastDocumentRevision;
+    final documentReplaced = !identical(state.state.doc, _lastDocument);
+    final documentChanged =
+        documentReplaced || revision != _lastDocumentRevision;
     _lastDocumentRevision = revision;
+    _lastDocument = state.state.doc;
     _advanceLayers(state, documentChanged: documentChanged);
     if (documentChanged) {
       // Under an active IME composition the composed block (and any
@@ -1625,11 +1636,6 @@ EditorConfig _editorConfigFor(EditorConfig source,
     htmlParser: source.htmlParser ?? dartHtmlParser,
     extensions: source.extensions,
   );
-}
-
-bool _isMacPlatform(web.Window window) {
-  return RegExp(r'Mac|iPhone|iPad', caseSensitive: false)
-      .hasMatch(window.navigator.userAgent);
 }
 
 String _plainText(web.DataTransfer? transfer) =>

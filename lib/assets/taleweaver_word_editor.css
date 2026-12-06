@@ -1080,7 +1080,9 @@
   caret-color: #161616;
   background: var(--tw-paper);
   font-family: Calibri, "Segoe UI", Arial, sans-serif;
-  font-size: 15px;
+  /* The model's initial font size: 16px = 12pt, the same base the print
+     layout and PDF use (fontSize is px at 96 dpi; font_size_units.dart). */
+  font-size: 12pt;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -2671,4 +2673,99 @@
   flex-wrap: wrap;
   gap: 4px 14px;
   margin-top: 6px;
+}
+
+/* ── Foot- and endnotes (word_notes.dart) ─────────────────────────────── */
+
+.tw-editor__notes {
+  color: #202124;
+  font-family: Calibri, "Segoe UI", Arial, sans-serif;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.tw-editor__notes--empty {
+  display: none;
+}
+
+.tw-editor__notes--paged {
+  position: absolute;
+  z-index: 4;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 0;
+  pointer-events: none;
+}
+
+.tw-editor__notes:not(.tw-editor__notes--paged) {
+  position: relative;
+  padding: 12px var(--tw-margin-right) 24px var(--tw-margin-left);
+  background: var(--tw-paper);
+}
+
+.tw-editor__notes:not(.tw-editor__notes--paged) .tw-editor__notes-list:not(.tw-editor__notes-list--empty) {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid #5f6368;
+  max-width: 100%;
+  border-image: linear-gradient(to right, #5f6368 0 33%, transparent 33%) 1;
+}
+
+.tw-editor__notes-list--empty {
+  display: none;
+}
+
+.tw-editor__note {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  box-sizing: border-box;
+}
+
+.tw-editor__notes--paged .tw-editor__note {
+  position: absolute;
+  pointer-events: auto;
+}
+
+.tw-editor__notes--paged .tw-editor__note[data-tw-note-pending] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.tw-editor__note-number {
+  flex: none;
+  min-width: 1em;
+  font-size: .75em;
+  line-height: 1;
+  vertical-align: super;
+  position: relative;
+  top: -.2em;
+  cursor: pointer;
+  user-select: none;
+}
+
+.tw-editor__note-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tw-editor__note-surface {
+  min-height: 1.35em;
+  outline: none;
+  overflow-wrap: anywhere;
+  caret-color: #161616;
+}
+
+.tw-editor__note-surface [data-block-id] {
+  min-height: 1.35em;
+}
+
+.tw-editor__note-surface p {
+  margin: 0;
+}
+
+.tw-editor__note--active .tw-editor__note-surface,
+.tw-editor__note-surface:focus {
+  background: #f5f9fe;
 }

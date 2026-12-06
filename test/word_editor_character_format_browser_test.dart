@@ -24,7 +24,9 @@ TaleweaverEditor _mount(String text) {
   final container = _appendContainer();
   final editor = TaleweaverEditor.mount(
     container,
-    options: TaleweaverEditorOptions(initialText: text, height: '640px'),
+    // Ctrl-based shortcut events: pin the Ctrl convention on a Mac host too.
+    options:
+        TaleweaverEditorOptions(initialText: text, height: '640px', mac: false),
   );
   addTearDown(() {
     editor.destroy();
@@ -241,12 +243,17 @@ void main() {
       expect(_text(editor), 'CAIXA');
       _key(editor, 'F3', code: 'F3', shift: true);
       expect(_text(editor), 'caixa');
+      // Word steps in points (12pt default → 13pt → 14pt → 12pt); the
+      // model stores px (pt × 4/3).
+      double? pt() => fontSizeAttrToPt(_items(editor).single.attrs['fontSize']);
       _key(editor, ']', code: 'BracketRight', ctrl: true);
-      expect(_items(editor).single.attrs['fontSize'], 13);
+      expect(pt(), 13);
       _key(editor, '>', code: 'Period', ctrl: true, shift: true);
-      expect(_items(editor).single.attrs['fontSize'], 14);
+      expect(pt(), 14);
+      expect(_items(editor).single.attrs['fontSize'], fontSizePtToPx(14));
       _key(editor, '<', code: 'Comma', ctrl: true, shift: true);
-      expect(_items(editor).single.attrs['fontSize'], 12);
+      expect(pt(), 12);
+      expect(_items(editor).single.attrs['fontSize'], 16);
     });
 
     test('Ctrl+Shift+C / Ctrl+Shift+V copy and paste character formatting', () {

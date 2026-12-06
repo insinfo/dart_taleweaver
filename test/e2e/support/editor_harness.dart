@@ -62,14 +62,24 @@ void editorGroup(String description, void Function() body) {
       timeout: const Timeout(Duration(minutes: 10)));
 }
 
+/// Whether the suite emulates a Mac by default (`E2E_PRIMARY_MODIFIER=Meta`).
+final bool _defaultMac = Platform.environment['E2E_PRIMARY_MODIFIER'] == 'Meta';
+
 /// One end-to-end test: a fresh browser context, the editor page opened and
 /// ready, page errors turned into failures and, on failure, a screenshot plus
 /// a Playwright trace (`trace.zip`) in `build/e2e-artifacts/`.
+///
+/// [mac] picks the platform the page reports (`navigator.platform` and
+/// `navigator.userAgentData.platform`), and with it the editor's primary
+/// shortcut modifier: Cmd (`Meta`) on a Mac, Ctrl elsewhere. Null follows
+/// `E2E_PRIMARY_MODIFIER` (default: a non-Mac platform, Ctrl), whatever the
+/// host OS.
 void editorTest(
   String description,
   Future<void> Function(EditorPage editor) body, {
   Object? skip,
   Timeout? timeout,
+  bool? mac,
 }) {
   playwrightTest(
     description,
@@ -93,7 +103,8 @@ void editorTest(
         await t.context.tracing
             .start(title: description, screenshots: true, snapshots: true);
       }
-      final editor = EditorPage._(page, t.context, _server!.baseUrl);
+      final editor =
+          EditorPage._(page, t.context, _server!.baseUrl, mac ?? _defaultMac);
       try {
         await editor.open();
         await body(editor);
@@ -138,26 +149,22 @@ String _slug(String text) => text
 
 /// Page object over the Word editor demo.
 class EditorPage {
-  EditorPage._(this.page, this.context, this.baseUrl);
+  EditorPage._(this.page, this.context, this.baseUrl, this.mac);
 
   final Page page;
   final BrowserContext context;
   final Uri baseUrl;
 
-  /// The modifier the editor's document shortcuts (undo, bold, page break...)
-  /// answer to.
-  ///
-  /// Always `Control`: `TaleweaverEditor` builds its own
-  /// `DigitalEditorController` without `mac:`, so the host's key map is the
-  /// Ctrl convention even on a Mac user agent (Cmd+Z/Cmd+B do nothing there;
-  /// see the skipped test in `editing_e2e_test.dart`). The shell shortcuts
-  /// (Ctrl+F, Ctrl+H, Ctrl+D, Ctrl+End...) accept Ctrl or Cmd.
-  /// `E2E_PRIMARY_MODIFIER=Meta` overrides it.
-  final String primaryModifier =
-      Platform.environment['E2E_PRIMARY_MODIFIER'] ?? 'Control';
+  /// Whether the page reports a Mac platform (see [editorTest]).
+  final bool mac;
 
-  /// Whether the page runs with a Mac user agent.
-  late final bool macUserAgent;
+  /// The modifier every editor shortcut (undo, bold, page break, Ctrl+F,
+  /// Ctrl+End...) answers to: the editor detects the platform, so `Meta`
+  /// (Cmd) on an emulated Mac and `Control` elsewhere.
+  String get primaryModifier => mac ? 'Meta' : 'Control';
+
+  /// Whether the editor page sees a Mac platform (read back from the page).
+  late final bool macPlatform;
 
   Locator testId(String id) => page.getByTestId(id);
 
@@ -167,11 +174,31 @@ class EditorPage {
   Locator get statusBar => testId('tw-status');
 
   Future<void> open() async {
+    // Pin the platform the editor detects before any page script runs, so
+    // the shortcut convention does not depend on the host OS.
+    await page.addInitScript(r'''(mac) => {
+      const platform = mac ? 'MacIntel' : 'Linux x86_64';
+      const hint = mac ? 'macOS' : 'Linux';
+      Object.defineProperty(Navigator.prototype, 'platform', {
+        configurable: true, get: () => platform});
+      const data = navigator.userAgentData;
+      if (data) {
+        const pinned = new Proxy(data, {
+          get: (target, key) => {
+            if (key === 'platform') return hint;
+            const value = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        Object.defineProperty(Navigator.prototype, 'userAgentData', {
+          configurable: true, get: () => pinned});
+      }
+    }''', arg: mac);
     await page.goto(baseUrl.toString(), waitUntil: WaitUntilState.load);
     await expectLocator(surface)
         .toBeVisible(timeout: const Duration(seconds: 30));
-    macUserAgent = await page
-        .evaluate('() => /Mac|iPhone|iPad/i.test(navigator.userAgent)') as bool;
+    macPlatform = await page
+        .evaluate('() => /Mac|iPhone|iPad/i.test(navigator.platform)') as bool;
     await page.evaluate('() => document.fonts.ready.then(() => true)');
   }
 
@@ -304,22 +331,16 @@ class EditorPage {
   Future<String> selectedText() async =>
       await page.evaluate('() => window.getSelection().toString()') as String;
 
-  /// Clicks a ribbon tab (`home`, `insert`, `layout`, `review`, ...).
-  ///
-  /// Clicking a tab button moves the browser focus to it, and the editor does
-  /// not hand it back to the document (see the skipped test in
-  /// `insert_e2e_test.dart`): text typed after a command run from another tab
-  /// would be lost. Unless [keepFocus] is false, the focus goes back to the
-  /// document when it was there before, which is what Word does.
-  Future<void> clickRibbonTab(String id, {bool keepFocus = true}) async {
-    final hadFocus = await _documentHasFocus();
+  /// Clicks a ribbon tab (`home`, `insert`, `layout`, `review`, ...). Like
+  /// Word, the editor keeps the focus (and the caret) in the document.
+  Future<void> clickRibbonTab(String id) async {
     await testId('tw-ribbon-tab-$id').click();
     await expectLocator(testId('tw-ribbon-tab-$id'))
         .toHaveAttribute('aria-selected', 'true');
-    if (keepFocus && hadFocus) await surface.focus();
   }
 
-  Future<bool> _documentHasFocus() async => await page.evaluate('''() => {
+  /// Whether the keyboard focus is in the document body.
+  Future<bool> documentHasFocus() async => await page.evaluate('''() => {
         const s = document.querySelector('[data-testid="tw-editor-surface"]');
         return !!s && s.contains(document.activeElement);
       }''') as bool;

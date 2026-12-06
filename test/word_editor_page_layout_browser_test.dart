@@ -19,7 +19,8 @@ void main() {
     web.document.body!.appendChild(container);
     final editor = TaleweaverEditor.mount(
       container,
-      options: TaleweaverEditorOptions(initialText: initialText),
+      // Ctrl-based shortcut events: pin the Ctrl convention on a Mac host.
+      options: TaleweaverEditorOptions(initialText: initialText, mac: false),
     );
     addTearDown(() {
       if (!editor.isDestroyed) {

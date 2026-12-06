@@ -24,40 +24,11 @@ const List<String> _characterFormatKeys = [
   'letterSpacing',
 ];
 
-/// Word's Ctrl+Shift+< / > size ladder (points).
-const List<double> _fontSizeLadder = [
-  8,
-  9,
-  10,
-  11,
-  12,
-  14,
-  16,
-  18,
-  20,
-  22,
-  24,
-  26,
-  28,
-  36,
-  48,
-  72,
-];
-
-/// The next size on Word's ladder from [size] ([grow] up or down). Past 72
-/// the ladder steps by 10; under 8 by 1 (never below 1).
-double nextLadderFontSize(double size, {required bool grow}) {
-  if (grow) {
-    for (final step in _fontSizeLadder) {
-      if (step > size) return step;
-    }
-    return ((size / 10).floor() + 1) * 10.0;
-  }
-  for (final step in _fontSizeLadder.reversed) {
-    if (step < size) return step;
-  }
-  return size - 1 < 1 ? 1 : size - 1;
-}
+/// The next size on Word's ladder from [size] in **points** ([grow] up or
+/// down); see [nextLadderFontSizePt]. Callers convert the model's px
+/// `fontSize` with [fontSizeAttrToPt] / [fontSizePtToPx].
+double nextLadderFontSize(double size, {required bool grow}) =>
+    nextLadderFontSizePt(size, grow: grow);
 
 /// The Word case-change modes offered by the Aa menu.
 const List<({String mode, String label})> _caseModes = [
@@ -198,7 +169,8 @@ extension _TaleweaverEditorCharacterFormat on TaleweaverEditor {
     final node = target as web.Node;
     return documentSurface.contains(node) ||
         _headerSurface.contains(node) ||
-        _footerSurface.contains(node);
+        _footerSurface.contains(node) ||
+        _notes.layer.contains(node);
   }
 
   void _onCharacterShortcut(web.KeyboardEvent key) {
@@ -208,7 +180,7 @@ extension _TaleweaverEditorCharacterFormat on TaleweaverEditor {
     final run = characterShortcutCommand(
       key: key.key,
       code: key.code,
-      ctrl: key.ctrlKey || key.metaKey,
+      ctrl: _isPrimaryModifier(key),
       shift: key.shiftKey,
       alt: key.altKey,
     );
@@ -241,10 +213,7 @@ extension _TaleweaverEditorCharacterFormat on TaleweaverEditor {
       case 'clear-character':
         dispatch(const ClearFormattingAction());
       case 'grow-font' || 'shrink-font':
-        final current = _activeAttrs()['fontSize'];
-        final size = current is num ? current.toDouble() : 12.0;
-        dispatch(SetFontSizeAction(
-            nextLadderFontSize(size, grow: command == 'grow-font')));
+        _stepFontSizeOnLadder(grow: command == 'grow-font');
       case 'grow-font-1':
         _adjustFontSize(1);
       case 'shrink-font-1':
@@ -345,8 +314,10 @@ extension _TaleweaverEditorCharacterFormat on TaleweaverEditor {
       ('bold-italic', 'Negrito Itálico'),
     ])
       ..value = initialStyle;
-    final currentSize = attrs['fontSize'];
-    final initialSize = currentSize is num ? _formatPoints(currentSize) : '';
+    // The model stores px; the dialog speaks points (Word).
+    final currentSizePt = fontSizeAttrToPt(attrs['fontSize']);
+    final initialSize =
+        currentSizePt == null ? '' : formatFontSizePt(currentSizePt);
     final size = _document.createElement('input') as web.HTMLInputElement
       ..type = 'number'
       ..min = '1'
@@ -448,8 +419,8 @@ extension _TaleweaverEditorCharacterFormat on TaleweaverEditor {
       final style = fontStyle.value;
       s.setProperty('font-weight', style.startsWith('bold') ? 'bold' : '');
       s.setProperty('font-style', style.endsWith('italic') ? 'italic' : '');
-      final pt = double.tryParse(size.value.replaceAll(',', '.'));
-      s.setProperty('font-size', pt == null ? '' : '${pt}px');
+      final pt = parseFontSizePt(size.value);
+      s.setProperty('font-size', pt == null ? '' : '${pt}pt');
       s.setProperty('color', colorAuto.checked ? '' : color.value);
       final lines = [
         if (underline.value == 'single') 'underline',
@@ -568,7 +539,7 @@ extension _TaleweaverEditorCharacterFormat on TaleweaverEditor {
           size.focus();
           return;
         }
-        out['fontSize'] = pt;
+        out['fontSize'] = pt == null ? null : fontSizePtToPx(pt);
       }
       final nextColor = colorAuto.checked ? '' : color.value;
       if (nextColor.toLowerCase() != initialColor.toLowerCase() &&

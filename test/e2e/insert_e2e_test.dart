@@ -99,16 +99,40 @@ void main() {
     editorTest('o foco volta ao documento depois de trocar de aba na faixa',
         (e) async {
       await e.focusEnd();
-      await e.clickRibbonTab('insert', keepFocus: false);
+      await e.clickRibbonTab('insert');
+      expect(await e.documentHasFocus(), isTrue);
       await e.clickCommand('page-break');
       await e.typeText('Depois da quebra');
       await e.expectDocumentText(contains('Depois da quebra'));
-    },
-        skip: 'BUG: clicar numa aba da faixa (ex.: "Inserir") move o foco '
-            'para o botão da aba e o editor não o devolve ao documento; o '
-            'comando seguinte (Quebra de página, Nota de rodapé...) funciona, '
-            'mas o texto digitado depois se perde até o usuário clicar no '
-            'documento.');
+    });
+
+    editorTest('a faixa continua navegável pelo teclado', (e) async {
+      await e.focusEnd();
+      // Tab parada na aba selecionada; setas trocam de aba sem sair da faixa.
+      await e.testId('tw-ribbon-tab-home').focus();
+      await e.press('ArrowRight');
+      await expectLocator(e.testId('tw-ribbon-tab-insert')).toBeFocused();
+      await expectLocator(e.testId('tw-ribbon-tab-insert'))
+          .toHaveAttribute('aria-selected', 'true');
+      await e.press('ArrowLeft');
+      await expectLocator(e.testId('tw-ribbon-tab-home')).toBeFocused();
+      await e.press('End');
+      await expectLocator(e.testId('tw-ribbon-tab-view'))
+          .toHaveAttribute('aria-selected', 'true');
+      // Enter numa aba (ativação pelo teclado) mantém o foco nela.
+      await e.press('Home');
+      await e.press('Enter');
+      await expectLocator(e.testId('tw-ribbon-tab-file')).toBeFocused();
+      // Esc volta ao documento, com o cursor onde estava.
+      await e.press('Escape');
+      expect(await e.documentHasFocus(), isTrue);
+      await e.typeText(' fim');
+      await e.expectDocumentText(endsWith('Dart. fim'));
+      // Um clique numa aba com o foco na faixa também devolve o foco.
+      await e.testId('tw-ribbon-tab-home').focus();
+      await e.clickRibbonTab('insert');
+      expect(await e.documentHasFocus(), isTrue);
+    });
 
     editorTest('nota de rodapé: referência no texto e texto da nota',
         (e) async {
@@ -118,15 +142,45 @@ void main() {
       // The reference mark is inserted after "Taleweaver".
       await expectLocator(e.surface.locator('[data-inline-embed]'))
           .toHaveText('1');
-      // Word moves the caret into the note area at the bottom of the page.
+      // Word moves the caret into the new note at the foot of the page.
+      final note = e.testId('tw-note');
+      await expectLocator(note).toHaveCount(1);
+      await expectLocator(note.getByTestId('tw-note-number')).toHaveText('1');
+      final body = note.getByTestId('tw-note-surface');
+      await expectLocator(body).toBeFocused();
       await e.typeText('Texto da nota');
-      await expectLocator(e.page.getByText('Texto da nota')).toBeVisible();
+      await expectLocator(body).toHaveText('Texto da nota');
       expect(await e.documentText(), isNot(contains('Texto da nota')));
-    },
-        skip: 'FALTA: "Nota de rodapé" só insere a marca de referência; o '
-            'Layout de impressão (visão digital) não mostra nem deixa editar '
-            'a área das notas no pé da página, e o cursor continua no corpo '
-            'do texto (o que se digita em seguida vai para o parágrafo).');
+
+      // The note is drawn at the bottom of page 1: below the text and the
+      // separator rule, above the page footer.
+      await expectLocator(note).toHaveAttribute('data-page-number', '1');
+      final geometry = await e.page.evaluate('''() => {
+        const s = document.querySelector('[data-testid="tw-editor-surface"]');
+        const note = document.querySelector('[data-testid="tw-note"]')
+            .getBoundingClientRect();
+        const ref = s.querySelector('[data-tw-note-ref]')
+            .getBoundingClientRect();
+        const footer = s.querySelector(
+            '.tw-editor__page-footer[data-page-number="1"]')
+            .getBoundingClientRect();
+        const rule = s.querySelector(
+            '[data-tw-note-area][data-page-number="1"] .tw-editor__note-separator');
+        return [note.top - ref.bottom, footer.top - note.bottom,
+            footer.top - note.top, !!rule];
+      }''') as List;
+      expect(geometry[0] as num, greaterThan(0));
+      expect(geometry[1] as num, greaterThanOrEqualTo(-1));
+      expect(geometry[2] as num, lessThan(120));
+      expect(geometry[3], isTrue);
+
+      // Double-clicking the note number goes back to the reference.
+      await note.getByTestId('tw-note-number').dblclick();
+      await expectLocator(e.surface).toBeFocused();
+      await e.typeText('!');
+      await e.expectDocumentText(contains('Taleweaver1!'));
+      await expectLocator(body).toHaveText('Texto da nota');
+    });
 
     editorTest('nota de rodapé insere a marca de referência numerada',
         (e) async {

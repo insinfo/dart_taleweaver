@@ -52,11 +52,20 @@ void main() {
       await e.testId('tw-find-next').click();
       await e.press('Escape');
       await expectLocator(e.testId('tw-find-dialog')).toHaveCount(0);
-    },
-        skip: 'BUG: a caixa "Localizar e substituir" só trata Esc nos campos '
-            'de texto (onKey em word_editor_dialogs.dart); com o foco num '
-            'botão (Próximo, Substituir, Substituir tudo) ou caixa de seleção, '
-            'Esc não a fecha.');
+      // The focus goes back to the document.
+      expect(await e.documentHasFocus(), isTrue);
+
+      // Also from a checkbox, and from "Ir para" (Ctrl+G) buttons.
+      await e.press('Mod+h');
+      await e.testId('tw-find-whole-word').focus();
+      await e.press('Escape');
+      await expectLocator(e.testId('tw-find-dialog')).toHaveCount(0);
+      await e.press('Mod+g');
+      await e.testId('tw-goto-cancel').focus();
+      await e.press('Escape');
+      await expectLocator(e.testId('tw-goto-dialog')).toHaveCount(0);
+      expect(await e.documentHasFocus(), isTrue);
+    });
 
     editorTest('Ctrl+F abre o painel de navegação com títulos e resultados',
         (e) async {

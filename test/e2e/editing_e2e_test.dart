@@ -1,8 +1,6 @@
 @Tags(['e2e'])
 library;
 
-import 'dart:io';
-
 import 'support/editor_harness.dart';
 
 const _initial =
@@ -76,22 +74,56 @@ void main() {
       await e.expectDocumentText(endsWith('Dart. alfa'));
     });
 
-    editorTest('Cmd+Z e Cmd+B no macOS (user agent de Mac)', (e) async {
-      expect(e.macUserAgent, isTrue);
+    editorTest('Cmd é o modificador principal no macOS (plataforma Mac)',
+        (e) async {
+      expect(e.macPlatform, isTrue);
+      expect(e.primaryModifier, 'Meta');
+      // Cmd+End (atalho do shell) leva o cursor ao fim do documento.
       await e.focusEnd();
       await e.typeText(' alfa');
+      await e.expectDocumentText(endsWith('Dart. alfa'));
       await e.page.keyboard.press('Meta+z');
       await e.expectDocumentText(isNot(contains('alfa')));
+      await e.page.keyboard.press('Meta+y');
+      await e.expectDocumentText(endsWith('Dart. alfa'));
+      await e.page.keyboard.press('Meta+z');
+      await e.page.keyboard.press('Meta+Shift+z');
+      await e.expectDocumentText(endsWith('Dart. alfa'));
+
       await e.selectText('Taleweaver');
       await e.page.keyboard.press('Meta+b');
       await expectPoll(() => e.styleOfText('Taleweaver', 'font-weight'), '700');
-    },
-        skip: !Platform.isMacOS
-            ? 'Só faz sentido num host macOS (user agent de Mac).'
-            : 'BUG: TaleweaverEditor cria o DigitalEditorController sem `mac:` '
-                '(word_editor.dart, _mount), e o DigitalEditorHost herda '
-                '`controller.mac == false`; num Mac, Cmd+Z/Cmd+Y/Cmd+B/Cmd+I/'
-                'Cmd+U/Cmd+Enter não fazem nada (só Ctrl funciona).');
+      await e.page.keyboard.press('Meta+i');
+      await expectPoll(
+          () => e.styleOfText('Taleweaver', 'font-style'), 'italic');
+      await e.page.keyboard.press('Meta+u');
+      await expectPoll(
+          () => e.styleOfText('Taleweaver', 'text-decoration-line'),
+          contains('underline'));
+
+      // Cmd+Enter: quebra de página.
+      await e.focusEnd();
+      await e.page.keyboard.press('Meta+Enter');
+      await expectLocator(e.testId('tw-status-page'))
+          .toHaveText(RegExp(r'de 2\b'));
+
+      // Cmd+F (shell): painel de navegação.
+      await e.page.keyboard.press('Meta+f');
+      await expectLocator(e.testId('tw-navigation-pane')).toBeVisible();
+    }, mac: true);
+
+    editorTest('Ctrl+B não formata quando o modificador é Cmd (Mac)',
+        (e) async {
+      await e.selectText('Taleweaver');
+      // Ctrl+letra no macOS mantém o sentido nativo (atalhos estilo Emacs).
+      await e.page.keyboard.press('Control+b');
+      // (Num host macOS, Ctrl+B também move o cursor: refaz a seleção.)
+      await e.selectText('Taleweaver');
+      await e.page.keyboard.press('Meta+i');
+      await expectPoll(
+          () => e.styleOfText('Taleweaver', 'font-style'), 'italic');
+      expect(await e.styleOfText('Taleweaver', 'font-weight'), '400');
+    }, mac: true);
 
     editorTest('colar HTML e texto puro da área de transferência', (e) async {
       await e.focusEnd();
@@ -157,9 +189,13 @@ void main() {
       await e.typeText('Na segunda página');
       await expectLocator(e.testId('tw-status-page'))
           .toHaveText('Página 2 de 2');
-    },
-        skip: 'BUG: depois de Ctrl+Enter e digitação o cursor está na página 2 '
-            'mas a barra de status continua em "Página 1 de 2"; só atualiza '
-            'quando o cursor é posicionado com o mouse.');
+      // Keyboard-only caret moves keep it in sync both ways.
+      await e.press('Mod+Home');
+      await expectLocator(e.testId('tw-status-page'))
+          .toHaveText('Página 1 de 2');
+      await e.press('Mod+End');
+      await expectLocator(e.testId('tw-status-page'))
+          .toHaveText('Página 2 de 2');
+    });
   });
 }

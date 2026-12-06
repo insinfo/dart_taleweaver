@@ -759,6 +759,21 @@ RenderOutput renderTemplateBody(
   );
 }
 
+/// Renders one embed-content body (a foot/endnote `footnote-body` root from
+/// `State.embedContents`) as a standalone tree — the editable note surfaces
+/// of the digital Word shell. Mirrors [renderTemplateBody].
+RenderOutput renderEmbedBody(
+    State state, BlockId bodyRootId, ComponentRegistry registry,
+    {SuggestionView suggestionView = SuggestionView.suggesting,
+    AttrRegistry? attrs}) {
+  final context = _RenderContext(state, suggestionView, null);
+  return RenderOutput(
+    _renderTreeBlock(state, bodyRootId, registry, context, getEmbedContent,
+        attrs ?? attrRegistry),
+    suggestionView: suggestionView,
+  );
+}
+
 RenderNode _renderBlock(State state, dynamic id, ComponentRegistry registry,
     _RenderContext context, AttrRegistry attrs) {
   return _renderTreeBlock(state, id, registry, context, getBlock, attrs);

@@ -49,7 +49,14 @@ Variáveis úteis:
 | `E2E_DART2JS_OPT=-O2` | Muda o nível de otimização do dart2js (padrão `-O1`) |
 | `E2E_MAIN_JS=/caminho/main.dart.js` | Usa um bundle já compilado |
 | `E2E_TRACE=0` | Desliga o trace (mais rápido) |
-| `E2E_PRIMARY_MODIFIER=Meta` | Modificador de `Mod+...` (padrão `Control`) |
+| `E2E_PRIMARY_MODIFIER=Meta` | Emula um Mac em toda a suíte: `Mod+...` vira Cmd (padrão: plataforma não-Mac, `Control`) |
+
+A plataforma vista pelo editor (`navigator.platform` e
+`navigator.userAgentData.platform`) é fixada por um `addInitScript` antes de a
+página carregar, então a convenção de atalhos não depende do SO do host: Ctrl
+por padrão, Cmd com `editorTest(..., mac: true)` ou
+`E2E_PRIMARY_MODIFIER=Meta`. Os atalhos de edição nativos do navegador
+(`lineStart`/`lineEnd`) continuam seguindo o SO real.
 
 Testes marcados `skip` com o prefixo `BUG:`/`FALTA:` documentam defeitos
 reais encontrados pela suíte; remova o `skip` quando o defeito for corrigido.

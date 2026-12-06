@@ -226,7 +226,7 @@ extension _TaleweaverEditorPageLayout on TaleweaverEditor {
         !_footerSurface.contains(node)) {
       return;
     }
-    final ctrl = key.ctrlKey || key.metaKey;
+    final ctrl = _isPrimaryModifier(key);
     EditorAction? action;
     if (ctrl && key.altKey && !key.shiftKey && key.code == 'KeyD') {
       action = const InsertEndnoteAction();

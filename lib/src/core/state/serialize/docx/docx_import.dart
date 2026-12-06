@@ -1626,7 +1626,10 @@ class _DocxImporter {
           }
         case 'sz':
           final size = double.tryParse(child.val ?? '');
-          if (size != null && size > 0) out['fontSize'] = size / 2;
+          if (size != null && size > 0) {
+            // Half-points → the model's px (font_size_units.dart).
+            out['fontSize'] = docxFontSizeFromHalfPoints(size);
+          }
         case 'rFonts':
           final font = child.w('ascii') ??
               child.w('hAnsi') ??
@@ -2028,7 +2031,9 @@ class _DocxImporter {
     }
     styled.remove('lang');
     if (styled['fontFamily'] == docxBaselineFont) styled.remove('fontFamily');
-    if (styled['fontSize'] == docxBaselineFontSize) styled.remove('fontSize');
+    if (styled['fontSize'] == docxBaselineFontSizePx) {
+      styled.remove('fontSize');
+    }
     final level = scope.headingLevel;
     if (level != null) {
       if (styled['bold'] == true) styled.remove('bold');

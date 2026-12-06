@@ -68,6 +68,12 @@ class DigitalEditorHostConfig {
   /// shares its [DigitalEditorController] with the main document host.
   final BlockId? templateBodyId;
 
+  /// Optional foot/endnote body root from `State.embedContents` to render.
+  ///
+  /// Like [templateBodyId], this turns the host into an editable note
+  /// surface sharing its [DigitalEditorController] with the document host.
+  final BlockId? embedBodyId;
+
   /// Concrete field values used while rendering a template surface.
   final int templatePageNumber;
   final int templatePageCount;
@@ -156,6 +162,7 @@ class DigitalEditorHostConfig {
     this.document,
     this.window,
     this.templateBodyId,
+    this.embedBodyId,
     this.templatePageNumber = 1,
     this.templatePageCount = 1,
     bool readOnly = false,

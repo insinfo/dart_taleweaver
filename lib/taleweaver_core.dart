@@ -19,6 +19,7 @@ export 'src/core/perf/perf_trace.dart';
 // Styles
 // ---------------------------------------------------------------------------
 export 'src/core/styles/color.dart';
+export 'src/core/styles/font_size_units.dart';
 export 'src/core/styles/length.dart';
 export 'src/core/styles/tab_stops.dart';
 

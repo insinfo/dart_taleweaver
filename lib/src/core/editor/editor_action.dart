@@ -68,6 +68,9 @@ class SetHighlightAction extends EditorAction {
   const SetHighlightAction(this.color);
 }
 
+/// Sets the run `fontSize` attr. [size] is in the model's unit, CSS **px**
+/// (TS parity); a Word point size is converted first with `fontSizePtToPx`
+/// (`styles/font_size_units.dart`). `null` clears it.
 class SetFontSizeAction extends EditorAction {
   final double? size;
   const SetFontSizeAction(this.size);

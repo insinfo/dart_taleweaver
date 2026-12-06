@@ -72,11 +72,7 @@ void main() {
       await openDocx(e);
       await e
           .expectDocumentText('Relatório importado\nParte em negrito no DOCX.');
-    },
-        skip: 'BUG: depois de Arquivo › Abrir DOCX o modelo é substituído '
-            '(status "Carregado", contagem de palavras do arquivo novo), mas '
-            'a superfície do documento continua mostrando o texto antigo até '
-            'a próxima edição (digitar uma tecla redesenha tudo).');
+    });
 
     editorTest('Exportar PDF baixa um arquivo %PDF', (e) async {
       await e.clickRibbonTab('file');

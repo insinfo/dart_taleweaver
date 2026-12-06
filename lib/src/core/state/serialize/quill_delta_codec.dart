@@ -22,6 +22,7 @@
 /// `{ "ops": [...] }`, which is convenient at an Open command boundary.
 library;
 
+import '../../styles/font_size_units.dart';
 import '../attrs.dart';
 import '../block.dart';
 import '../block_id.dart';
@@ -669,7 +670,17 @@ Never _unsupportedAttr(int opIndex, String attr) =>
     );
 
 dynamic _decodeFontSize(dynamic value, int opIndex) {
+  // Numbers are CSS px, the model's unit (font_size_units.dart). Quill's
+  // style attributor also emits CSS strings (`'24px'`, `'18pt'`).
   if (value is num && value.isFinite && value > 0) return value;
+  if (value is String) {
+    final match =
+        RegExp(r'^\s*([0-9]*\.?[0-9]+)\s*(px|pt)\s*$').firstMatch(value);
+    final amount = match == null ? null : double.tryParse(match.group(1)!);
+    if (amount != null && amount > 0) {
+      return match!.group(2) == 'pt' ? fontSizePtToPx(amount) : amount;
+    }
+  }
   switch (value) {
     case 'small':
       return const {'unit': 'em', 'value': 0.75};

@@ -769,8 +769,9 @@ class _DocxExporter {
     }
     final size = attrs['fontSize'];
     if (size is num && size > 0) {
-      out.write('<w:sz w:val="${(size * 2).round()}"/>'
-          '<w:szCs w:val="${(size * 2).round()}"/>');
+      // The model stores px; w:sz is half-points.
+      final halfPoints = docxHalfPointsFromFontSize(size);
+      out.write('<w:sz w:val="$halfPoints"/><w:szCs w:val="$halfPoints"/>');
     }
     final highlight = attrs['highlight'];
     String? shd;
@@ -1784,7 +1785,7 @@ class _DocxExporter {
             outlineLevel: level - 1));
         continue;
       }
-      final size = (docxHeadingSizes[level]! * 2).round();
+      final size = docxHalfPointsFromFontSize(docxHeadingSizes[level]!);
       headings.write('<w:style w:type="paragraph" w:styleId="Heading$level">'
           '<w:name w:val="heading $level"/><w:basedOn w:val="Normal"/>'
           '<w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/>'
