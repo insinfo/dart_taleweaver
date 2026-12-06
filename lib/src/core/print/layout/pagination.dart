@@ -587,7 +587,9 @@ _PageFit _fitPage(BlockBox block, FlowBreak at, double pageHeight,
             for (var i = start; i < end; i++)
               translateLayoutBox(lines[i], 0, -origin),
           ],
-          ownerBlockId: child.ownerBlockId));
+          ownerBlockId: child.ownerBlockId,
+          relativeOffset: child.relativeOffset,
+          absoluteChildren: start == 0 ? child.absoluteChildren : null));
       if (start == 0) started.add(ci);
       if (end < n) {
         sub = end;
@@ -1030,7 +1032,9 @@ BlockBox _fragmentBlock(BlockBox source, int start, int end, double blockSize,
           for (var i = start; i < end; i++)
             translateLayoutBox(source.children[i], 0, -origin),
         ],
-        ownerBlockId: source.ownerBlockId);
+        ownerBlockId: source.ownerBlockId,
+        relativeOffset: source.relativeOffset,
+        absoluteChildren: start == 0 ? source.absoluteChildren : null);
 
 BlockBox? _makeFootnoteSlot(
     BlockBox owner,
@@ -1804,7 +1808,9 @@ BlockBox _withChildren(BlockBox box, List<LayoutBox> children, double size) =>
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
         children: children,
-        ownerBlockId: box.ownerBlockId);
+        ownerBlockId: box.ownerBlockId,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren);
 
 /// Footnote BODY marker texts by body id under [policy] (TS
 /// `footnoteNumbers` + the list-style suffix: `"1."`, symbols bare);

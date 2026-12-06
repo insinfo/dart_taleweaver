@@ -22,7 +22,10 @@ import '../state/find_matches.dart';
 import '../state/position_mapping.dart';
 import '../state/state.dart';
 import '../state/suggestions.dart';
+import '../styles/writing_mode.dart';
+import 'cursor/cursor_position.dart';
 import 'cursor/hit_test.dart';
+import 'cursor/position_from_pixel.dart';
 import 'decoration_overlay_model.dart';
 import 'layout/layout_driver.dart';
 import 'layout/page_box.dart';
@@ -30,6 +33,8 @@ import 'layout/pdf_outline.dart' as print_outline;
 import 'layout/resolve_goto_destination.dart';
 import 'layout/virtual_layout_tree.dart';
 import 'nav/nav_intent.dart';
+import 'page_slots.dart';
+import 'page_slots.dart' as slots;
 import 'paint_cache.dart';
 
 typedef PrintControllerListener = void Function();
@@ -48,6 +53,8 @@ class PrintEditorController {
   final Set<PrintControllerListener> _listeners = {};
   void Function()? _unsubscribe;
   List<PageBox> _pages = const [];
+  List<PageBox>? _slotsFor;
+  List<PageSlotGeometry> _slots = const [];
 
   PrintEditorController({
     required Editor editor,
@@ -252,7 +259,8 @@ class PrintEditorController {
   /// other embedded) body gets one instance per visited page showing it.
   /// Keys follow TS: `"<id>\u0000<page>"`. The placement is page-local
   /// (`x` / `y` relative to the page box) offset by [slotTop] — the
-  /// container-local top of the page's slot (default `0`).
+  /// container-local top of the page's slot (default `0`; a DOM host that
+  /// stacks the pages per [pageSlots] passes [pageSlotTop]).
   List<PlacedWidget> placeWidgets({
     Iterable<int>? pageIndices,
     double Function(int pageIndex)? slotTop,
@@ -277,18 +285,122 @@ class PrintEditorController {
         final caret = caretRectForPosition(page, w.at);
         if (caret == null) continue;
         if (inMain) placedMain.add(w.id);
+        // `caretRectForPosition` answers in the document strip; a vertical
+        // caret's rect is logical (`x` = physical Y, `y` = physical X).
+        final vertical = page.writingMode != WritingMode.horizontalTb;
+        final left = vertical ? caret.y - page.x : caret.x - page.x;
+        final top = vertical ? caret.x - page.y : caret.y - page.y;
         placed.add(PlacedWidget(
           key: '${w.id}\u0000$pageIndex',
           widget: w,
           placement: WidgetPlacement(
-            left: caret.x - page.x,
-            top: (slotTop?.call(pageIndex) ?? 0) + caret.y - page.y,
+            left: left,
+            top: (slotTop?.call(pageIndex) ?? 0) + top,
             height: caret.height,
           ),
         ));
       }
     }
     return placed;
+  }
+
+  // ── Page placement (TS editor-controller page slots) ────────────────────
+
+  /// On-screen page slots of [pages], stacked top-to-bottom in page order
+  /// (TS `syncPageDom`): one slot per page sized to its physical frame, the
+  /// doc-wide `pageGap` between slots. A vertical document's pages — whose
+  /// frames sit side by side along physical X in the layout tree — stack
+  /// vertically too, exactly like TS; only their slot is the physical
+  /// `pageBlockSize × pageInlineSize` (see `page_slots.dart`).
+  List<PageSlotGeometry> get pageSlots {
+    if (!identical(_slotsFor, _pages)) {
+      _slotsFor = _pages;
+      _slots = pageSlotsOfPages(_pages,
+          pageGap: _layoutDriver.config.pageConfig.pageGap);
+    }
+    return _slots;
+  }
+
+  /// Container-local top of page [pageIndex]'s slot (`0` when out of range)
+  /// — the `pageSlotTop` a DOM host feeds [placeWidgets].
+  double pageSlotTop(int pageIndex) {
+    final slots = pageSlots;
+    return pageIndex >= 0 && pageIndex < slots.length
+        ? slots[pageIndex].top
+        : 0;
+  }
+
+  /// Total container height of the stacked page slots.
+  double get pageSlotsExtent => slots.pageSlotsExtent(pageSlots);
+
+  /// The pages whose slot intersects the container band `[viewTop,
+  /// viewBottom)` — the pages a virtualizing host keeps painted.
+  ({int first, int last})? visiblePageRange(
+          double viewTop, double viewBottom) =>
+      slots.visiblePageRange(pageSlots, viewTop, viewBottom);
+
+  /// Container-local point → page + page-local point (TS mouse handler).
+  PagePoint? pagePointAt(double x, double y) =>
+      slots.pagePointAt(pageSlots, x, y);
+
+  /// Hit-test a container-local point (TS `resolvePositionFromPixel` at the
+  /// page-local point of [pagePointAt]). Works for every writing mode: the
+  /// page-local frame is the page's physical frame.
+  PixelHit? positionAtPoint(double x, double y,
+      {bool objectSelection = false}) {
+    final point = pagePointAt(x, y);
+    if (point == null) return null;
+    return resolvePositionFromPixel(_editor.document, _pages, point.x, point.y,
+        pageIndex: point.pageIndex,
+        shaper: _layoutDriver.config.shaper,
+        objectSelection: objectSelection);
+  }
+
+  /// Container-local physical rect of the caret at [position] (default: the
+  /// selection focus), or `null` when it resolves to no page.
+  ///
+  /// `resolvePixelPosition` answers in the line's LOGICAL frame (TS: in a
+  /// vertical mode `x` is the inline coordinate = physical Y and `y` the
+  /// line's block-start = physical X, `height` its block extent); the rect
+  /// is mapped back to physical so a vertical caret is a horizontal bar.
+  PageVisualRect? caretVisualRect([Position? position]) {
+    if (_pages.isEmpty) return null;
+    final pos = position ?? _editor.selection.focus;
+    final pixel = resolvePixelPosition(
+        _editor.document, pos, PageListSource(_pages),
+        shaper: _layoutDriver.config.shaper,
+        caretPageHint: _editor.caretPageHint);
+    if (pixel == null) return null;
+    final idx = pixel.pageIndex;
+    if (idx < 0 || idx >= _pages.length) return null;
+    final top = pageSlotTop(idx);
+    final vertical = _pages[idx].writingMode != WritingMode.horizontalTb;
+    return vertical
+        ? PageVisualRect(idx, pixel.y, top + pixel.x, pixel.height, 0)
+        : PageVisualRect(idx, pixel.x, top + pixel.y, 0, pixel.height);
+  }
+
+  /// TS `scrollCursorIntoView` / `scrollVisualIntoView`: the new scroll
+  /// position that reveals the caret (see [caretVisualRect]) in a viewport
+  /// of [viewportHeight] scrolled to [scrollTop], or `null` when it is
+  /// already visible (or unresolvable). [containerOffset] is the page
+  /// container's top inside the scroll content.
+  double? scrollTopForCaret({
+    required double scrollTop,
+    required double viewportHeight,
+    double containerOffset = 0,
+    double padding = 64,
+    Position? position,
+  }) {
+    final rect = caretVisualRect(position);
+    if (rect == null) return null;
+    return scrollTopToReveal(
+        targetTop: rect.y,
+        targetHeight: rect.height,
+        scrollTop: scrollTop,
+        viewportHeight: viewportHeight,
+        containerOffset: containerOffset,
+        padding: padding);
   }
 
   // ── Anchors & Position Mapping ───────────────────────────────────────────

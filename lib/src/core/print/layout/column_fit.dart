@@ -61,6 +61,8 @@ LayoutBox _positionAtBlockOffset(LayoutBox box, double y) {
       usedStyle: box.usedStyle,
       children: box.children,
       ownerBlockId: box.ownerBlockId,
+      relativeOffset: box.relativeOffset,
+      absoluteChildren: box.absoluteChildren,
     );
   }
   if (box is LineBox) {
@@ -207,6 +209,8 @@ ComputedStyle? _styleOf(LayoutBox box) {
     usedStyle: box.usedStyle,
     children: List.unmodifiable(headChildren),
     ownerBlockId: box.ownerBlockId,
+    relativeOffset: box.relativeOffset,
+    absoluteChildren: box.absoluteChildren,
   );
   final tail = BlockBox(
     key: '${box.key}-col-tail-$splitAt',
@@ -224,6 +228,7 @@ ComputedStyle? _styleOf(LayoutBox box) {
     usedStyle: box.usedStyle,
     children: List.unmodifiable(tailChildren),
     ownerBlockId: box.ownerBlockId,
+    relativeOffset: box.relativeOffset,
   );
   return (head: head, tail: tail);
 }
@@ -309,6 +314,8 @@ ColumnFitResult fitColumnsOnPage({
               usedStyle: next.usedStyle,
               children: [_positionAtBlockOffset(first, 0)],
               ownerBlockId: next.ownerBlockId,
+              relativeOffset: next.relativeOffset,
+              absoluteChildren: next.absoluteChildren,
             ),
             consumed,
           ));
@@ -331,6 +338,7 @@ ColumnFitResult fitColumnsOnPage({
               usedStyle: next.usedStyle,
               children: List.unmodifiable(tailChildren),
               ownerBlockId: next.ownerBlockId,
+              relativeOffset: next.relativeOffset,
             ),
           );
         } else {

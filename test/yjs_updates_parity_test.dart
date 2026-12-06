@@ -3,6 +3,7 @@ import 'package:taleweaver/src/yjs/doc.dart';
 import 'package:taleweaver/src/yjs/encoding.dart';
 import 'package:taleweaver/src/yjs/id.dart';
 import 'package:taleweaver/src/yjs/ids.dart';
+import 'package:taleweaver/src/yjs/meta.dart';
 import 'package:taleweaver/src/yjs/structs.dart';
 import 'package:taleweaver/src/yjs/types.dart';
 import 'package:taleweaver/src/yjs/update_codec.dart';
@@ -347,10 +348,82 @@ void main() {
     expect(YDecoder(obfuscated).readVarUint(), isNonNegative);
   });
 
-  registerNotPortable({
-    'testIntersectDoc': 'Yjs v14 content-ids API (createContentIdsFromDoc / '
-        'intersectUpdateWithContentIds) is not part of the Dart port',
-    'testIntersectSparseContentIds': 'Yjs v14 content-ids API '
-        '(intersectUpdateWithContentIds) is not part of the Dart port',
+  test('testIntersectDoc', () {
+    final ydoc = YDoc();
+    ydoc.getMap('').set('k', 1);
+    final c1 = createContentIdsFromDoc(ydoc, true);
+    ydoc.getMap('').set('k', 2);
+
+    final v1 = intersectUpdateWithContentIds(encodeStateAsUpdate(ydoc), c1);
+    final y1 = YDoc();
+    applyUpdate(y1, v1);
+    expect(ydoc.getMap('').get('k'), isNotNull);
+    // the intersected update only holds the first write of `k` (the Dart
+    // port keeps deleted content, like a `gc: false` doc)
+    expect(y1.getMap('').get('k'), 1);
+  });
+
+  /// Selecting a sparse mid-stream range of content-ids must not drop the
+  /// selection just because earlier structs of the same client were not
+  /// selected (yjs/yjs#781).
+  test('testIntersectSparseContentIds', () {
+    final src = YDoc();
+    src.transact(() {
+      final m = src.getMap('m');
+      for (var i = 0; i < 10; i++) {
+        m.set('k$i', i); // clocks 0..9, single client
+      }
+    });
+    final update = encodeStateAsUpdate(src);
+    final cids = createContentIdsFromUpdate(update);
+    var client = 0;
+    for (final c in cids.inserts.clients.keys) {
+      client = c;
+    }
+
+    // Select ONLY clocks [5, 7) - a mid-stream range.
+    final sel = createIdSet()..add(client, 5, 2);
+    final chunk =
+        intersectUpdateWithContentIds(update, YContentIds(sel, createIdSet()));
+    // Each map key is a separate length-1 item: clocks [5,7) yield two
+    // structs.
+    final structs = YStructUpdateCodec.decode(chunk)
+        .structs
+        .where((s) => s is! YSkip)
+        .toList();
+    expect(structs.every((s) => s.id.client == client), isTrue);
+    expect([
+      for (final s in structs) [s.id.clock, s.length]
+    ], [
+      [5, 1],
+      [6, 1]
+    ]);
+
+    // A selection split across a gap must round-trip both ranges with a Skip
+    // in between.
+    final sel2 = createIdSet()
+      ..add(client, 1, 2) // clocks 1,2
+      ..add(client, 7, 1); // clock 7
+    final chunk2 =
+        intersectUpdateWithContentIds(update, YContentIds(sel2, createIdSet()));
+    final structs2 = YStructUpdateCodec.decode(chunk2)
+        .structs
+        .where((s) => s is! YSkip)
+        .toList();
+    expect([
+      for (final s in structs2) [s.id.clock, s.length]
+    ], [
+      [1, 1],
+      [2, 1],
+      [7, 1]
+    ]);
+
+    // A full-coverage selection must round-trip byte-identically to the
+    // source update.
+    final selAll = createIdSet();
+    cids.inserts.forEach((r, c) => selAll.add(c, r.clock, r.length));
+    final chunkAll = intersectUpdateWithContentIds(
+        update, YContentIds(selAll, createIdSet()));
+    expect(chunkAll, update);
   });
 }

@@ -200,8 +200,8 @@ OperationResult _runResolve(
   for (var i = ops.length - 1; i >= 0; i--) {
     final op = ops[i];
     if (!op.mark) continue;
-    final removal = deleteParagraphMark(result.state, op.owner,
-        joinParagraphsAtSection: op.joinAtSection, customEquals: customEquals);
+    final removal =
+        deleteParagraphMark(result.state, op.owner, customEquals: customEquals);
     if (!removal.deleted) continue;
     result = OperationResult(
       state: removal.result.state,
@@ -229,15 +229,10 @@ class _BoundaryOp {
   final bool mark;
   final BlockId owner;
   final List<_BoundaryTag> tags;
-
-  /// An accepted DELETION removes ¶owner: at a section end the paragraphs
-  /// join as well (a rejected insertion only undoes the section break).
-  final bool joinAtSection;
   const _BoundaryOp({
     required this.mark,
     required this.owner,
     required this.tags,
-    this.joinAtSection = false,
   });
 }
 
@@ -259,13 +254,12 @@ bool _deletesBoundary(TwDoc doc, SuggestionId id, bool isAccept) {
   return (kind == 'deletion' && isAccept) || (kind == 'insertion' && !isAccept);
 }
 
-/// True iff ¶[b] can be deleted in the current state: a paragraph follows, a
-/// section break follows (the sections merge), or — before an object — [b]
-/// is empty and does not follow an object. False at a flow's last ¶.
+/// True iff ¶[b] can be deleted in the current state: a paragraph follows
+/// (across a section break too: the sections merge), or — before an object —
+/// [b] is empty and does not follow an object. False at a flow's last ¶.
 bool _markDeletableNow(State state, Block b) {
   final after = blockAfter(state, b);
   if (after == null) return false;
-  if (after.sectionBreak != null) return true;
   if (after.block.inlineContent != null) return true;
   final prevId = b.prevSiblingId;
   final prev = prevId == null ? null : resolveBlock(state, prevId)?.block;
@@ -299,14 +293,7 @@ _PlannedBoundary _planBoundaryResolution(State state, _Decide decide) {
       if (decide(t.id) == null) (gone ? dropped : survivors).add(t.id);
     }
     if (decided.isEmpty) continue;
-    ops.add(_BoundaryOp(
-      mark: gone,
-      owner: b.id,
-      tags: decided,
-      joinAtSection: decided.any((t) =>
-          decide(t.id) == true &&
-          readSuggestionRecord(doc, t.id)?.kind == 'deletion'),
-    ));
+    ops.add(_BoundaryOp(mark: gone, owner: b.id, tags: decided));
   }
   return _PlannedBoundary(ops, dropped, survivors);
 }

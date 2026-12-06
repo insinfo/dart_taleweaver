@@ -523,9 +523,10 @@ EditorState _listExit(
 /// same-parent merge (the caller's range delete performs it).
 ///
 /// - a flow's first / final ¶ (a table-cell or body start / end): no-op;
-/// - a doc-root section boundary: the section-end ¶ is deleted in ONE step —
-///   the sections merge and the paragraphs join (as accepting a suggested
-///   section-break deletion); the caret sits at the seam;
+/// - a doc-root section boundary: the section-end ¶ is deleted in ONE step
+///   ([deleteSectionBreak], as accepting a suggested section-break
+///   deletion) — the paragraphs join (the right one survives) and the
+///   content joins the FOLLOWING section; the caret sits at the seam;
 /// - a table / container next to the paragraph: text never merges into it; a
 ///   NON-empty paragraph stays (no-op), an EMPTY one is removed and the caret
 ///   goes to the end of the object before (Backspace) / the start of the
@@ -554,9 +555,8 @@ EditorState? _reduceDirectBoundaryDelete(
   final other = neighbour.block;
 
   if (neighbour.sectionBreak != null) {
-    final left = backward ? other : current;
-    final right = backward ? current : other;
-    return _deleteSectionBreak(editor, span, left, right, now);
+    return _deleteSectionBreak(
+        editor, span, neighbour.sectionBreak!, current, other, backward, now);
   }
 
   if (other.inlineContent != null) return null; // a plain merge
@@ -594,37 +594,41 @@ EditorState? _reduceDirectBoundaryDelete(
   );
 }
 
-/// Delete the section-end ¶ between [left] (the previous section's last
-/// block) and [right] (the next section's first block) for real (Word): the
-/// sections merge and, when both are paragraphs, so do the paragraphs — the
-/// caret goes to the seam; otherwise it stays.
+/// Delete a section break for real (Word; port of the section branches of
+/// `delete-backward.ts` / `delete-forward.ts`): [deleteSectionBreak] removes
+/// the section-end ¶ of section [sectionId] in ONE step — the paragraphs
+/// merge (survivor = the next section's first paragraph) and the content
+/// joins the FOLLOWING section. [current] is the caret's paragraph, [other]
+/// the block across the break. Backspace leaves the caret at
+/// `(current, len(other))`; Delete at the seam in the next paragraph, or at
+/// `(other, 0)` before an object, or where it was when ¶current stayed. A
+/// break invariant I keeps is a no-op.
 EditorState _deleteSectionBreak(
   EditorState editor,
   Selection span,
-  Block left,
-  Block right,
+  BlockId sectionId,
+  Block current,
+  Block other,
+  bool backward,
   int now,
 ) {
   final state = editor.state;
   editor.history.beginCoalescedCapture(
       selectionBefore: span, coalesceKey: 'delete', timestampMs: now);
-  OperationResult result;
-  Position caret = span.focus;
-  if (left.inlineContent != null) {
-    final removal =
-        deleteParagraphMark(state, left.id, joinParagraphsAtSection: true);
-    if (!removal.deleted) return editor;
-    result = removal.result;
-    if (removal.survivorId != null) {
-      caret = Position(blockId: removal.survivorId!, offset: removal.offset);
-    }
-  } else {
-    // An object ends the previous section: only the sections merge.
-    final sectionId = right.parentId;
-    if (sectionId == null) return editor;
-    result = mergeSectionWithPrevious(state, sectionId);
-  }
+  final result = deleteSectionBreak(state, sectionId);
   if (identical(result.state, state)) return editor;
+  int textLength(Block b) =>
+      b.inlineContent == null ? 0 : inlineContentLength(b.inlineContent!);
+  final Position caret;
+  if (backward) {
+    caret = Position(blockId: current.id, offset: textLength(other));
+  } else if (getBlock(result.state, current.id) != null) {
+    caret = span.focus;
+  } else {
+    caret = Position(
+        blockId: other.id,
+        offset: other.inlineContent == null ? 0 : textLength(current));
+  }
   final nextSelection = Selection(anchor: caret, focus: caret);
   editor.history.commit(selectionAfter: nextSelection);
   return EditorState(
@@ -2260,6 +2264,15 @@ EditorState reduceEditor(
     );
   }
   if (action is SectionBreakAction || action is MergeSectionAction) {
+    if (action is SectionBreakAction) {
+      // A caret outside the main tree (a header / footnote body): no-op.
+      final focusBlock = getBlock(editor.state, span.focus.blockId);
+      if (focusBlock == null ||
+          !ancestorChain(editor.state, focusBlock)
+              .any((b) => b.id == editor.state.rootId)) {
+        return editor;
+      }
+    }
     editor.history.beginCoalescedCapture(
         selectionBefore: span, coalesceKey: 'command', timestampMs: now);
     if (action is SectionBreakAction) {
@@ -2293,13 +2306,27 @@ EditorState reduceEditor(
         lastDirtyIds: split.result.dirtyIds,
       );
     }
-    final result = mergeSectionWithPrevious(
+    // Merge the section with the previous one: delete the break that ends
+    // the previous section (the content joins [sectionId], which keeps its
+    // id and attrs).
+    final target = getBlock(
         editor.state, BlockId((action as MergeSectionAction).sectionId));
+    final previousId = target == null ||
+            target.type != 'section' ||
+            target.parentId != editor.state.rootId
+        ? null
+        : target.prevSiblingId;
+    if (previousId == null) return editor;
+    // Read BEFORE the op mutates the shared document: a caret in the
+    // paragraph merged away goes to the seam in its survivor.
+    final rebase = _ResolveRebase(editor.state);
+    final result = deleteSectionBreak(editor.state, previousId);
     if (identical(result.state, editor.state)) return editor;
-    editor.history.commit(selectionAfter: span);
+    final rebased = _rebasedSelection(span, rebase, result.state);
+    editor.history.commit(selectionAfter: rebased);
     return EditorState(
       state: result.state,
-      selection: span,
+      selection: rebased,
       history: editor.history,
       containerWidth: editor.containerWidth,
       lastDirtyIds: result.dirtyIds,

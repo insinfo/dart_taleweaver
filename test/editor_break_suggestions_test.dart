@@ -14,9 +14,10 @@
 // A split follows upstream: the NEW block is the head (ended by the new,
 // keyed ¶) and the original block keeps its id, its own ¶ and the tail (the
 // caret's block). A merge follows upstream too: ¶L goes and the paragraph
-// after it (R) survives with its id, ¶ and keys. Dart model difference: a
-// Dart section break never splits a paragraph, so rejecting a suggested break
-// only merges the sections back.
+// after it (R) survives with its id, ¶ and keys. A section break follows
+// upstream as well: it splits the caret's paragraph (the new head carries the
+// keyed section-end ¶), and rejecting it deletes that ¶ — the paragraphs
+// rejoin and the content goes back into the FOLLOWING section.
 library;
 
 import 'package:test/test.dart';
@@ -526,8 +527,9 @@ void main() {
 
   group('section breaks in suggesting mode', () {
     test(
-        'SECTION_BREAK keys the section-end ¶; accept keeps the break, reject '
-        'merges the sections back (paragraphs stay separate)', () {
+        'SECTION_BREAK keys the section-end ¶ (the split\'s empty head); '
+        'accept keeps the break, reject merges the sections back (the empty '
+        'head goes: paragraphs stay separate)', () {
       EditorState make() {
         var e = _paras(['a', 'b']);
         final ids = _leaves(e.state);
@@ -536,18 +538,22 @@ void main() {
       }
 
       final e = make();
+      // [a, H, b]: the break at (b, 0) splits b; its empty head H carries
+      // the section end.
       final ids = _leaves(e.state);
+      expect(_read(e.state), ['a', '', 'b']);
       expect(_sectionCount(e.state), 2);
-      expect(_keys(e.state, ids[0])?.insertionId, isNotNull);
-      expect(endMarkOf(e.state, ids[0])?.kind, BoundaryMarkKind.sectionInsert);
+      expect(_keys(e.state, ids[0]), isNull);
+      expect(_keys(e.state, ids[1])?.insertionId, isNotNull);
+      expect(endMarkOf(e.state, ids[1])?.kind, BoundaryMarkKind.sectionInsert);
       final rec = getSuggestions(e.state).single;
       expect(rec.kind, 'insertion');
       expect(rec.author, 'alice');
-      expect(e.selection.focus, Position(blockId: ids[1], offset: 0));
+      expect(e.selection.focus, Position(blockId: ids[2], offset: 0));
 
       final accepted = reduceEditor(e, AcceptSuggestionAction(rec.id.value));
       expect(_sectionCount(accepted.state), 2);
-      expect(_keys(accepted.state, ids[0]), isNull);
+      expect(_keys(accepted.state, ids[1]), isNull);
       expect(getSuggestions(accepted.state), isEmpty);
 
       final r = make();

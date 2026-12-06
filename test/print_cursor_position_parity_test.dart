@@ -10,6 +10,7 @@
 import 'dart:math' as math;
 
 import 'package:taleweaver/src/core/footnotes/collect_anchors.dart';
+import 'package:taleweaver/src/core/print/cursor/cursor_dev_mode.dart';
 import 'package:taleweaver/src/core/print/cursor/line_navigation.dart';
 import 'package:taleweaver/src/core/print/layout/virtual_layout_tree.dart';
 import 'package:taleweaver/src/core/state/ops/create_table.dart';
@@ -1491,25 +1492,52 @@ void pagedSuites() {
     });
   });
 
-  const devThrowSkip =
-      'Dart has no development-mode "maps to no page" throw for an unmapped '
-      '(stale) caret; it always takes the PROD degrade path (ported below)';
-
   group(
       'cursor-footnote-page.test.ts: unmapped (stale) caret: dev-throws, prod degrades safely (per-page)',
       () {
+    // TS stubs `NODE_ENV`; Dart flips the `cursorDevMode` switch (default:
+    // the production path).
+    tearDown(() => cursorDevMode = false);
+
     test(
         'DEV: resolvePixelPosition throws when no page resolver maps the block',
-        () {},
-        skip: devThrowSkip);
+        () {
+      final b = fnDoc('note text');
+      cursorDevMode = true;
+      final guarded = _UnmappedSource(b.source);
+      expect(
+          () => px(b.s, guarded, 'fn-body-p', 1),
+          throwsA(isA<StateError>().having(
+              (e) => e.message, 'message', contains('maps to no page'))));
+    });
     test(
         'DEV: moveToLine throws when no page resolver maps the block (stale caret)',
-        () {},
-        skip: devThrowSkip);
+        () {
+      final b = fnDoc('note text');
+      cursorDevMode = true;
+      final guarded = _UnmappedSource(b.source);
+      for (final dir in ['up', 'down']) {
+        expect(
+            () => moveToLine(b.s, pos('fn-body-p', 1), guarded, dir,
+                shaper: mockShaper),
+            throwsA(isA<StateError>().having(
+                (e) => e.message, 'message', contains('maps to no page'))));
+      }
+    });
     test(
         'DEV: moveToLineBoundary throws when no page resolver maps the block (stale caret)',
-        () {},
-        skip: devThrowSkip);
+        () {
+      final b = fnDoc('note text');
+      cursorDevMode = true;
+      final guarded = _UnmappedSource(b.source);
+      for (final boundary in ['start', 'end']) {
+        expect(
+            () =>
+                moveToLineBoundary(b.s, pos('fn-body-p', 1), guarded, boundary),
+            throwsA(isA<StateError>().having(
+                (e) => e.message, 'message', contains('maps to no page'))));
+      }
+    });
 
     test('PROD: resolvePixelPosition returns null (no throw, per-page)', () {
       final b = fnDoc('note text');

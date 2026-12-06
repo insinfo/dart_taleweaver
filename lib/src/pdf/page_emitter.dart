@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import '../core/print/layout/layout_box.dart';
 import '../core/print/layout/page_box.dart';
+import '../core/print/layout/stacking_order.dart';
 import '../core/styles/computed_style.dart';
 import '../core/styles/length.dart';
 import '../core/styles/physical_sides.dart';
@@ -143,6 +144,7 @@ List<LayoutBox>? _childrenOf(LayoutBox box) {
   if (box is TableRowBox) return box.children;
   if (box is TableCellBox) return box.children;
   if (box is LineBox) return box.children;
+  if (box is MultiColumnBox) return box.columns;
   if (box is PageBox) return box.children;
   return null;
 }
@@ -403,8 +405,11 @@ void _walk(
   _McidCounter mcidCounter,
   List<PdfStructRef> structRefs,
 ) {
-  final absX = parentAbsX + box.x;
-  final absY = parentAbsY + box.y;
+  // `position: relative` paint-time offset (TS `paintBox`): geometry is
+  // PRE-offset; the shift moves the box and its descendants.
+  final rel = box.relativeOffset;
+  final absX = parentAbsX + box.x + (rel?.dx ?? 0);
+  final absY = parentAbsY + box.y + (rel?.dy ?? 0);
 
   var childOwnerBlockId = ownerBlockId;
   final ids = deps.structureBlockIds;
@@ -514,20 +519,12 @@ void _walk(
     return;
   }
 
-  if (phase == _EmitPhase.background) {
-    _emitBoxBackgroundGraphics(box, absX, absY, pageHeightPx, builder);
-    _emitBoxBorders(box, absX, absY, pageHeightPx, builder);
-  }
-
-  final children = _childrenOf(box);
-  if (children != null) {
-    for (final child in children) {
-      _walk(
+  void walkChild(LayoutBox child, _EmitPhase childPhase) => _walk(
         child,
         absX,
         absY,
         pageHeightPx,
-        phase,
+        childPhase,
         builder,
         deps,
         usedHandleByKey,
@@ -539,6 +536,44 @@ void _walk(
         mcidCounter,
         structRefs,
       );
+  // A stacking participant paints ATOMICALLY (both phases in one go) at its
+  // §E.2 slot (TS `paintStackingChildAtomic`).
+  void walkAtomic(LayoutBox child) {
+    walkChild(child, _EmitPhase.background);
+    walkChild(child, _EmitPhase.foreground);
+  }
+
+  // §E.2 stacking order (TS `paintContainerChildren`): `null` = the common
+  // document-order path (children, then abs-pos children).
+  final partition =
+      needsStackingReorder(box) ? partitionStackingChildren(box) : null;
+
+  if (phase == _EmitPhase.background) {
+    // Bucket 1 (negative z) sits BELOW this box's own background.
+    for (final child in partition?.negZ ?? const <LayoutBox>[]) {
+      walkAtomic(child);
+    }
+    _emitBoxBackgroundGraphics(box, absX, absY, pageHeightPx, builder);
+    _emitBoxBorders(box, absX, absY, pageHeightPx, builder);
+  }
+
+  if (partition == null) {
+    for (final child in _childrenOf(box) ?? const <LayoutBox>[]) {
+      walkChild(child, phase);
+    }
+    for (final child in box.absoluteChildren ?? const <LayoutBox>[]) {
+      walkChild(child, phase);
+    }
+    return;
+  }
+  for (final child in partition.inFlow) {
+    walkChild(child, phase);
+  }
+  // Buckets 6 then 7, atomically, gated to the foreground phase so each
+  // runs once and composites above the in-flow content.
+  if (phase == _EmitPhase.foreground) {
+    for (final child in [...partition.bucket6, ...partition.posZ]) {
+      walkAtomic(child);
     }
   }
 }

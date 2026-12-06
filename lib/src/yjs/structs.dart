@@ -174,6 +174,10 @@ class YItem extends YStruct {
     this.parentSub,
   });
 
+  /// Yjs `Item.keep`: the item must not be garbage collected (e.g. it is
+  /// referenced by an UndoManager stack item). Propagated to split halves.
+  bool keep = false;
+
   @override
   bool get deleted => isDeleted;
 
@@ -475,7 +479,8 @@ class YStructStore {
           origin: offset > 0 ? YId(id.client, id.clock - 1) : struct.origin,
           rightOrigin: struct.rightOrigin,
           parent: struct.parent,
-          parentSub: struct.parentSub);
+          parentSub: struct.parentSub)
+        ..keep = struct.keep;
     }
     throw StateError('Cannot split ${struct.runtimeType}');
   }
@@ -571,6 +576,57 @@ class YStructStore {
         if (structs[i - 1].id.clock + structs[i - 1].length !=
             structs[i].id.clock) {
           throw StateError('StructStore failed integrity check');
+        }
+      }
+    }
+  }
+
+  /// Splits the struct of [client] that contains [clock] so that a struct
+  /// starts exactly at [clock] (Yjs `getItemCleanStart`).
+  void _splitAt(int client, int clock) {
+    final structs = clients[client];
+    if (structs == null) return;
+    final index = _findIndex(structs, clock);
+    if (index < 0) return;
+    final struct = structs[index];
+    final offset = clock - struct.id.clock;
+    if (offset <= 0 || struct is! YItem) return;
+    structs.replaceRange(index, index + 1, [
+      _sliceStruct(struct, 0, offset),
+      _sliceStruct(struct, offset, struct.length - offset),
+    ]);
+  }
+
+  /// Yjs `gcIdSet` (store part): splits structs at the boundaries of [ids]
+  /// and replaces the content of every deleted, non-[YItem.keep] item inside
+  /// [ids] accepted by [gcFilter] with [YDeletedContent].
+  ///
+  /// Items holding a shared type or a subdocument are not collected (the
+  /// Dart port keeps the type's materialized children separately).
+  void gcIdSet(YIdSet ids, bool Function(YItem item) gcFilter) {
+    for (final entry in ids.clients.entries) {
+      final client = entry.key;
+      for (final range in entry.value) {
+        _splitAt(client, range.clock);
+        _splitAt(client, range.end);
+      }
+      final structs = clients[client];
+      if (structs == null) continue;
+      for (final range in entry.value) {
+        var index = _findIndex(structs, range.clock);
+        if (index < 0) continue;
+        for (; index < structs.length; index++) {
+          final struct = structs[index];
+          if (struct.id.clock >= range.end) break;
+          if (struct is YItem &&
+              struct.deleted &&
+              !struct.keep &&
+              struct.content is! YTypeContent &&
+              struct.content is! YDocContent &&
+              struct.content is! YDeletedContent &&
+              gcFilter(struct)) {
+            struct.content = YDeletedContent(struct.length);
+          }
         }
       }
     }

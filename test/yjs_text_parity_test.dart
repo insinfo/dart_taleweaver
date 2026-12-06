@@ -7,6 +7,10 @@ import 'dart:math' as math;
 
 import 'package:taleweaver/src/yjs/doc.dart';
 import 'package:taleweaver/src/yjs/id.dart';
+import 'package:taleweaver/src/yjs/ids.dart';
+import 'package:taleweaver/src/yjs/meta.dart';
+import 'package:taleweaver/src/yjs/renderer.dart';
+import 'package:taleweaver/src/yjs/structs.dart';
 import 'package:taleweaver/src/yjs/snapshot.dart';
 import 'package:taleweaver/src/yjs/types.dart';
 import 'package:taleweaver/src/yjs/update_codec.dart';
@@ -30,6 +34,8 @@ Map<String, Object?> del(int n) => {'delete': n};
 /// True when every clock of [client] in [from, to) is deleted.
 bool allDeleted(YDoc doc, int client, int from, int to) =>
     doc.store.deleteSet.covers(client, from, to - from);
+
+const largeDocumentSize = 100000;
 
 void main() {
   test('testDeltaBug', () {
@@ -674,18 +680,258 @@ void main() {
     });
   });
 
-  registerNotPortable({
-    'testBestCase': 'micro-benchmark of the internal Y.Item linked list; the '
-        'Dart port has no public Item list',
-    'testAttributedContent':
-        'Yjs v14 AttributionsRenderer/IdMap API is not part of the Dart port',
-    'testAttributedDiffing':
-        'Yjs v14 attribution diffing is not part of the Dart port',
-    'testAttributionsRendererRenderedContent':
-        'Yjs v14 AttributionsRenderer is not part of the Dart port',
-    'testRendererDefaultPerformance':
-        'benchmark of v14 AttributionsRenderer vs default renderer',
-    'testRendererAttributionsPerformance':
-        'benchmark of v14 AttributionsRenderer',
+  test('testBestCase', () {
+    const n = largeDocumentSize;
+    const id = YId(0, 0);
+    final items = List<YItem?>.filled(n, null);
+    final sw = Stopwatch()..start();
+    // Dart [YItem]s are not linked (the type keeps its own item list), so
+    // only the item allocation + `rightOrigin` wiring is measured.
+    YItem? prevItem;
+    for (var i = 0; i < n; i++) {
+      final item = YItem(const YId(0, 0), 1, 'a',
+          rightOrigin: prevItem != null ? id : null, parent: '');
+      items[i] = item;
+      prevItem = item;
+    }
+    print('time to create $n items in the best case: '
+        '${sw.elapsedMilliseconds}ms');
+    sw.reset();
+    final newArray = List<YItem?>.filled(n, null);
+    for (var i = 0; i < n; i++) {
+      newArray[i] = items[i];
+    }
+    print('time to copy $n items to new Array: ${sw.elapsedMilliseconds}ms');
+    expect(newArray.last, same(items.last));
+  });
+
+  YAttributionsRenderer attributionsOf(YTransaction tr) =>
+      YAttributionsRenderer(createContentMap<dynamic>(
+          createIdMapFromIdSet<dynamic>(tr.insertSet, []),
+          createIdMapFromIdSet<dynamic>(tr.deleteSet, [])));
+
+  test('testAttributedContent', () {
+    final ydoc = YDoc(); // the Dart port never garbage-collects (gc: false)
+    final ytext = ydoc.getText('');
+    ytext.insert(0, 'Hello World!');
+    YAbstractRenderer? renderer;
+    ydoc.onAfterTransaction((tr) {
+      renderer = attributionsOf(tr);
+    });
+    // insert / delete / format
+    ytext.applyDelta([
+      {
+        'retain': 4,
+        'attributes': {'italic': true}
+      },
+      {'retain': 2},
+      {'delete': 5},
+      {'insert': 'attributions'},
+    ]);
+    var expectedContent = YDeltaBuilder()
+      ..insert('Hell', {
+        'italic': true
+      }, {
+        'format': {'italic': []}
+      })
+      ..insert('o ')
+      ..insert('World', {}, {'delete': []})
+      ..insert('attributions', {}, {'insert': []})
+      ..insert('!');
+    expect(ytext.toDelta(renderer: renderer), expectedContent.done());
+    // unformat
+    ytext.applyDelta([
+      {
+        'retain': 5,
+        'attributes': {'italic': null}
+      },
+    ]);
+    expectedContent = YDeltaBuilder()
+      ..insert('Hell', null, {
+        'format': {'italic': []}
+      })
+      ..insert('o attributions!');
+    expect(ytext.toDelta(renderer: renderer), expectedContent.done());
+  });
+
+  test('testAttributedDiffing', () {
+    final ydocVersion0 = YDoc(clientId: 0);
+    ydocVersion0.getText('').insert(0, 'Hello World!');
+    final ydoc = YDoc(clientId: 1);
+    applyUpdate(ydoc, encodeStateAsUpdate(ydocVersion0));
+    final ytext = ydoc.getText('');
+    ytext.applyDelta([
+      {
+        'retain': 4,
+        'attributes': {'italic': true}
+      },
+      {'retain': 2},
+      {'delete': 5},
+      {'insert': 'attributions'},
+    ]);
+    // this represents to all insertions of ydoc
+    final insertionSet = createInsertSetFromStructStore(ydoc.store, false);
+    final deleteSet = createDeleteSetFromStructStore(ydoc.store);
+    // exclude the changes from `ydocVersion0`
+    final insertionSetDiff = diffIdSet(insertionSet,
+        createInsertSetFromStructStore(ydocVersion0.store, false));
+    final deleteSetDiff = diffIdSet(
+        deleteSet, createDeleteSetFromStructStore(ydocVersion0.store));
+    // assign attributes to the diff
+    final attributedInsertions = createIdMapFromIdSet<dynamic>(
+        insertionSetDiff, [createContentAttribute<dynamic>('insert', 'Bob')]);
+    final attributedDeletions = createIdMapFromIdSet<dynamic>(
+        deleteSetDiff, [createContentAttribute<dynamic>('delete', 'Bob')]);
+    // an attribution renderer maps these changes to output
+    final renderer = YAttributionsRenderer(
+        createContentMap(attributedInsertions, attributedDeletions));
+    final attributedContent = ytext.toDelta(renderer: renderer);
+    final expectedContent = YDeltaBuilder()
+      ..insert('Hell', {
+        'italic': true
+      }, {
+        'format': {
+          'italic': ['Bob']
+        }
+      })
+      ..insert('o ')
+      ..insert('World', {}, {
+        'delete': ['Bob']
+      })
+      ..insert('attributions', {}, {
+        'insert': ['Bob']
+      })
+      ..insert('!');
+    expect(attributedContent, expectedContent.done());
+    expect(encodeIdMap(attributedInsertions), isNotEmpty);
+  });
+
+  /// The `renderedContent` option decouples "what is visible" from the doc's
+  /// deleted state and from attributions.
+  test('testAttributionsRendererRenderedContent', () {
+    final ydoc = YDoc(clientId: 1);
+    final ytext = ydoc.getText('');
+    ytext.insert(0, 'Hello World!');
+    ytext.delete(5, 6); // ' World' (clock 5..10) -> visible doc is 'Hello!'
+    // sanity: default hides the deletion
+    expect(ytext.toDelta(), (YDeltaBuilder()..insert('Hello!')).done());
+
+    final emptyAttributions = createContentMap<dynamic>();
+    final aliveSet = createInsertSetFromStructStore(ydoc.store, true);
+
+    // restore: deleted content in renderedContent renders normally
+    {
+      final renderedContent = createInsertSetFromStructStore(ydoc.store, false);
+      final renderer = YAttributionsRenderer(emptyAttributions,
+          renderedContent: renderedContent);
+      expect(ytext.toDelta(renderer: renderer),
+          (YDeltaBuilder()..insert('Hello World!')).done());
+    }
+
+    // hide: alive content omitted from renderedContent renders as nothing
+    {
+      final hidden = createIdSet()..add(1, 1, 4); // hide 'ello' (clock 1..4)
+      final renderer = YAttributionsRenderer(emptyAttributions,
+          renderedContent: diffIdSet(aliveSet, hidden));
+      expect(ytext.toDelta(renderer: renderer),
+          (YDeltaBuilder()..insert('H!')).done());
+    }
+
+    // attributions always render, even outside renderedContent
+    {
+      final deletedRange = createIdSet()..add(1, 5, 6); // ' World'
+      final attributions = createContentMap<dynamic>(
+          createIdMap<dynamic>(),
+          createIdMapFromIdSet<dynamic>(deletedRange,
+              [createContentAttribute<dynamic>('delete', 'bob')]));
+      final renderer =
+          YAttributionsRenderer(attributions, renderedContent: aliveSet);
+      final expected = YDeltaBuilder()
+        ..insert('Hello')
+        ..insert(' World', {}, {
+          'delete': ['bob']
+        })
+        ..insert('!');
+      expect(ytext.toDelta(renderer: renderer), expected.done());
+    }
+  });
+
+  YText randomTextWithDeletions(YDoc ydoc, Prng gen, int n) {
+    const maxDeletionLength = 5; // 25% chance of deletion
+    const maxInsertionLength = 5;
+    final ytext = ydoc.getText('');
+    for (var i = 0; i < n; i++) {
+      if (gen.boolean() && gen.boolean() && ytext.length > 0) {
+        final index = gen.int32(0, ytext.length - 1);
+        final len =
+            gen.int32(0, math.min(ytext.length - index, maxDeletionLength));
+        ytext.delete(index, len);
+      } else {
+        final index = gen.int32(0, ytext.length);
+        final content = gen.utf16String(maxInsertionLength);
+        ytext.insert(index, content);
+      }
+    }
+    return ytext;
+  }
+
+  /// Benchmark of the default rendering paths (toString vs toDelta).
+  test('testRendererDefaultPerformance', () {
+    const n = 10000;
+    final ydoc = YDoc();
+    final ytext = randomTextWithDeletions(ydoc, Prng(42), n);
+    print('number of changes: ${n / 1000}k');
+    print('length of text: ${ytext.length}');
+    const m = 100;
+    final sw = Stopwatch()..start();
+    for (var i = 0; i < m; i++) {
+      ytext.toString();
+    }
+    print('original toString perf <executed $m times>: '
+        '${sw.elapsedMilliseconds}ms');
+    sw.reset();
+    for (var i = 0; i < m; i++) {
+      ytext.toDelta();
+    }
+    print('toDelta(renderer) performance <executed $m times>: '
+        '${sw.elapsedMilliseconds}ms');
+  });
+
+  /// Benchmark the generic fast path against an [YAttributionsRenderer]
+  /// with no attributions and `renderedContent` = the full insert set, which
+  /// restores every deletion.
+  test('testRendererAttributionsPerformance', () {
+    const n = 10000;
+    final ydoc = YDoc(); // keeps deleted content (gc: false)
+    final ytext = randomTextWithDeletions(ydoc, Prng(43), n);
+    final insertSet = createInsertSetFromStructStore(ydoc.store, false);
+    final renderer = YAttributionsRenderer(createContentMap<dynamic>(),
+        renderedContent: insertSet);
+    print('number of changes: ${n / 1000}k');
+    print('length of visible text: ${ytext.length}');
+    const m = 10;
+    final sw = Stopwatch()..start();
+    for (var i = 0; i < m; i++) {
+      ytext.toDelta();
+    }
+    print('default renderer (fast path): toDelta() <executed $m times>: '
+        '${sw.elapsedMilliseconds}ms');
+    sw.reset();
+    List<Map<String, dynamic>>? restored;
+    for (var i = 0; i < m; i++) {
+      restored = ytext.toDelta(renderer: renderer);
+    }
+    print('AttributionsRenderer (no attributions, renderedContent = insert '
+        'set): toDelta({ renderer }) <executed $m times>: '
+        '${sw.elapsedMilliseconds}ms');
+    // every deletion is restored: the rendered text holds all inserted
+    // content
+    final renderedLength = restored!
+        .fold<int>(0, (sum, op) => sum + (op['insert'] as String).length);
+    expect(
+        renderedLength,
+        insertSet.coveredLength(
+            ydoc.clientId, 0, ydoc.store.getClock(ydoc.clientId)));
+    expect(renderedLength, greaterThanOrEqualTo(ytext.length));
   });
 }

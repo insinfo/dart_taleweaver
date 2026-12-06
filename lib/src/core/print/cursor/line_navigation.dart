@@ -16,6 +16,7 @@
 /// renders on.
 library;
 
+import 'cursor_dev_mode.dart';
 import '../../cursor/selection.dart';
 import '../../layout/text_shaper.dart';
 import '../../state/block_compare.dart' show selectionContextOf;
@@ -135,7 +136,11 @@ LineMoveResult? _moveToLineVirtual(
             () => resolveFootnoteBlockPage(state, plan, position),
             () => resolveNestedMainTreeBlockPage(state, plan, position),
           ]);
-    if (page < 0) return null;
+    if (page < 0) {
+      // Stale-caret programmer error: dev-throw; prod no-op (TS).
+      devThrowUnmappedCaret('moveToLineVirtual', position.blockId.value);
+      return null;
+    }
     return _moveToLineOnPage(
         state, position, plan, direction, targetX, page, caretAffinity, shaper);
   }
@@ -361,7 +366,11 @@ LineMoveResult? moveToLineBoundary(
             () => resolveNestedMainTreeBlockPage(state, plan, position),
           ]);
         }
-        if (p < 0) return _stay(position);
+        if (p < 0) {
+          // Stale-caret programmer error: dev-throw; prod Home/End no-op.
+          devThrowUnmappedCaret('moveToLineBoundary', position.blockId.value);
+          return _stay(position);
+        }
       }
       final pageLines = getLineIndex(source.getPage(p)).all;
       final idx = pickSoftWrapLine(pageLines, position, caretAffinity);

@@ -6,6 +6,9 @@ import 'dart:math' as math;
 
 import 'package:taleweaver/src/yjs/doc.dart';
 import 'package:taleweaver/src/yjs/events.dart';
+import 'package:taleweaver/src/yjs/ids.dart';
+import 'package:taleweaver/src/yjs/meta.dart';
+import 'package:taleweaver/src/yjs/renderer.dart';
 import 'package:taleweaver/src/yjs/types.dart';
 import 'package:taleweaver/src/yjs/update_codec.dart';
 import 'package:test/test.dart';
@@ -378,10 +381,31 @@ void main() {
     }
   });
 
+  test('testAttributedContent', () {
+    final ydoc = YDoc(); // the Dart port never garbage-collects (gc: false)
+    final yarray = ydoc.getArray('');
+    yarray.insert(0, [1, 2]);
+    YAbstractRenderer? renderer;
+    ydoc.onAfterTransaction((tr) {
+      renderer = YAttributionsRenderer(createContentMap<dynamic>(
+          createIdMapFromIdSet<dynamic>(tr.insertSet, []),
+          createIdMapFromIdSet<dynamic>(tr.deleteSet, [])));
+    });
+    // insert / delete
+    ydoc.transact(() {
+      yarray.delete(0, 1);
+      yarray.insert(1, [42]);
+    });
+    final expectedContent = YDeltaBuilder()
+      ..insert([1], null, {'delete': []})
+      ..insert([2])
+      ..insert([42], null, {'insert': []});
+    final attributedContent = yarray.toDelta(renderer: renderer);
+    expect(attributedContent, expectedContent.done());
+  });
+
   registerNotPortable({
     'testFailsObjectManipulationInDevMode':
         'JS dev-mode Object.freeze of inserted values has no Dart equivalent',
-    'testAttributedContent':
-        'Yjs v14 AttributionsRenderer/IdMap API is not part of the Dart port',
   });
 }

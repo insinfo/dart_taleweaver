@@ -347,16 +347,30 @@ void main() {
       );
 
       final s = res.result.state;
-      final p1After = getBlock(s, p1)!;
+      // TS split convention: the break splits p2 at 0 — the new empty head H
+      // carries the section end (and the key); p2 keeps its id and text in
+      // the following section.
+      final sections = [
+        for (var c = getBlock(s, s.rootId)!.firstChildId;
+            c != null;
+            c = getBlock(s, c)!.nextSiblingId)
+          c,
+      ];
+      expect(sections, hasLength(2));
+      final head = getBlock(s, sections[0])!.lastChildId!;
+      expect(getBlock(s, sections[0])!.firstChildId, p1);
+      expect(getBlock(s, head)!.inlineContent!.items, isEmpty);
+      expect(getBlock(s, p1)!.breakSuggestion, isNull);
       expect(
-        p1After.breakSuggestion,
+        getBlock(s, head)!.breakSuggestion,
         const BreakSuggestion(insertionId: SuggestionId('sec-ins-1')),
       );
       expect(
         readSuggestionRecord(s.doc, const SuggestionId('sec-ins-1'))?.kind,
         'insertion',
       );
-      expect(endMarkOf(s, p1)?.kind, BoundaryMarkKind.sectionInsert);
+      expect(endMarkOf(s, head)?.kind, BoundaryMarkKind.sectionInsert);
+      expect(getBlock(s, p2)!.parentId, sections[1]);
       expect(res.newCursorBlockId, p2);
     });
   });

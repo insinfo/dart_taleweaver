@@ -10,6 +10,7 @@
 /// coordinates for the Canvas painter.
 library;
 
+import 'cursor_dev_mode.dart';
 import '../../cursor/selection.dart';
 import '../../layout/text_shaper.dart';
 import '../../state/block_compare.dart' show selectionContextOf;
@@ -300,8 +301,9 @@ PixelPosition? _resolveInPagedLayout(
       final baseline = findBlockBaseline(page, position.blockId);
       if (baseline != null) return baseline;
     }
-    // Stale caret on a block that maps to no page (TS dev-throws; prod
-    // degrades to an unresolvable caret).
+    // Stale caret on a block that maps to no page: dev-throw (programmer
+    // error); prod degrades to an unresolvable caret.
+    devThrowUnmappedCaret('resolveInVirtualTree', position.blockId.value);
     return null;
   }
 

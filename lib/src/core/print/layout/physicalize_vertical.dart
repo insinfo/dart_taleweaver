@@ -64,6 +64,10 @@ LayoutBox _physicalizeBox(LayoutBox box, double containerBlockSize) {
   final x = mirrored ? containerBlockSize - box.y - box.height : box.y;
   final y = box.x;
   final children = _childrenOf(box);
+  // Abs-pos descendants live in THIS box's own frame — the same frame as its
+  // in-flow children — so they map against the same block-size (TS
+  // `physicalizeVrl` recursing `absoluteChildren`).
+  final abs = box.absoluteChildren;
   return rebuildLayoutBoxPhysical(box,
       x: x,
       y: y,
@@ -71,7 +75,10 @@ LayoutBox _physicalizeBox(LayoutBox box, double containerBlockSize) {
       height: box.width,
       children: children == null
           ? null
-          : [for (final c in children) physicalizeVertical(c, blockSize)]);
+          : [for (final c in children) physicalizeVertical(c, blockSize)],
+      absoluteChildren: abs == null
+          ? null
+          : [for (final c in abs) physicalizeVertical(c, blockSize)]);
 }
 
 /// The children (or multicolumn columns) of a container box; `null` for a

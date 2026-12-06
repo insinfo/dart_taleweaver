@@ -9,7 +9,7 @@ import 'id.dart';
 import 'ids.dart';
 import 'structs.dart';
 
-abstract class YUpdateEncoder {
+abstract class YUpdateEncoder implements YIdSetEncoder {
   YEncoder get restEncoder;
   void writeLeftId(YId id);
   void writeRightId(YId id);
@@ -31,6 +31,13 @@ abstract class YUpdateEncoder {
 
 /// The uncompressed update encoder used by Yjs' UpdateEncoderV1.
 class UpdateEncoderV1 implements YUpdateEncoder {
+  @override
+  void resetIdSetCurVal() => resetDeleteSetClock();
+  @override
+  void writeIdSetClock(int clock) => writeDeleteSetClock(clock);
+  @override
+  void writeIdSetLen(int length) => writeDeleteSetLength(length);
+
   @override
   final YEncoder restEncoder = YEncoder();
 
@@ -66,7 +73,7 @@ class UpdateEncoderV1 implements YUpdateEncoder {
   List<int> toBytes() => restEncoder.toBytes();
 }
 
-abstract class YUpdateDecoder {
+abstract class YUpdateDecoder implements YIdSetDecoder {
   YDecoder get restDecoder;
   YId readLeftId();
   YId readRightId();
@@ -87,6 +94,13 @@ abstract class YUpdateDecoder {
 
 /// The uncompressed update decoder used by Yjs' UpdateDecoderV1.
 class UpdateDecoderV1 implements YUpdateDecoder {
+  @override
+  void resetDsCurVal() => resetDeleteSetClock();
+  @override
+  int readDsClock() => readDeleteSetClock();
+  @override
+  int readDsLen() => readDeleteSetLength();
+
   @override
   final YDecoder restDecoder;
   UpdateDecoderV1(Iterable<int> bytes) : restDecoder = YDecoder(bytes);
@@ -121,6 +135,13 @@ class UpdateDecoderV1 implements YUpdateDecoder {
 
 /// Channel-compressed encoder used by Yjs updates V2.
 class UpdateEncoderV2 implements YUpdateEncoder {
+  @override
+  void resetIdSetCurVal() => resetDeleteSetClock();
+  @override
+  void writeIdSetClock(int clock) => writeDeleteSetClock(clock);
+  @override
+  void writeIdSetLen(int length) => writeDeleteSetLength(length);
+
   @override
   final YEncoder restEncoder = YEncoder();
   final YIntDiffOptRleEncoder _keyClock = YIntDiffOptRleEncoder();
@@ -216,6 +237,13 @@ class UpdateEncoderV2 implements YUpdateEncoder {
 
 /// Channel-compressed decoder used by Yjs updates V2.
 class UpdateDecoderV2 implements YUpdateDecoder {
+  @override
+  void resetDsCurVal() => resetDeleteSetClock();
+  @override
+  int readDsClock() => readDeleteSetClock();
+  @override
+  int readDsLen() => readDeleteSetLength();
+
   @override
   late final YDecoder restDecoder;
   late final YIntDiffOptRleDecoder _keyClock;
@@ -779,6 +807,11 @@ class YStructUpdateCodec {
     if (index.index < 0) return null;
     return index.structs[index.index];
   }
+
+  /// Public access to [_orderByDependencies] (used to replay integrated
+  /// structs into a lazily declared root type).
+  static List<YStruct> orderByDependencies(List<YStruct> structs) =>
+      _orderByDependencies(structs);
 
   /// Orders newly added structs so that causal dependencies (`origin`,
   /// `rightOrigin`, and `YId` `parent`) that appear in the same batch are

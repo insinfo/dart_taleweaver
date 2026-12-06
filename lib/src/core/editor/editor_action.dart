@@ -484,6 +484,10 @@ class SectionBreakAction extends EditorAction {
   const SectionBreakAction();
 }
 
+/// Dart-only: merge section [sectionId] with the previous one by deleting the
+/// section break that ends the previous section (`deleteSectionBreak`): the
+/// paragraphs at the break merge and the content joins [sectionId], which
+/// keeps its id and attrs. No-op for the first section.
 class MergeSectionAction extends EditorAction {
   final String sectionId;
   const MergeSectionAction(this.sectionId);

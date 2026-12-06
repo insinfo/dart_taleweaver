@@ -1,5 +1,26 @@
 # Taleweaver Dart Port - Task List
 
+Checkpoint 2026-12-05 (h):
+- **Posicionamento**: `transform` (matriz em torno da origem, hit-test pela
+  inversa), `position: relative/absolute`, bloco de contenção absoluto e
+  ordem de empilhamento CSS §E.2 no layout, cursor, canvas e PDF (sem
+  transform/opacidade no PDF, como no TS); drivers, paginação, colunas e
+  `decoration_geometry` preservam `relativeOffset`/`absoluteChildren`.
+- **Quebra de seção no modelo TS**: `deleteSectionBreak` move o conteúdo
+  para a seção seguinte; `applySectionBreak` divide o parágrafo no cursor
+  (Backspace após quebra no início do parágrafo não junta mais).
+- **Páginas verticais**: `PrintLayoutConfig.forSheet` (folha física →
+  config lógica), `page_slots.dart` e controller (página sob o ponteiro,
+  páginas visíveis, rolagem até o caret, widgets físicos).
+- **Yjs v14**: IdSet/IdMap completos com encoding V1/V2, ContentIds/
+  ContentMap, `YAttributionsRenderer` e `toDelta({renderer})`; 11 dos 12
+  casos pulados agora passam.
+- **Pendente**: atributos de documento para `position`/`transform`;
+  `DiffRenderer`/`SnapshotRenderer`, `delta.tests.js`, y-xml v14 e gc real
+  no Yjs; `concatMatrix`/opacidade no PDF.
+- **Validação**: format, analyze (0), `dart test` (2152 passed, 2 skipped),
+  Chrome (221 passed), `dart compile js -O2` verdes.
+
 Checkpoint 2026-12-05 (g):
 - **Merge no modelo TS**: merge e delete entre blocos mantêm o bloco da
   DIREITA (id, ¶, keys de sugestão); formatação de L gravada em R salvo

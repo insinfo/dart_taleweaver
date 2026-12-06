@@ -4,6 +4,9 @@
 // [YMap] `set/get/delete/clear/size`.
 import 'package:taleweaver/src/yjs/doc.dart';
 import 'package:taleweaver/src/yjs/events.dart';
+import 'package:taleweaver/src/yjs/ids.dart';
+import 'package:taleweaver/src/yjs/meta.dart';
+import 'package:taleweaver/src/yjs/renderer.dart';
 import 'package:taleweaver/src/yjs/types.dart';
 import 'package:test/test.dart';
 
@@ -414,11 +417,58 @@ void main() {
     }
   });
 
-  registerNotPortable({
-    'testMapEventError':
-        'v14 YEvent computes `keys` lazily and throws after the transaction; '
-            'the Dart YEvent is an immutable value computed eagerly',
-    'testAttributedContent':
-        'Yjs v14 AttributionsRenderer/IdMap API is not part of the Dart port',
+  test('testMapEventError', () {
+    final doc = YDoc();
+    final ymap = doc.getMap('');
+    YEvent? event;
+    ymap.observe((e) {
+      event = e;
+    });
+    // no change happened, so the observer never fired: reading the event
+    // fails (twice), like `event.keys` on `null` in JS
+    expect(() => event!.keys, throwsA(isA<TypeError>()));
+    expect(() => event!.keys, throwsA(isA<TypeError>()));
+  });
+
+  test('testAttributedContent', () {
+    final ydoc = YDoc(); // the Dart port never garbage-collects (gc: false)
+    final ymap = ydoc.getMap('');
+    YAbstractRenderer? renderer;
+    ydoc.onAfterTransaction((tr) {
+      renderer = YAttributionsRenderer(createContentMap<dynamic>(
+          createIdMapFromIdSet<dynamic>(tr.insertSet, []),
+          createIdMapFromIdSet<dynamic>(tr.deleteSet, [])));
+    });
+    // initial value
+    ymap.set('test', 42);
+    expect(ymap.toDelta(renderer: renderer), {
+      'test': {
+        'type': 'insert',
+        'value': 42,
+        'attribution': {'insert': []}
+      }
+    });
+    // overwrite value
+    ymap.set('test', 'fourtytwo');
+    expect(ymap.toDelta(renderer: renderer), {
+      'test': {
+        'type': 'insert',
+        'value': 'fourtytwo',
+        'attribution': {'insert': []}
+      }
+    });
+    // delete value: an attribute deleted under attribution is still
+    // observable in the rendered state with its prior value and a `delete`
+    // attribution marker
+    ymap.delete('test');
+    expect(ymap.toDelta(renderer: renderer), {
+      'test': {
+        'type': 'insert',
+        'value': 'fourtytwo',
+        'attribution': {'delete': []}
+      }
+    });
+    // without a renderer a deleted attribute is simply omitted
+    expect(ymap.toDelta(), isEmpty);
   });
 }

@@ -4,8 +4,13 @@ import '../../layout/text_shaper.dart';
 import '../../render/layout_metadata.dart';
 import '../../state/block_id.dart';
 import '../../styles/column_config.dart';
+import '../../styles/computed_style.dart';
+import '../../styles/position.dart';
 import '../../styles/tab_stops.dart';
 import '../../styles/writing_mode.dart';
+import 'abs_pos_context.dart' show RelativeOffset;
+
+export 'abs_pos_context.dart' show RelativeOffset;
 
 abstract class LayoutBox {
   final String type;
@@ -23,6 +28,20 @@ abstract class LayoutBox {
   final dynamic computedStyle;
   final dynamic usedStyle;
 
+  /// `position: relative` PAINT-TIME physical offset (TS
+  /// `LayoutBox.relativeOffset`). The box's logical / physical geometry stays
+  /// PRE-offset; the painter adds `(dx, dy)` to the box's accumulated origin,
+  /// shifting the box AND its descendants. `null` when the box is not
+  /// relatively positioned or resolves to a zero offset (the fast path).
+  final RelativeOffset? relativeOffset;
+
+  /// `position: absolute` descendants whose absolute containing block is THIS
+  /// box (TS `LayoutBox.absoluteChildren`). Out of flow: NOT in `children`,
+  /// laid out by the BFC's second pass in THIS box's own coordinate frame
+  /// (the same parent origin as in-flow children). The painter and the
+  /// cursor flatten descend them. `null` when none resolve against this box.
+  final List<LayoutBox>? absoluteChildren;
+
   const LayoutBox(
       {required this.type,
       required this.key,
@@ -37,7 +56,19 @@ abstract class LayoutBox {
       required this.writingMode,
       required this.direction,
       this.computedStyle,
-      this.usedStyle});
+      this.usedStyle,
+      this.relativeOffset,
+      this.absoluteChildren});
+
+  /// Whether this box establishes its own CSS stacking context (TS
+  /// `LayoutBox.stackingContextRole`): [StackingContextRole.self] for a
+  /// positioned box with a non-`auto` z-index, `opacity < 1` or a non-empty
+  /// `transform`; `null` otherwise. Derived from [computedStyle] on every
+  /// read, so no clone / rebuild path can drop it.
+  StackingContextRole? get stackingContextRole {
+    final cs = computedStyle;
+    return cs is ComputedStyle ? computeStackingContextRole(cs) : null;
+  }
 }
 
 class BlockBox extends LayoutBox {
@@ -57,6 +88,8 @@ class BlockBox extends LayoutBox {
       required super.direction,
       super.computedStyle,
       super.usedStyle,
+      super.relativeOffset,
+      super.absoluteChildren,
       this.children = const [],
       this.ownerBlockId})
       : super(type: 'block');
@@ -82,6 +115,8 @@ class TableBox extends LayoutBox {
     required super.direction,
     super.computedStyle,
     super.usedStyle,
+    super.relativeOffset,
+    super.absoluteChildren,
     this.children = const [],
     this.columnWidths = const [],
     this.rowHeights = const [],
@@ -106,6 +141,8 @@ class TableRowBox extends LayoutBox {
     required super.direction,
     super.computedStyle,
     super.usedStyle,
+    super.relativeOffset,
+    super.absoluteChildren,
     this.children = const [],
   }) : super(type: 'table-row');
 }
@@ -129,6 +166,8 @@ class TableCellBox extends LayoutBox {
     required super.direction,
     super.computedStyle,
     super.usedStyle,
+    super.relativeOffset,
+    super.absoluteChildren,
     this.children = const [],
     this.rowSpan = 1,
     this.colSpan = 1,
@@ -179,6 +218,8 @@ class TextRunBox extends LayoutBox {
       required super.direction,
       super.computedStyle,
       super.usedStyle,
+      super.relativeOffset,
+      super.absoluteChildren,
       required this.text,
       this.offsetLength = 0,
       this.logicalOffsetStart,
@@ -216,6 +257,8 @@ class TextRunBox extends LayoutBox {
           direction: direction,
           computedStyle: computedStyle,
           usedStyle: usedStyle,
+          relativeOffset: relativeOffset,
+          absoluteChildren: absoluteChildren,
           text: text ?? this.text,
           offsetLength: offsetLength,
           logicalOffsetStart: logicalOffsetStart,
@@ -246,6 +289,8 @@ class ImageBox extends LayoutBox {
     required super.direction,
     super.computedStyle,
     super.usedStyle,
+    super.relativeOffset,
+    super.absoluteChildren,
     required this.src,
     this.alt,
   }) : super(type: 'image');
@@ -281,6 +326,8 @@ class LineBox extends LayoutBox {
       required super.direction,
       super.computedStyle,
       super.usedStyle,
+      super.relativeOffset,
+      super.absoluteChildren,
       this.children = const [],
       this.baseline = 0,
       this.ownerBlockId,
@@ -310,6 +357,8 @@ class MultiColumnBox extends LayoutBox {
     required super.direction,
     super.computedStyle,
     super.usedStyle,
+    super.relativeOffset,
+    super.absoluteChildren,
     this.columns = const [],
     this.columnGap = 0,
     this.columnRule,
@@ -338,6 +387,8 @@ class MarkerBox extends LayoutBox {
     required super.direction,
     super.computedStyle,
     super.usedStyle,
+    super.relativeOffset,
+    super.absoluteChildren,
     required this.text,
     this.ownerBlockId,
     this.isBoundaryMark = false,
@@ -371,6 +422,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren,
         children: box.children,
         ownerBlockId: box.ownerBlockId),
     TableBox() => TableBox(
@@ -387,6 +440,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren,
         children: box.children,
         columnWidths: box.columnWidths,
         rowHeights: box.rowHeights,
@@ -405,6 +460,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren,
         children: box.children),
     TableCellBox() => TableCellBox(
         key: box.key,
@@ -420,6 +477,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren,
         children: box.children,
         rowSpan: box.rowSpan,
         colSpan: box.colSpan),
@@ -439,6 +498,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren,
         src: box.src,
         alt: box.alt),
     LineBox() => LineBox(
@@ -455,6 +516,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren,
         children: box.children,
         baseline: box.baseline,
         ownerBlockId: box.ownerBlockId,
@@ -475,6 +538,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren,
         columns: box.columns,
         columnGap: box.columnGap,
         columnRule: box.columnRule),
@@ -492,6 +557,8 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: box.absoluteChildren,
         text: box.text,
         ownerBlockId: box.ownerBlockId,
         isBoundaryMark: box.isBoundaryMark,
@@ -509,6 +576,9 @@ LayoutBox translateLayoutBox(LayoutBox box, double dx, double dy) {
 /// `rebuildBoxWithOffsets`, used by the vertical physicalize pass
 /// (`physicalize_vertical.dart`) to bake the logical→physical mapping.
 ///
+/// [absoluteChildren], when given, replaces the box's abs-pos children (the
+/// physicalize pass maps them in the box's own frame, like [children]).
+///
 /// A [children] list on a leaf box is ignored. Unknown box types (e.g. a
 /// `PageBox`, whose frame is rebuilt by its own pass) are returned as is.
 LayoutBox rebuildLayoutBoxPhysical(
@@ -518,6 +588,7 @@ LayoutBox rebuildLayoutBoxPhysical(
   required double width,
   required double height,
   List<LayoutBox>? children,
+  List<LayoutBox>? absoluteChildren,
 }) {
   return switch (box) {
     BlockBox() => BlockBox(
@@ -534,6 +605,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         children: children ?? box.children,
         ownerBlockId: box.ownerBlockId),
     TableBox() => TableBox(
@@ -550,6 +623,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         children: children ?? box.children,
         columnWidths: box.columnWidths,
         rowHeights: box.rowHeights,
@@ -568,6 +643,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         children: children ?? box.children),
     TableCellBox() => TableCellBox(
         key: box.key,
@@ -583,6 +660,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         children: children ?? box.children,
         rowSpan: box.rowSpan,
         colSpan: box.colSpan),
@@ -600,6 +679,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         text: box.text,
         offsetLength: box.offsetLength,
         logicalOffsetStart: box.logicalOffsetStart,
@@ -623,6 +704,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         src: box.src,
         alt: box.alt),
     LineBox() => LineBox(
@@ -639,6 +722,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         children: children ?? box.children,
         baseline: box.baseline,
         ownerBlockId: box.ownerBlockId,
@@ -659,6 +744,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         columns: children == null
             ? box.columns
             : [for (final c in children) c as BlockBox],
@@ -678,6 +765,8 @@ LayoutBox rebuildLayoutBoxPhysical(
         direction: box.direction,
         computedStyle: box.computedStyle,
         usedStyle: box.usedStyle,
+        relativeOffset: box.relativeOffset,
+        absoluteChildren: absoluteChildren ?? box.absoluteChildren,
         text: box.text,
         ownerBlockId: box.ownerBlockId,
         isBoundaryMark: box.isBoundaryMark,

@@ -48,7 +48,8 @@ class PrintEditorDomBinding {
   /// `null` → every page.
   final Iterable<int>? Function()? visiblePages;
 
-  /// Container-local top of a page's slot (default `0`).
+  /// Container-local top of a page's slot. Defaults to the controller's
+  /// stacked slots ([PrintEditorController.pageSlotTop], TS `slot.top`).
   final double Function(int pageIndex)? pageSlotTop;
 
   /// Overrides of the default mirror event handling.
@@ -166,7 +167,7 @@ class PrintEditorDomBinding {
     _widgetSyncKey = key;
     widgetOverlay.sync(controller.placeWidgets(
       pageIndices: pages,
-      slotTop: pageSlotTop,
+      slotTop: pageSlotTop ?? controller.pageSlotTop,
     ));
   }
 

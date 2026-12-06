@@ -11,8 +11,11 @@
 /// above the first line → first line, past all content → last line, past a
 /// line's end → its trailing offset.
 ///
-/// Not ported: the transform inverse mapping (no CSS transforms in the Dart
-/// layout) and the tracked ¶-glyph pre-pass (Dart's boundary-mark index does
+/// Transforms (TS approach (b)): each candidate line maps the click through
+/// its baked [AbsoluteLineBox.inverseTransform] before the pre-transform
+/// bounds test; a singular (zero-area) line is skipped.
+///
+/// Not ported: the tracked ¶-glyph pre-pass (Dart's boundary-mark index does
 /// not carry the mark's placement offset).
 library;
 
@@ -152,8 +155,13 @@ PixelHit? _hitTest(
   var targetIdx = region.length - 1;
   for (var i = 0; i < region.length; i++) {
     final l = region[i];
+    // Map the click into THIS line's PRE-transform space (TS
+    // `mapClickForLine`): identity fast path → verbatim; transformed →
+    // through the baked inverse; singular → the line can never own it.
+    final mapped = l.mapClick(x, y);
+    if (mapped == null) continue;
     final lAm = axisMapFor(l.line.writingMode, l.line.direction);
-    final clickBlock = lAm.block == 'x' ? x : y;
+    final clickBlock = lAm.block == 'x' ? mapped.x : mapped.y;
     final start = lineCoordOf(l, lAm.block);
     final extent = lineSizeAlong(l, lAm.block);
     final reversed = l.line.writingMode == WritingMode.verticalRl;
@@ -186,7 +194,10 @@ PixelHit? _hitTest(
         'after');
   }
   final am = view.axisMap;
-  final clickInline = am.inline == 'x' ? x : y;
+  // The leaf pick runs in the target line's PRE-transform space; a singular
+  // last-line fallback uses the raw click defensively (TS).
+  final targetClick = targetLine.mapClick(x, y) ?? (x: x, y: y);
+  final clickInline = am.inline == 'x' ? targetClick.x : targetClick.y;
   final leaves = view.visualLeaves;
   var leafIdx = leaves.length - 1;
   for (var i = 0; i < leaves.length; i++) {

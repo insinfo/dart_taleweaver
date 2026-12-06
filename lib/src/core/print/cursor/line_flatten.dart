@@ -10,12 +10,17 @@
 /// line-relative). Non-paginated subtrees are walked from the caller-supplied
 /// origin.
 ///
-/// Not ported (no Dart layout counterpart yet): `inverseTransform` (CSS
-/// transforms are not laid out in Dart) and `absoluteChildren` (abs-pos
-/// subtrees). The ancestor clip lives in `ancestor_clip.dart`.
+/// CSS transforms (TS POSITIONING slice 5, approach (b)): the walk threads
+/// the CUMULATIVE ancestor `transform` matrix ([transformAt]) and bakes its
+/// inverse onto every emitted line ([AbsoluteLineBox.inverseTransform]); the
+/// hit-test maps a click through it before the pre-transform bounds test.
+/// Abs-pos subtrees ([LayoutBox.absoluteChildren], out of `children`) are
+/// descended with the same parent origin as in-flow children. The ancestor
+/// clip lives in `ancestor_clip.dart` (not threaded through this walk).
 library;
 
 import '../../cursor/selection.dart';
+import '../../layout/mat2d.dart';
 import '../../state/block_compare.dart' show selectionContextOf;
 import '../../state/block_id.dart';
 import '../../state/block_position.dart';
@@ -23,6 +28,7 @@ import '../../state/state.dart';
 import '../../styles/writing_mode.dart';
 import '../layout/layout_box.dart';
 import '../layout/page_box.dart';
+import '../layout/transform_matrix.dart';
 
 /// UTF-16 / state offset span helpers for a Dart [LineBox] (TS `LineBox`
 /// carries `inlineOffsetStart`/`inlineOffsetEnd` directly).
@@ -50,12 +56,43 @@ class AbsoluteLineBox {
   final double absoluteY;
   final int pageIndex;
 
+  /// The inverse of the CUMULATIVE ancestor `transform` chain painting this
+  /// line (TS `AbsoluteLineBox.inverseTransform`), baked at flatten time.
+  /// Three states, as in TS:
+  ///
+  /// - `null` and ![isSingularTransform] → no transform in the chain: the
+  ///   identity fast path (the line's absolute bounds ARE its painted bounds);
+  /// - a [Mat2D] → an invertible cumulative transform: the line's bounds stay
+  ///   PRE-transform and a click is mapped through this inverse first;
+  /// - `null` and [isSingularTransform] → a degenerate transform (`scale(0)`):
+  ///   the line paints zero-area and is never hit (TS `"singular"`).
+  final Mat2D? inverseTransform;
+
+  /// Whether the cumulative transform is singular (TS `"singular"`).
+  final bool isSingularTransform;
+
   const AbsoluteLineBox({
     required this.line,
     required this.absoluteX,
     required this.absoluteY,
     required this.pageIndex,
+    this.inverseTransform,
+    this.isSingularTransform = false,
   });
+
+  /// Whether ANY transform lies in the line's ancestor chain.
+  bool get hasTransform => inverseTransform != null || isSingularTransform;
+
+  /// Map the page-relative click `(x, y)` into this line's PRE-transform
+  /// space (TS `mapClickForLine`): verbatim on the identity fast path,
+  /// through [inverseTransform] when transformed, `null` when singular (the
+  /// caller skips the line).
+  ({double x, double y})? mapClick(double x, double y) {
+    if (isSingularTransform) return null;
+    final inv = inverseTransform;
+    if (inv == null) return (x: x, y: y);
+    return applyMatrix(inv, x, y);
+  }
 
   BlockId get ownerBlockId => line.ownerBlockId!;
   int get inlineOffsetStart => line.inlineOffsetStart;
@@ -96,12 +133,21 @@ List<BlockBox> _distinctSlots(PageBox page, Iterable<BlockBox?> slots) {
 /// footnote slot are walked (in that order) from the page-local origin
 /// `(0, 0)` and stamped with the page's `pageIndex`. Lines without an owner
 /// block are not caret targets and are skipped.
+///
+/// [cumulativeTransform] is the forward matrix of every transform-bearing
+/// ancestor of [box] (`null` = identity, the 99% case); each transformable
+/// box composes its own `transform` onto it ([transformAt]) and every
+/// emitted line bakes the inverse. [LayoutBox.absoluteChildren] are
+/// descended after the in-flow children with the SAME parent origin and
+/// cumulative transform (a transform on the abc-establishing box transforms
+/// its abs-pos descendants too — CSS Transforms 1).
 void collectLineBoxes(
   LayoutBox box,
   double parentX,
   double parentY,
   List<AbsoluteLineBox> out, {
   int pageIndex = 0,
+  Mat2D? cumulativeTransform,
 }) {
   if (box is TextRunBox || box is MarkerBox || box is ImageBox) return;
   if (box is PageBox) {
@@ -119,21 +165,77 @@ void collectLineBoxes(
   }
   final absX = parentX + box.x;
   final absY = parentY + box.y;
+  final childCumulative = transformAt(box, absX, absY, cumulativeTransform);
   if (box is LineBox) {
     if (box.ownerBlockId != null) {
-      out.add(AbsoluteLineBox(
-          line: box, absoluteX: absX, absoluteY: absY, pageIndex: pageIndex));
+      out.add(_absoluteLine(box, absX, absY, pageIndex, childCumulative));
     }
     // Descend for nested lines of inline-block descendants (none of the
     // run/marker leaves emit anything).
     for (final child in box.children) {
-      collectLineBoxes(child, absX, absY, out, pageIndex: pageIndex);
+      collectLineBoxes(child, absX, absY, out,
+          pageIndex: pageIndex, cumulativeTransform: childCumulative);
     }
+    _collectAbsoluteChildren(box, absX, absY, out, pageIndex, childCumulative);
     return;
   }
   for (final child in cursorChildrenOf(box)) {
-    collectLineBoxes(child, absX, absY, out, pageIndex: pageIndex);
+    collectLineBoxes(child, absX, absY, out,
+        pageIndex: pageIndex, cumulativeTransform: childCumulative);
   }
+  // LOAD-BEARING (TS): abs-pos content is reachable ONLY via
+  // `absoluteChildren`; skipping it would hide every abs-pos line from
+  // hit-test, caret, selection and line navigation.
+  _collectAbsoluteChildren(box, absX, absY, out, pageIndex, childCumulative);
+}
+
+void _collectAbsoluteChildren(LayoutBox box, double absX, double absY,
+    List<AbsoluteLineBox> out, int pageIndex, Mat2D? cumulative) {
+  final abs = box.absoluteChildren;
+  if (abs == null) return;
+  for (final child in abs) {
+    collectLineBoxes(child, absX, absY, out,
+        pageIndex: pageIndex, cumulativeTransform: cumulative);
+  }
+}
+
+/// Build an [AbsoluteLineBox], baking the three-state inverse of
+/// [cumulative] (TS `makeAbsoluteLineBox`).
+AbsoluteLineBox _absoluteLine(
+    LineBox line, double absX, double absY, int pageIndex, Mat2D? cumulative) {
+  if (cumulative == null) {
+    return AbsoluteLineBox(
+        line: line, absoluteX: absX, absoluteY: absY, pageIndex: pageIndex);
+  }
+  final inv = invert(cumulative);
+  return AbsoluteLineBox(
+      line: line,
+      absoluteX: absX,
+      absoluteY: absY,
+      pageIndex: pageIndex,
+      inverseTransform: inv,
+      isSingularTransform: inv == null);
+}
+
+/// Compose [box]'s own `transform` (about its transform-origin, in the
+/// current accumulated absolute frame `(absX, absY)`) onto the [cumulative]
+/// ancestor transform (TS `transformAt`). The ancestor matrix is the OUTER
+/// one (`compose(cumulative, boxMatrix)`), exactly as the painter's nested
+/// `ctx.transform` calls accumulate.
+///
+/// Only TRANSFORMABLE boxes apply a transform (CSS Transforms 1 §3: block-
+/// level and atomic-inline boxes): line / text-run / marker fragments carry
+/// a copy of their block's computed style and would double-apply it, so
+/// they return [cumulative] unchanged — as does a box without a transform
+/// (so the identity fast path threads `null` through).
+Mat2D? transformAt(LayoutBox box, double absX, double absY, Mat2D? cumulative) {
+  if (box is LineBox || box is TextRunBox || box is MarkerBox) {
+    return cumulative;
+  }
+  final m =
+      boxTransformMatrix(box.computedStyle, absX, absY, box.width, box.height);
+  if (m == null) return cumulative;
+  return cumulative == null ? m : compose(cumulative, m);
 }
 
 /// Indexed view of every [AbsoluteLineBox] in a layout tree (TS `LineIndex`):

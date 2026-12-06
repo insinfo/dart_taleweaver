@@ -385,9 +385,8 @@ class ParagraphMarkRemoval {
   final bool deleted;
 
   /// The paragraph the caret goes to when two paragraphs joined (or the
-  /// object after a removed empty paragraph), with the caret [offset]; null
-  /// when the paragraphs stay separate (a section-end ¶: only the sections
-  /// merge).
+  /// object after a removed empty paragraph), with the caret [offset] (the
+  /// seam); null when nothing was deleted.
   final BlockId? survivorId;
   final int offset;
 
@@ -403,18 +402,14 @@ class ParagraphMarkRemoval {
 /// rule when a paragraph follows ([joinWithNextInTx]: the NEXT paragraph
 /// survives with its id, ¶ and keys, holding [ownerId]'s content first, and
 /// takes [ownerId]'s formatting unless that is an empty default paragraph);
-/// an EMPTY paragraph before an object that does
-/// not follow an object is removed; a section-end ¶ removes the section break
-/// (the sections merge). The Dart section break never splits a paragraph, so
-/// undoing a suggested break (an insertion reject, the author's own pending
-/// break) keeps the boundary paragraphs separate, while a deleted section-end
-/// ¶ ([joinParagraphsAtSection], an accepted deletion) also merges them, as
-/// upstream's `deleteSectionBreak`. ¶owner's keys go with it. Identity no-op at
-/// a flow's last ¶ or when invariant I keeps the ¶.
+/// an EMPTY paragraph before an object that does not follow an object is
+/// removed; a section-end ¶ removes the section break in one step
+/// ([deleteSectionBreak]: the paragraphs merge by the same rule and the
+/// content joins the FOLLOWING section). ¶owner's keys go with it. Identity
+/// no-op at a flow's last ¶ or when invariant I keeps the ¶.
 ParagraphMarkRemoval deleteParagraphMark(
   State state,
   BlockId ownerId, {
-  bool joinParagraphsAtSection = false,
   Map<String, AttrEqualsFn>? customEquals,
 }) {
   final none = ParagraphMarkRemoval(
@@ -427,40 +422,17 @@ ParagraphMarkRemoval deleteParagraphMark(
   if (after == null) return none;
 
   if (after.sectionBreak != null) {
-    final nextSectionId = after.block.parentId;
-    if (nextSectionId == null) return none;
-    final cleared = applyOperation(state, (doc) {
-      setBreakSuggestionTagInTx(doc, owner.id,
-          clearInsertion: true, clearDeletion: true);
-    });
-    final merged = mergeSectionWithPrevious(cleared.state, nextSectionId);
-    final sectionsOnly = ParagraphMarkRemoval(
-      result: OperationResult(
-        state: merged.state,
-        dirtyIds: {...cleared.dirtyIds, ...merged.dirtyIds},
-      ),
-      deleted: true,
-    );
-    if (!joinParagraphsAtSection) return sectionsOnly;
-    final left = resolveBlock(merged.state, owner.id)?.block;
-    final right = resolveBlock(merged.state, after.block.id)?.block;
-    if (left == null ||
-        right == null ||
-        left.inlineContent == null ||
-        right.inlineContent == null ||
-        left.nextSiblingId != right.id) {
-      return sectionsOnly;
-    }
-    final joined = mergeAdjacentBlocks(merged.state, left.id, right.id,
+    final r = deleteSectionBreak(state, after.sectionBreak!,
         customEquals: customEquals);
+    if (identical(r.state, state)) return none;
+    final next = after.block;
     return ParagraphMarkRemoval(
-      result: OperationResult(
-        state: joined.state,
-        dirtyIds: {...sectionsOnly.result.dirtyIds, ...joined.dirtyIds},
-      ),
+      result: r,
       deleted: true,
-      survivorId: joined.survivorId,
-      offset: inlineContentLength(left.inlineContent!),
+      survivorId: next.id,
+      offset: next.inlineContent == null
+          ? 0
+          : inlineContentLength(owner.inlineContent!),
     );
   }
 

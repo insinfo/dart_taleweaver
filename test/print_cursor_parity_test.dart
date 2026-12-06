@@ -13,6 +13,7 @@ import 'package:taleweaver/src/core/print/cursor/block_line_collector.dart';
 import 'package:taleweaver/src/core/print/cursor/cursor_position.dart';
 import 'package:taleweaver/src/core/print/cursor/line_bidi.dart';
 import 'package:taleweaver/src/core/print/cursor/line_flatten.dart';
+import 'package:taleweaver/src/core/print/cursor/position_from_pixel.dart';
 import 'package:taleweaver/src/core/print/cursor/visual_motion.dart';
 import 'package:taleweaver/src/core/print/layout/bfc.dart';
 import 'package:taleweaver/src/core/print/layout/layout_box.dart';
@@ -25,6 +26,8 @@ import 'package:taleweaver/src/core/state/ops/insert_footnote.dart'
     show footnoteAnchorEmbedType;
 import 'package:taleweaver/src/core/render/render_node.dart';
 import 'package:taleweaver/src/core/state/state.dart';
+import 'package:taleweaver/src/core/styles/length.dart';
+import 'package:taleweaver/src/core/styles/position.dart' as css;
 import 'package:taleweaver/src/core/styles/property_meta.dart';
 import 'package:taleweaver/src/core/styles/style.dart';
 import 'package:taleweaver/src/core/styles/writing_mode.dart';
@@ -35,10 +38,6 @@ import 'print_cursor_parity_helpers.dart';
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
-
-const _skipAbsPos =
-    'TS-only: `position: absolute` / LayoutBox.absoluteChildren '
-    'is not laid out by the Dart BFC (no absoluteChildren field)';
 
 /// Lines of the whole layout (TS `collectLineBoxes(root, 0, 0, out)`).
 List<AbsoluteLineBox> collect(List<PageBox> pages) {
@@ -308,16 +307,57 @@ void main() {
 
   group('line-flatten — collectLineBoxes descends absoluteChildren (slice 3)',
       () {
+    // A relative root with one normal paragraph + one abs paragraph (offset
+    // down so its line sits at a known y). The abs text is DIRECT inline
+    // content so the IFC stamps `ownerBlockId == "pabs"`.
+    BlockBox relativeRootWithAbs() => _layoutTree(
+        createElementBox(
+            'doc',
+            const Style(
+                display: Display.block, position: css.Position.relative),
+            [
+              createElementBox('pnorm', _block_,
+                  [createTextBox('tn', const Style(), 'normal text')]),
+              createElementBox(
+                  'pabs',
+                  const Style(
+                    display: Display.block,
+                    position: css.Position.absolute,
+                    insetInlineStart: LengthValue(Length.px(30)),
+                    insetBlockStart: LengthValue(Length.px(100)),
+                  ),
+                  [createTextBox('ta', const Style(), 'absolute text')]),
+            ]),
+        500);
+
     test(
         "the abs paragraph's line IS present in getLineIndex().all at its "
-        'resolved abs coords',
-        () {},
-        skip: _skipAbsPos);
+        'resolved abs coords', () {
+      final all = getLineIndex(relativeRootWithAbs()).all;
+      final absLine =
+          all.where((al) => al.line.ownerBlockId == bid('pabs')).firstOrNull;
+      expect(absLine, isNotNull, reason: 'abs line missing from LineIndex');
+      expect(absLine!.absoluteX, 30);
+      expect(absLine.absoluteY, 100);
+    });
+
     test(
         'a click inside the abs paragraph resolves to the correct caret offset '
-        '(reachability)',
-        () {},
-        skip: _skipAbsPos);
+        '(reachability)', () {
+      final root = relativeRootWithAbs();
+      final state = buildDoc([
+        const B('doc', 'document'),
+        B('pnorm', 'paragraph', parent: 'doc', inline: txt('normal text')),
+        B('pabs', 'paragraph', parent: 'doc', inline: txt('absolute text')),
+      ]);
+      // x = 30 (line start) + 3*8 + 1 = 55 → the 4th glyph cell → offset 3.
+      final hit =
+          resolvePositionFromPixel(state, root, 55, 108, shaper: mockShaper);
+      expect(hit, isNotNull,
+          reason: 'hit-test returned null inside abs paragraph');
+      expect(hit!.position.blockId, bid('pabs'));
+      expect(hit.position.offset, 3);
+    });
   });
 
   group('line-flatten — getLineIndex (L-PERF-D)', () {

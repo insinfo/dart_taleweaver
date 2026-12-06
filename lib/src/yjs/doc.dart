@@ -64,6 +64,24 @@ class YTransaction {
         return result;
       }();
 
+  YIdSet? _insertSet;
+
+  /// Yjs `transaction.insertSet`: ids of the structs integrated by this
+  /// transaction (local and remote), i.e. `[beforeState, afterState)` of
+  /// every client without the clock gaps still covered by skips.
+  YIdSet get insertSet => _insertSet ??= () {
+        final result = YIdSet();
+        for (final entry in afterState.clocks.entries) {
+          final start = beforeState[entry.key];
+          if (entry.value > start) {
+            result.add(entry.key, start, entry.value - start);
+          }
+        }
+        return doc.store.skips.isEmpty
+            ? result
+            : diffIdSet(result, doc.store.skips);
+      }();
+
   /// Whether the transaction integrated structs or deleted items.
   bool get hasChanges =>
       !deleteSet.isEmpty ||
@@ -298,11 +316,15 @@ class YDoc {
     }
   }
 
-  YType get(String name) => _share.putIfAbsent(name, () {
-        final type = YMap();
-        type.integrate(this, null, name);
-        return type;
-      });
+  YType get(String name) {
+    final existing = _share[name];
+    if (existing != null) return existing;
+    final type = YMap();
+    type.integrate(this, null, name);
+    _share[name] = type;
+    if (name.isEmpty) _replayEmptyRoot();
+    return type;
+  }
 
   YMap getMap(String name) => _getAs(name, YMap);
   YArray getArray(String name) => _getAs(name, YArray);
@@ -323,7 +345,85 @@ class YDoc {
     } as T;
     created.integrate(this, null, name);
     _share[name] = created;
+    if (name.isEmpty) _replayEmptyRoot();
     return created;
+  }
+
+  /// Number of nested [_replayEmptyRoot] calls; events are not recorded
+  /// while replaying.
+  int _silent = 0;
+
+  /// Yjs binds root types lazily, so `doc.get()` (the root named '') also
+  /// exposes content that was integrated before it was requested. Items of
+  /// an undeclared '' root are not materialized on arrival (the name is
+  /// ambiguous with parent-less low-level structs), so they are replayed
+  /// into the root when it is declared.
+  void _replayEmptyRoot() {
+    if (store.clients.isEmpty) return;
+    final memo = Map<YItem, String?>.identity();
+    YItem? itemAt(YId id) {
+      final index = store.getIndex(id);
+      if (index.index < 0) return null;
+      final struct = index.structs[index.index];
+      return struct is YItem ? struct : null;
+    }
+
+    String? rootOf(YItem item) {
+      final visited = <YItem>[];
+      String? result;
+      YItem? current = item;
+      while (current != null) {
+        if (memo.containsKey(current)) {
+          result = memo[current];
+          break;
+        }
+        visited.add(current);
+        final parent = current.parent;
+        if (parent is YId) {
+          current = itemAt(parent);
+        } else if (parent is String &&
+            (parent.isNotEmpty ||
+                (current.origin == null && current.rightOrigin == null))) {
+          result = parent;
+          break;
+        } else {
+          final causal = current.origin ?? current.rightOrigin;
+          final next = causal == null ? null : itemAt(causal);
+          current = identical(next, current) ? null : next;
+        }
+      }
+      for (final v in visited) {
+        memo[v] = result;
+      }
+      return result;
+    }
+
+    final items = <YStruct>[
+      for (final structs in store.clients.values)
+        for (final struct in structs)
+          if (struct is YItem && rootOf(struct) == '') struct
+    ];
+    if (items.isEmpty) return;
+    _silent++;
+    try {
+      for (final struct in YStructUpdateCodec.orderByDependencies(items)) {
+        if (struct is! YItem) continue;
+        final wasDeleted = struct.deleted;
+        if (wasDeleted) struct.isDeleted = false;
+        try {
+          applyRemoteItem(struct);
+        } on StateError {
+          // content of another type kind than the declared root (Yjs v14
+          // types are unified, the Dart port's are not): left out, as
+          // before the root was declared
+        } finally {
+          if (wasDeleted) struct.isDeleted = true;
+        }
+        if (wasDeleted) applyRemoteDelete(struct);
+      }
+    } finally {
+      _silent--;
+    }
   }
 
   void onAfterTransaction(YDocObserver observer) =>
@@ -356,6 +456,13 @@ class YDoc {
       vector[entry.key] = store.getClock(entry.key);
     }
     return vector;
+  }
+
+  /// Yjs `gcIdSet(doc, ids)`: garbage-collects the deleted content
+  /// referenced by [ids] (see [YStructStore.gcIdSet]). The observable state
+  /// does not change; encoded updates carry `ContentDeleted` afterwards.
+  void gcIdSet(YIdSet ids, [bool Function(YItem item)? gcFilter]) {
+    transact(() => store.gcIdSet(ids, gcFilter ?? (_) => true));
   }
 
   T transact<T>(T Function() callback, {Object? origin}) {
@@ -944,6 +1051,7 @@ class YDoc {
   }
 
   void recordChange(YEvent event) {
+    if (_silent > 0) return;
     // Yjs `addChangedTypeToTransaction` ignores types whose item is deleted:
     // emptying a deleted type (or one nested in it) emits no events.
     for (YType? type = event.target; type != null; type = type.parent) {
@@ -1045,3 +1153,7 @@ class _TransactionCleanup {
     required this.subdocsLoaded,
   });
 }
+
+/// Yjs `gcIdSet(doc, ids, gcFilter)`.
+void gcIdSet(YDoc doc, YIdSet ids, [bool Function(YItem item)? gcFilter]) =>
+    doc.gcIdSet(ids, gcFilter);

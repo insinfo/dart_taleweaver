@@ -375,3 +375,105 @@ List<List<int>> recordTransactionUpdates(YDoc doc, {bool v2 = false}) {
   }
   return updates;
 }
+
+/// Port of `compareIdSets` (testHelper.js).
+void compareIdSets(YIdSet idSet1, YIdSet idSet2) {
+  expect(idSet1.clients.length, idSet2.clients.length,
+      reason: '$idSet1 vs $idSet2');
+  for (final entry in idSet1.clients.entries) {
+    final items2 = idSet2.clients[entry.key];
+    expect(items2, isNotNull, reason: '$idSet1 vs $idSet2');
+    expect(entry.value.length, items2!.length, reason: '$idSet1 vs $idSet2');
+    for (var i = 0; i < entry.value.length; i++) {
+      expect(entry.value[i].clock, items2[i].clock);
+      expect(entry.value[i].length, items2[i].length);
+    }
+  }
+}
+
+bool _idmapAttrsHas<T>(
+    List<YContentAttribute<T>> attrs, YContentAttribute<T> attr) {
+  final hash = attr.hash();
+  return attrs.any((a) => a.hash() == hash);
+}
+
+/// Port of `_idmapAttrsEqual` (testHelper.js): hash based.
+bool idmapAttrsEqualByHash<T>(
+        List<YContentAttribute<T>> a, List<YContentAttribute<T>> b) =>
+    a.length == b.length && a.every((v) => _idmapAttrsHas(b, v));
+
+/// Port of `validateIdMap` (testHelper.js).
+void validateIdMap<T>(YIdMap<T> idmap) {
+  final copy = YIdMap<T>();
+  for (final entry in idmap.clients.entries) {
+    final ranges = entry.value.getIds();
+    for (final range in ranges) {
+      for (final attr in range.attrs) {
+        expect(idmap.attrs.contains(attr), isTrue);
+        expect(identical(idmap.attrsH[attr.hash()], attr), isTrue);
+        copy.add(entry.key, range.clock, range.length, List.of(range.attrs));
+      }
+    }
+    expect(copy.clients[entry.key]?.getIds().length, ranges.length);
+  }
+  expect(idmap.attrsH.length, idmap.attrs.length);
+}
+
+/// Port of `compareIdmaps` (testHelper.js).
+void compareIdMaps<T>(YIdMap<T> idmap1, YIdMap<T> idmap2) {
+  expect(idmap1.clients.length, idmap2.clients.length);
+  for (final entry in idmap1.clients.entries) {
+    final items1 = entry.value.getIds();
+    final items2 = idmap2.clients[entry.key]?.getIds();
+    expect(items2, isNotNull);
+    expect(items1.length, items2!.length);
+    for (var i = 0; i < items1.length; i++) {
+      expect(items1[i].clock, items2[i].clock);
+      expect(items1[i].length, items2[i].length);
+      expect(idmapAttrsEqualByHash(items1[i].attrs, items2[i].attrs), isTrue);
+    }
+  }
+  validateIdMap(idmap1);
+  validateIdMap(idmap2);
+}
+
+/// Port of `createRandomIdSet` (testHelper.js).
+YIdSet createRandomIdSet(Prng gen, int clients, int clockRange) {
+  const maxOpLen = 5;
+  final numOfOps = ((clients * clockRange) / maxOpLen).ceil();
+  final idset = YIdSet();
+  for (var i = 0; i < numOfOps; i++) {
+    final client = gen.int32(0, clients - 1);
+    final clockStart = gen.int32(0, clockRange);
+    final len = gen.int32(0, clockRange - clockStart);
+    idset.add(client, clockStart, len);
+  }
+  if (idset.clients.length == clients && clients > 1 && gen.boolean()) {
+    idset.clients.remove(gen.int32(0, clients));
+  }
+  return idset;
+}
+
+/// Port of `createRandomIdMap` (testHelper.js).
+YIdMap<T> createRandomIdMap<T>(
+    Prng gen, int clients, int clockRange, List<T> attrChoices) {
+  const maxOpLen = 5;
+  final numOfOps = ((clients * clockRange) / maxOpLen).ceil();
+  final idMap = YIdMap<T>();
+  for (var i = 0; i < numOfOps; i++) {
+    final client = gen.int32(0, clients - 1);
+    final clockStart = gen.int32(0, clockRange);
+    final len = gen.int32(0, clockRange - clockStart);
+    // `prng.oneOf(gen, [])` yields `undefined` in JS.
+    T pick() => attrChoices.isEmpty ? null as T : gen.oneOf(attrChoices);
+    final attrs = <T>[pick()];
+    // maybe add another attr
+    if (gen.boolean()) {
+      final a = pick();
+      if (!attrs.contains(a)) attrs.add(a);
+    }
+    idMap.add(client, clockStart, len,
+        [for (final v in attrs) createContentAttribute<T>('', v)]);
+  }
+  return idMap;
+}

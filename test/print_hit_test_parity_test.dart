@@ -30,7 +30,24 @@ import 'package:taleweaver/src/core/state/comments.dart';
 import 'package:taleweaver/src/core/state/ops/comment_ops.dart';
 import 'package:taleweaver/src/core/state/ops/delete_range.dart';
 import 'package:taleweaver/src/core/state/suggestions.dart';
+import 'package:taleweaver/src/core/cascade/cascade_pass.dart';
+import 'package:taleweaver/src/core/cascade/compose.dart' show composeComputed;
+import 'package:taleweaver/src/core/print/layout/abs_pos_context.dart';
+import 'package:taleweaver/src/core/print/layout/bfc.dart';
+import 'package:taleweaver/src/core/render/render_node.dart';
 import 'package:taleweaver/src/core/styles/column_config.dart';
+import 'package:taleweaver/src/core/styles/computed_style.dart';
+import 'package:taleweaver/src/core/styles/length.dart';
+import 'package:taleweaver/src/core/styles/position.dart' as css;
+import 'package:taleweaver/src/core/styles/position.dart'
+    show
+        StackingContextRole,
+        TransformFn,
+        TransformOrigin,
+        computeStackingContextRole;
+import 'package:taleweaver/src/core/styles/property_meta.dart'
+    show initialComputedStyle;
+import 'package:taleweaver/src/core/styles/style.dart';
 import 'package:test/test.dart';
 
 import 'print_cursor_parity_helpers.dart';
@@ -1429,33 +1446,96 @@ void _objectGroup() {
 // transform-hit-test.test.ts — CSS transforms (approach b)
 // ---------------------------------------------------------------------------
 
-const _transformSkip = 'Dart layout has no CSS transforms: LayoutBox/LineBox '
-    'carry no transform and line_flatten bakes no inverseTransform '
-    '(TS approach-b slice not ported)';
-const _absPosSkip = 'Dart layout has no abs-pos (`absoluteChildren`) and no '
-    'transforms, so there is no abs child under a transformed root to flatten';
-const _abcSkip = 'Dart has no `establishesAbsoluteContainingBlock` / '
-    '`computeStackingContextRole` (no transforms, abs-pos or stacking '
-    'contexts in the Dart layout)';
+/// Lay out `doc > p(pStyle) > "content"` through the real BFC (TS
+/// `layoutDoc`): the mock shaper makes every glyph 8×16.
+LayoutBox _layoutTransformDoc(Style pStyle, [String content = 'hello world']) =>
+    layoutBlockTree(
+      root: cascadePass(
+          createElementBox('doc', const Style(display: Display.block), [
+        createElementBox(
+            'p', pStyle, [createTextBox('t', const Style(), content)]),
+      ])) as ElementBox,
+      shaper: mockShaper,
+      inlineSize: 500,
+      fallbackStyle: initialComputedStyle,
+    );
+
+/// A block-display style carrying [transform] (and an optional origin).
+Style _tf(List<TransformFn> transform, {TransformOrigin? origin}) => Style(
+    display: Display.block, transform: transform, transformOrigin: origin);
+
+const _originZero = TransformOrigin(x: Length.px(0), y: Length.px(0));
+
+/// A computed style equal to the initial one but for [specified].
+ComputedStyle _csWith(Style specified) => composeComputed(specified, null);
 
 void _transformGroup() {
   group('transform-hit-test.test.ts: transform hit-test (approach b)', () {
     test('an untransformed doc bakes NO inverseTransform (identity fast-path)',
-        () {},
-        skip: _transformSkip);
+        () {
+      final lines =
+          getLineIndex(_layoutTransformDoc(const Style(display: Display.block)))
+              .all;
+      expect(lines, isNotEmpty);
+      for (final l in lines) {
+        expect(l.inverseTransform, isNull);
+        expect(l.isSingularTransform, isFalse);
+      }
+    });
+
     test(
         'a translateX(40) paragraph bakes a Mat2D inverseTransform on its lines',
-        () {},
-        skip: _transformSkip);
+        () {
+      final lines = getLineIndex(_layoutTransformDoc(
+          _tf([const TransformFn.translateX(Length.px(40))]))).all;
+      final withTransform = lines.where((l) => l.hasTransform).toList();
+      expect(withTransform, isNotEmpty);
+      for (final l in withTransform) {
+        expect(l.isSingularTransform, isFalse);
+        // The inverse of a +40 x-translate is a −40 x-translate.
+        expect(l.inverseTransform!.e, closeTo(-40, 1e-6));
+      }
+    });
+
     test(
         'click inside a translateX(40) paragraph resolves to the correct offset',
-        () {},
-        skip: _transformSkip);
+        () {
+      final s = singleParagraph('hello world');
+      final untransformed =
+          _layoutTransformDoc(const Style(display: Display.block));
+      final transformed = _layoutTransformDoc(
+          _tf([const TransformFn.translateX(Length.px(40))]));
+      final base = hitRaw(s, untransformed, 34, 8);
+      expect(base, isNotNull);
+      // The SAME glyph is painted 40px to the right.
+      final shifted = hitRaw(s, transformed, 34 + 40, 8);
+      expect(shifted, isNotNull);
+      expect(shifted!.position.offset, base!.position.offset);
+      expect(shifted.position.blockId, base.position.blockId);
+    });
+
     test('click inside a scale(2) paragraph resolves to the correct offset',
-        () {},
-        skip: _transformSkip);
-    test('scale(0) → singular → line is skipped (no hit, no throw)', () {},
-        skip: _transformSkip);
+        () {
+      final s = singleParagraph('hello world');
+      final untransformed =
+          _layoutTransformDoc(const Style(display: Display.block));
+      // scale 2 about the top-left: pre-transform x maps to painted 2x.
+      final transformed = _layoutTransformDoc(
+          _tf([const TransformFn.scale(2, 2)], origin: _originZero));
+      final base = hitRaw(s, untransformed, 20, 8);
+      expect(base, isNotNull);
+      final scaled = hitRaw(s, transformed, 40, 16);
+      expect(scaled, isNotNull);
+      expect(scaled!.position.offset, base!.position.offset);
+    });
+
+    test('scale(0) → singular → line is skipped (no hit, no throw)', () {
+      final s = singleParagraph('hello world');
+      final layout = _layoutTransformDoc(_tf([const TransformFn.scale(0, 0)]));
+      final lines = getLineIndex(layout).all;
+      expect(lines.where((l) => l.isSingularTransform), isNotEmpty);
+      expect(() => hitRaw(s, layout, 10, 10), returnsNormally);
+    });
 
     test('an untransformed hit-test is byte-identical to pre-slice behavior',
         () {
@@ -1471,8 +1551,29 @@ void _transformGroup() {
 
     test(
         'nested transforms compose (outer translateX(100) ∘ inner translateX(10))',
-        () {},
-        skip: _transformSkip);
+        () {
+      final root = layoutBlockTree(
+        root: cascadePass(
+            createElementBox('doc', const Style(display: Display.block), [
+          createElementBox(
+              'outer', _tf([const TransformFn.translateX(Length.px(100))]), [
+            createElementBox(
+                'p', _tf([const TransformFn.translateX(Length.px(10))]), [
+              createTextBox('t', const Style(), 'hi'),
+            ]),
+          ]),
+        ])) as ElementBox,
+        shaper: mockShaper,
+        inlineSize: 500,
+        fallbackStyle: initialComputedStyle,
+      );
+      final tl = getLineIndex(root)
+          .all
+          .where((l) => l.inverseTransform != null)
+          .firstOrNull;
+      expect(tl, isNotNull);
+      expect(tl!.inverseTransform!.e, closeTo(-110, 1e-6));
+    });
   });
 
   group(
@@ -1480,19 +1581,56 @@ void _transformGroup() {
       'is hit-test-reachable', () {
     test(
         'an abs child under a transformed root carries the inverseTransform on its lines',
-        () {},
-        skip: _absPosSkip);
+        () {
+      final abs = createElementBox(
+          'abs',
+          const Style(
+            display: Display.block,
+            position: css.Position.absolute,
+            insetInlineStart: LengthValue(Length.px(5)),
+            insetBlockStart: LengthValue(Length.px(5)),
+          ),
+          [createTextBox('at', const Style(), 'ab')]);
+      final root = createElementBox(
+          'root',
+          _tf([const TransformFn.translateX(Length.px(30))],
+              origin: _originZero),
+          [abs]);
+      final laid = layoutBlockTree(
+        root: cascadePass(createElementBox(
+            'doc', const Style(display: Display.block), [root])) as ElementBox,
+        shaper: mockShaper,
+        inlineSize: 500,
+        fallbackStyle: initialComputedStyle,
+      );
+      final absLine = getLineIndex(laid)
+          .all
+          .where((l) => l.line.ownerBlockId!.value.startsWith('abs'))
+          .firstOrNull;
+      expect(absLine, isNotNull);
+      expect(absLine!.inverseTransform, isNotNull);
+      expect(absLine.isSingularTransform, isFalse);
+      expect(absLine.inverseTransform!.e, closeTo(-30, 1e-6));
+    });
   });
 
   group(
       'transform-hit-test.test.ts: transform establishes abc + stacking context '
       '(slice 3/4 verify)', () {
-    test(
-        'a non-empty transform establishes an absolute containing block', () {},
-        skip: _abcSkip);
+    test('a non-empty transform establishes an absolute containing block', () {
+      final cs = _csWith(
+          const Style(transform: [TransformFn.translateX(Length.px(5))]));
+      expect(establishesAbsoluteContainingBlock(cs), isTrue);
+      // Empty transform does NOT establish one.
+      expect(establishesAbsoluteContainingBlock(initialComputedStyle), isFalse);
+    });
+
     test("a non-empty transform makes the box a stacking context (role 'self')",
-        () {},
-        skip: _abcSkip);
+        () {
+      final cs = _csWith(const Style(transform: [TransformFn.rotate(0.5)]));
+      expect(computeStackingContextRole(cs), StackingContextRole.self);
+      expect(computeStackingContextRole(initialComputedStyle), isNull);
+    });
   });
 }
 

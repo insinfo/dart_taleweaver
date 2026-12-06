@@ -12,10 +12,11 @@
 // - `editor/actions/section-break-removal.test.ts` (Backspace / Delete at a
 //   section boundary in direct mode never throws).
 //
-// Dart model differences: a Dart split keeps the ORIGINAL id on the head (the
-// new block is the tail), and a Dart section break never splits a paragraph,
-// so deleting a section-end ¶ for real merges the sections AND the boundary
-// paragraphs (as accepting a suggested section-break deletion does).
+// Upstream conventions: a split's NEW block is the head (the caret's block
+// keeps its id on the tail), and deleting a section-end ¶ for real merges the
+// boundary paragraphs (the right one survives) and joins the content into the
+// FOLLOWING section, which keeps its id and attrs (`deleteSectionBreak`; see
+// also `section_break_removal_parity_test.dart`).
 library;
 
 import 'package:test/test.dart';
@@ -614,11 +615,15 @@ void main() {
         'Backspace at the start of a section deletes the section-end ¶ in one '
         'step (sections + paragraphs merge); undo restores', () {
       final (:editor, :ids) = _sections(['one', 'A'], ['B', 'two']);
+      final following = getBlock(editor.state, ids[2])!.parentId!;
       var e = reduceEditor(editor, const DeleteBackwardAction(), _direct);
       expect(_sectionCount(e.state), 1);
       expect(_read(e.state), ['one', 'AB', 'two']);
-      // The paragraphs join into the next section's first one (survivor R).
+      // The paragraphs join into the next section's first one (survivor R)
+      // and the content joins the FOLLOWING section (it keeps its id).
       expect(getBlock(e.state, ids[1]), isNull);
+      expect(getBlock(e.state, ids[0])!.parentId, following);
+      expect(getBlock(e.state, e.state.rootId)!.firstChildId, following);
       expect(e.selection.focus, Position(blockId: ids[2], offset: 1));
       expect(getSuggestions(e.state), isEmpty);
 
@@ -629,10 +634,12 @@ void main() {
 
     test('Delete at the end of a section does the same', () {
       final (:editor, :ids) = _sections(['A'], ['B']);
+      final following = getBlock(editor.state, ids[1])!.parentId!;
       final e = reduceEditor(
           _at(editor, ids[0], 1), const DeleteForwardAction(), _direct);
       expect(_sectionCount(e.state), 1);
       expect(_read(e.state), ['AB']);
+      expect(getBlock(e.state, ids[1])!.parentId, following);
       expect(e.selection.focus, Position(blockId: ids[1], offset: 1));
     });
 

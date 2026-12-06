@@ -530,8 +530,11 @@ void _collectBlockBoxes(
   DecorationBand? band,
 ) {
   if (box is TextRunBox || box is MarkerBox || box is ImageBox) return;
-  final absX = parentX + box.x;
-  final absY = parentY + box.y;
+  // `position: relative` shifts the painted box and everything inside it
+  // (TS `collectBlockBoxes` rel accumulation).
+  final rel = box.relativeOffset;
+  final absX = parentX + box.x + (rel?.dx ?? 0);
+  final absY = parentY + box.y + (rel?.dy ?? 0);
   if (box is LineBox) {
     final owner = box.ownerBlockId;
     if (owner != null) {
@@ -557,6 +560,10 @@ void _collectBlockBoxes(
   };
   for (final child in children) {
     _collectBlockBoxes(child, absX, absY, out, lines, band);
+  }
+  // Out-of-flow abs-pos children, placed against this box's frame.
+  for (final abs in box.absoluteChildren ?? const <LayoutBox>[]) {
+    _collectBlockBoxes(abs, absX, absY, out, lines, band);
   }
 }
 

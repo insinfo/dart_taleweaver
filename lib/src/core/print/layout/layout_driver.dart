@@ -513,6 +513,8 @@ LayoutBox _shiftBlockOffset(LayoutBox box, double y) {
       usedStyle: box.usedStyle,
       children: box.children,
       ownerBlockId: box.ownerBlockId,
+      relativeOffset: box.relativeOffset,
+      absoluteChildren: box.absoluteChildren,
     );
   }
   if (box is TableBox) {

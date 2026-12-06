@@ -17,6 +17,9 @@ import 'cursor/hit_test.dart';
 import 'font_config.dart';
 import 'layout/layout_box.dart';
 import 'layout/page_box.dart';
+import 'layout/stacking_order.dart';
+import 'layout/transform_matrix.dart';
+import 'offscreen_surface.dart';
 
 class MatchHighlightRect extends SelectionRect {
   final bool active;
@@ -264,10 +267,102 @@ void _paintHighlightBand(web.CanvasRenderingContext2D context,
 
 void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
     double parentX, double parentY,
-    {CanvasImageCache? imageCache, web.Document? document}) {
-  final x = parentX + box.x;
-  final y = parentY + box.y;
+    {CanvasImageCache? imageCache,
+    web.Document? document,
+    bool skipOpacity = false}) {
+  // `position: relative` paint-time offset (TS `paintBox`): the geometry is
+  // PRE-offset; shifting the accumulated origin moves the box AND its
+  // descendants.
+  final rel = box.relativeOffset;
+  final x = parentX + box.x + (rel?.dx ?? 0);
+  final y = parentY + box.y + (rel?.dy ?? 0);
   final style = box.computedStyle;
+
+  // `opacity < 1` GROUP compositing (TS `paintOpacityGroup`): the whole
+  // atomic subtree renders into an offscreen surface at full opacity, which
+  // is composited ONCE at `globalAlpha = opacity` (CSS opacity grouping).
+  if (!skipOpacity && style is ComputedStyle && style.opacity < 1) {
+    _paintOpacityGroup(context, box, x, y,
+        imageCache: imageCache, document: document);
+    return;
+  }
+
+  // A transformable box with a `transform` paints under a saved canvas
+  // matrix — the SAME matrix `line_flatten.transformAt` inverts for the
+  // hit-test (`boxTransformMatrix`). Line / run / marker fragments carry
+  // their block's style and never re-apply it.
+  final matrix = box is LineBox || box is TextRunBox || box is MarkerBox
+      ? null
+      : boxTransformMatrix(style, x, y, box.width, box.height);
+  if (matrix == null) {
+    _paintBoxContent(context, box, x, y,
+        imageCache: imageCache, document: document);
+    return;
+  }
+  context.save();
+  try {
+    context.transform(
+        matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f);
+    _paintBoxContent(context, box, x, y,
+        imageCache: imageCache, document: document);
+  } finally {
+    context.restore();
+  }
+}
+
+/// Render [box]'s atomic subtree into an offscreen surface translated so
+/// its painted origin `(x, y)` is the surface origin, then composite it at
+/// the box's opacity (TS `paintOpacityGroup`). Nested groups composite into
+/// their parent group's surface first.
+void _paintOpacityGroup(
+    web.CanvasRenderingContext2D context, LayoutBox box, double x, double y,
+    {CanvasImageCache? imageCache, web.Document? document}) {
+  final opacity = (box.computedStyle as ComputedStyle).opacity;
+  final surface = createOffscreenSurface(box.width, box.height);
+  final rel = box.relativeOffset;
+  // parentX/Y chosen so the box's SHIFTED origin lands on (0, 0): `x`
+  // already includes the relative offset, which must not apply twice.
+  _paintBox(
+      surface.ctx, box, -(box.x + (rel?.dx ?? 0)), -(box.y + (rel?.dy ?? 0)),
+      imageCache: imageCache, document: document, skipOpacity: true);
+  final prior = context.globalAlpha;
+  context.globalAlpha = opacity;
+  context.drawImage(surface.canvas, x, y);
+  context.globalAlpha = prior;
+}
+
+/// Paint [box]'s positioned / stacking children after its in-flow content:
+/// abs-pos children in document order on the common path, or §E.2 buckets
+/// 6 (positioned z auto|0 and z-less stacking contexts, tree order) then 7
+/// (positive z, ascending) when [partition] is set (TS
+/// `paintContainerChildren`).
+void _paintPositionedChildren(web.CanvasRenderingContext2D context,
+    LayoutBox box, StackingPartition? partition, double x, double y,
+    {CanvasImageCache? imageCache, web.Document? document}) {
+  final later = partition == null
+      ? (box.absoluteChildren ?? const <LayoutBox>[])
+      : [...partition.bucket6, ...partition.posZ];
+  for (final child in later) {
+    _paintBox(context, child, x, y, imageCache: imageCache, document: document);
+  }
+}
+
+/// Paint [box] and its subtree with origin `(x, y)` (its relative offset
+/// already applied), honouring the §E.2 stacking order of its children.
+void _paintBoxContent(
+    web.CanvasRenderingContext2D context, LayoutBox box, double x, double y,
+    {CanvasImageCache? imageCache, web.Document? document}) {
+  final style = box.computedStyle;
+  // §E.2 bucket 1: negative-z stacking children paint BELOW this box's own
+  // background (TS `paintNegativeZBeforeBackground`). `null` partition = the
+  // common document-order path.
+  final partition =
+      needsStackingReorder(box) ? partitionStackingChildren(box) : null;
+  if (partition != null) {
+    for (final c in partition.negZ) {
+      _paintBox(context, c, x, y, imageCache: imageCache, document: document);
+    }
+  }
   if (box is ImageBox && imageCache != null && document != null) {
     final image = imageCache.getOrCreate(document, box.src);
     if (image == null) return;
@@ -331,10 +426,12 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
     // frame) paints with origin (x, y); then the CSS `column-rule` is drawn
     // as a solid line centred in every gap between adjacent columns,
     // spanning the BOX's block extent (an empty trailing column has 0 size).
-    for (final column in box.columns) {
+    for (final column in partition?.inFlow ?? box.columns) {
       _paintBox(context, column, x, y,
           imageCache: imageCache, document: document);
     }
+    _paintPositionedChildren(context, box, partition, x, y,
+        imageCache: imageCache, document: document);
     final rule = box.columnRule;
     if (rule != null &&
         rule.width > 0 &&
@@ -367,17 +464,14 @@ void _paintBox(web.CanvasRenderingContext2D context, LayoutBox box,
       box is TableCellBox) {
     final children = switch (box) {
       PageBox() => _pageChildren(box),
-      BlockBox(:final children) => children,
-      LineBox(:final children) => children,
-      TableBox(:final children) => children,
-      TableRowBox(:final children) => children,
-      TableCellBox(:final children) => children,
-      _ => const <LayoutBox>[],
+      _ => partition?.inFlow ?? stackingChildrenOf(box),
     };
     for (final child in children) {
       _paintBox(context, child, x, y,
           imageCache: imageCache, document: document);
     }
+    _paintPositionedChildren(context, box, partition, x, y,
+        imageCache: imageCache, document: document);
     if (box is LineBox && box.endsWithHyphen) {
       if (style is ComputedStyle) {
         context.fillStyle = style.color.toJS;

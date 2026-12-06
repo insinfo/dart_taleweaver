@@ -10,6 +10,7 @@ import 'block.dart';
 import 'block_id.dart';
 import 'block_position.dart';
 import 'inline_content.dart';
+import 'paragraph_neighbour.dart';
 import 'state.dart';
 
 /// Which side an ambiguous position sticks to on insertion at that offset or
@@ -559,10 +560,14 @@ PositionMapping createPositionMapping(
     }
 
     // The upstream split shape (`splitBlockAtPosition`): newStr is a SUFFIX
-    // of oldStr and the previous sibling is a newly created dirty block
-    // holding the exact prefix (the head took the text before the cut).
-    if (oldStr.endsWith(newStr) && newBlock.prevSiblingId != null) {
-      final headId = newBlock.prevSiblingId!;
+    // of oldStr and the block before it — its previous sibling, or across a
+    // section break (`applySectionBreak`) the previous section's last block —
+    // is a newly created dirty block holding the exact prefix (the head took
+    // the text before the cut).
+    final headBefore =
+        oldStr.endsWith(newStr) ? blockBefore(next, newBlock)?.block.id : null;
+    if (headBefore != null) {
+      final headId = headBefore;
       if (dirtyIds.contains(headId) && peekBlock(prev, headId) == null) {
         final head = resolveBlock(next, headId)?.block;
         final cut = oldStr.length - newStr.length;
@@ -618,15 +623,20 @@ PositionMapping createPositionMapping(
   }
   if (head.inlineContent == null) return null;
 
-  // The survivor R: walk forward over deleted siblings.
+  // The survivor R: walk forward over deleted siblings — across a deleted
+  // section break (`deleteSectionBreak`) into the next section.
   Block? survivorOld;
-  var cur = gone.nextSiblingId;
+  var at = gone;
+  var cur = gone.nextSiblingId ?? _firstAcrossSection(prev, at);
   for (var guard = 0; cur != null && guard < 100000; guard++) {
     if (!deletedHere(cur)) {
       survivorOld = peekBlock(prev, cur);
       break;
     }
-    cur = peekBlock(prev, cur)?.nextSiblingId;
+    final b = peekBlock(prev, cur);
+    if (b == null) break;
+    at = b;
+    cur = b.nextSiblingId ?? _firstAcrossSection(prev, at);
   }
   if (survivorOld == null ||
       survivorOld.inlineContent == null ||
@@ -647,6 +657,22 @@ PositionMapping createPositionMapping(
   }
   if (!oldR.endsWith(newR.substring(keep))) return null;
   return (targetId: survivorOld.id, keep: keep, whole: head.id != gone.id);
+}
+
+/// The first block of the section after [last]'s doc-root section in [prev]
+/// (read through [peekBlock]), or null when [last] is not in a doc-root
+/// section or no later section has a block.
+BlockId? _firstAcrossSection(Document prev, Block last) {
+  final parentId = last.parentId;
+  final section = parentId == null ? null : peekBlock(prev, parentId);
+  if (section == null ||
+      section.type != 'section' ||
+      section.parentId != prev.rootId) {
+    return null;
+  }
+  final nextId = section.nextSiblingId;
+  final next = nextId == null ? null : peekBlock(prev, nextId);
+  return next?.firstChildId;
 }
 
 /// Compose a sequence of [PositionMapping]s in order.

@@ -95,6 +95,9 @@ bool _isIntrinsicKeyword(dynamic v) {
 ComputedLength _flattenLength(dynamic v, double fontSize) {
   if (v is ComputedLength) return v; // already computed
   if (v is Length) return resolveLength(v, fontSize);
+  // TS `Length` shorthand: a bare number IS px (`flattenLength(number)`
+  // returns it verbatim).
+  if (v is num) return ComputedLength.px(v.toDouble());
   return const ComputedLength.px(0); // fallback
 }
 

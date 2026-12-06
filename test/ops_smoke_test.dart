@@ -334,7 +334,7 @@ void main() {
     expect(getChildIds(state, firstRow), [survivor]);
   });
 
-  test('mergeSectionWithPrevious joins section children and removes donor', () {
+  test('deleteSectionBreak joins the content into the FOLLOWING section', () {
     var state = createEmptyDocument(allocator: createTestAllocator('msection'));
     final first = getBlock(state, state.rootId)!.firstChildId!;
     state = insertBlocksAfter(
@@ -352,10 +352,12 @@ void main() {
     final root = getBlock(state, state.rootId)!;
     final sections = getChildIds(state, root.id);
     final previous = sections.first;
-    final donor = sections.last;
-    state = mergeSectionWithPrevious(state, donor).state;
-    expect(getBlock(state, donor), isNull);
-    expect(getChildIds(state, root.id), [previous]);
+    final following = sections.last;
+    state = deleteSectionBreak(state, previous).state;
+    expect(getBlock(state, previous), isNull);
+    expect(getChildIds(state, root.id), [following]);
+    // The break's empty head paragraph went with it: [first, second] remain.
+    expect(getChildIds(state, following), [first, second]);
   });
 
   test('insertCrossReference inserts a page reference embed with style', () {

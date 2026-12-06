@@ -132,18 +132,23 @@ AtomicBoxIndex buildAtomicBoxIndex(PageBox page, {State? state}) {
       for (final col in box.columns) {
         walk(col, x, y);
       }
-      return;
+    } else {
+      final children = switch (box) {
+        BlockBox(:final children) => children,
+        TableBox(:final children) => children,
+        TableRowBox(:final children) => children,
+        TableCellBox(:final children) => children,
+        LineBox(:final children) => children,
+        _ => const <LayoutBox>[],
+      };
+      for (final child in children) {
+        walk(child, x, y);
+      }
     }
-
-    final children = switch (box) {
-      BlockBox(:final children) => children,
-      TableBox(:final children) => children,
-      TableRowBox(:final children) => children,
-      TableCellBox(:final children) => children,
-      LineBox(:final children) => children,
-      _ => const <LayoutBox>[],
-    };
-    for (final child in children) {
+    // Abs-pos descendants live in THIS box's frame, out of `children` (TS
+    // `collect` mirrors `collectAbsoluteLineBoxes`), so an abs-pos atomic
+    // leaf stays reachable.
+    for (final child in box.absoluteChildren ?? const <LayoutBox>[]) {
       walk(child, x, y);
     }
   }

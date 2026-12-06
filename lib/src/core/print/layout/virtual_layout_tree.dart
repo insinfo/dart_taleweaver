@@ -12,6 +12,7 @@ import '../../state/block_id.dart';
 import '../../state/state.dart';
 import '../../styles/computed_style.dart';
 import '../../styles/style.dart';
+import '../page_slots.dart';
 import 'bfc.dart';
 import 'block_margins.dart';
 import 'collect_page_fields.dart';
@@ -20,6 +21,7 @@ import 'layout_box.dart';
 import 'layout_driver.dart';
 import 'layout_field_convergence.dart';
 import 'page_box.dart';
+import 'page_config.dart';
 import 'page_of_field_target.dart';
 import 'pagination.dart';
 import 'resolve_page_fields.dart';
@@ -180,6 +182,63 @@ class VirtualLayoutTree {
   /// Reserved footnote slot block size of page [index] (`0` = no slot).
   double footnoteSlotHeightOf(int index) =>
       _pagePlans[index].footnotes?.footnoteSlotHeight ?? 0;
+
+  /// Document-strip block offset of page [index] (TS
+  /// `PagePlanEntry.blockOffset`): the running sum of the previous pages'
+  /// `pageBlockSize + pageGap`. It is the page frame's physical `y` in
+  /// `horizontal-tb` and its physical `x` in the vertical modes.
+  double pageBlockOffsetOf(int index) => _pagePlans[index].blockOffset;
+
+  /// Effective page config of page [index] (TS `PagePlanEntry.pageConfig`).
+  PrintLayoutConfig pageConfigOf(int index) =>
+      _pagePlans[index].section.pageConfig;
+
+  /// Document-strip extent (TS `PagePlan.totalBlockSize`): the last page's
+  /// block offset plus its own block-size, no trailing gap; `0` when empty.
+  double get totalBlockSize {
+    if (_pagePlans.isEmpty) return 0;
+    final last = _pagePlans.last;
+    return last.blockOffset + last.section.pageConfig.pageSize.height;
+  }
+
+  /// Document-strip block offset → page index (TS
+  /// `PagePlan.pageIndexAtBlockOffset`): binary search over the half-open
+  /// `[blockOffset, nextBlockOffset)` intervals, clamped to the first / last
+  /// page (`0` for an empty or single-page plan).
+  int pageIndexAtBlockOffset(double y) {
+    final last = _pagePlans.length - 1;
+    if (last <= 0) return 0;
+    if (y <= _pagePlans.first.blockOffset) return 0;
+    if (y >= totalBlockSize) return last;
+    var lo = 0;
+    var hi = last;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) >> 1;
+      if (_pagePlans[mid].blockOffset <= y) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo;
+  }
+
+  /// On-screen page slots (TS `syncPageDom` virtual branch: one slot per
+  /// plan entry with its own size and gap), WITHOUT materializing a page.
+  /// Each slot takes the page's physical frame size (see
+  /// `page_slots.dart`): `pageInlineSize × pageBlockSize` in
+  /// `horizontal-tb`, `pageBlockSize × pageInlineSize` in the vertical modes.
+  List<PageSlotGeometry> get pageSlots => _pageSlots ??= stackPageSlots([
+        for (final plan in _pagePlans)
+          (
+            width: plan.section.pageConfig
+                .physicalWidthIn(plan.rootStyle.writingMode),
+            height: plan.section.pageConfig
+                .physicalHeightIn(plan.rootStyle.writingMode),
+            gap: plan.section.pageConfig.pageGap,
+          ),
+      ]);
+  List<PageSlotGeometry>? _pageSlots;
 
   /// Materialize (or return cached) [PageBox] for 0-based [index].
   ///
@@ -576,6 +635,7 @@ class VirtualLayoutTree {
     );
 
     _pagePlans = List.unmodifiable(slices);
+    _pageSlots = null;
     _spans = index;
     _recordSlotMaps();
 
@@ -904,6 +964,8 @@ LayoutBox _shiftY(LayoutBox box, double y) {
       usedStyle: box.usedStyle,
       children: box.children,
       ownerBlockId: box.ownerBlockId,
+      relativeOffset: box.relativeOffset,
+      absoluteChildren: box.absoluteChildren,
     );
   }
   if (box is TableBox) {

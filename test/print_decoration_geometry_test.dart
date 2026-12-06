@@ -230,6 +230,52 @@ void main() {
       expect(rects.last.y, f.b2.y);
     });
 
+    test('position: relative shifts block and inline decorations', () {
+      final f = fixture();
+      final b2 = f.b2;
+      final shifted = BlockBox(
+        key: b2.key,
+        inlineOffset: b2.inlineOffset,
+        blockOffset: b2.blockOffset,
+        inlineSize: b2.inlineSize,
+        blockSize: b2.blockSize,
+        x: b2.x,
+        y: b2.y,
+        width: b2.width,
+        height: b2.height,
+        writingMode: b2.writingMode,
+        direction: b2.direction,
+        computedStyle: b2.computedStyle,
+        children: b2.children,
+        ownerBlockId: b2.ownerBlockId,
+        relativeOffset: const RelativeOffset(7, 3),
+      );
+      final root = BlockBox(
+        key: f.document.rootId.value,
+        inlineOffset: 0,
+        blockOffset: 0,
+        inlineSize: 200,
+        blockSize: b2.y + b2.height,
+        x: 0,
+        y: 0,
+        width: 200,
+        height: b2.y + b2.height,
+        writingMode: WritingMode.horizontalTb,
+        direction: Direction.ltr,
+        children: [f.b1, shifted],
+        ownerBlockId: f.document.rootId,
+      );
+      final blk = BlockDecoration(
+          id: 'blk',
+          blockId: f.p2,
+          style: const DecorationStyle(backgroundColor: blockFill));
+      final inl = inline('inl', f.p2, 1, 2,
+          style: const DecorationStyle(backgroundColor: band));
+      final rects = rectsFor(f.document, [blk, inl], root);
+      expect(geom(rects[0]), [b2.x + 7, b2.y + 3, b2.width, b2.height]);
+      expect(geom(rects[1]), [b2.x + 7 + 10, b2.y + 3, 10, 20]);
+    });
+
     test('a range that wraps emits one fragment per line', () {
       final f = fixture(first: 'abcdefgh ijklmnop');
       final lines = f.b1.children.whereType<LineBox>().toList();

@@ -198,18 +198,22 @@ BoundaryMarkIndex buildBoundaryMarkIndex(
         final colClip = columnClipRect(box.columns, col, x, y, childClip);
         walk(col, x, y, colClip);
       }
-      return;
+    } else {
+      final children = switch (box) {
+        BlockBox(:final children) => children,
+        TableBox(:final children) => children,
+        TableRowBox(:final children) => children,
+        TableCellBox(:final children) => children,
+        LineBox(:final children) => children,
+        _ => const <LayoutBox>[],
+      };
+      for (final child in children) {
+        walk(child, x, y, childClip);
+      }
     }
-
-    final children = switch (box) {
-      BlockBox(:final children) => children,
-      TableBox(:final children) => children,
-      TableRowBox(:final children) => children,
-      TableCellBox(:final children) => children,
-      LineBox(:final children) => children,
-      _ => const <LayoutBox>[],
-    };
-    for (final child in children) {
+    // Abs-pos descendants (TS `collect` descends `absoluteChildren` in the
+    // box's own frame).
+    for (final child in box.absoluteChildren ?? const <LayoutBox>[]) {
       walk(child, x, y, childClip);
     }
   }

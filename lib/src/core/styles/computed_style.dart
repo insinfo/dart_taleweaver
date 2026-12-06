@@ -252,7 +252,7 @@ class ComputedStyle {
           other.insetInlineStart == insetInlineStart &&
           other.insetInlineEnd == insetInlineEnd &&
           other.zIndex == zIndex &&
-          other.transform == transform &&
+          transformListsEqual(other.transform, transform) &&
           other.transformOrigin == transformOrigin &&
           other.opacity == opacity;
 
@@ -328,7 +328,7 @@ class ComputedStyle {
         insetInlineStart,
         insetInlineEnd,
         zIndex,
-        transform,
+        Object.hashAll(transform),
         transformOrigin,
         opacity
       ]);

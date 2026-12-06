@@ -9,6 +9,8 @@ import '../../state/block_id.dart';
 import '../../styles/computed_style.dart';
 import '../../styles/length.dart';
 import '../../styles/style.dart';
+import '../../styles/position.dart';
+import 'abs_pos_context.dart';
 import 'block_margins.dart';
 import '../../layout/text_intrinsic.dart' show IntrinsicSizesCache;
 import '../../state/inline_content.dart' show hardBreakEmbedType;
@@ -104,6 +106,9 @@ BlockBox layoutBlockInline({
       writingMode: style.writingMode,
       direction: style.direction,
       computedStyle: style,
+      // TS `resolveRelativeOffset` (containing block-size indefinite here).
+      relativeOffset: resolveRelativeOffset(
+          style, style.writingMode, style.direction, inlineSize, null),
       children: lines,
       ownerBlockId: ownerBlockId);
 }
@@ -129,6 +134,21 @@ double _resolveComputedLengthOrAuto(
 /// Lay out a cascaded [ElementBox] block tree handling margins (including
 /// vertical sibling margin collapsing), padding, borders, nested block
 /// containers, and multi-span inline formatting contexts via [layoutInlineSpans].
+///
+/// Positioning (TS `bfc.ts` POSITIONING slices 2/3):
+///
+/// - a `position: relative` box keeps its in-flow geometry and carries a
+///   physical [LayoutBox.relativeOffset] resolved from its `inset*` against
+///   its containing block (inline size = the parent's content inline size,
+///   block size = [containingBlockSize], `null` = indefinite);
+/// - a `position: absolute` child is OUT of flow: its static position is
+///   registered with the nearest absolute containing block (abc) — the root
+///   or the nearest ancestor that [establishesAbsoluteContainingBlock] —
+///   which lays it out in a second pass and attaches it to its
+///   [LayoutBox.absoluteChildren], positioned in that box's own frame.
+///
+/// A definite px `block-size` overrides the content-derived block size (TS
+/// `resolveExplicitBlockSizeOrNull`).
 BlockBox layoutBlockTree({
   required ElementBox root,
   required TextShaper shaper,
@@ -136,6 +156,29 @@ BlockBox layoutBlockTree({
   required ComputedStyle fallbackStyle,
   double blockOffset = 0,
   Hyphenator? hyphenator,
+  double? containingBlockSize,
+}) =>
+    _layoutBlockTree(
+      root: root,
+      shaper: shaper,
+      inlineSize: inlineSize,
+      fallbackStyle: fallbackStyle,
+      blockOffset: blockOffset,
+      hyphenator: hyphenator,
+      containingBlockSize: containingBlockSize,
+      abc: AbsoluteContainingBlockScope.root(),
+    );
+
+BlockBox _layoutBlockTree({
+  required ElementBox root,
+  required TextShaper shaper,
+  required double inlineSize,
+  required ComputedStyle fallbackStyle,
+  required AbsoluteContainingBlockScope abc,
+  double blockOffset = 0,
+  Hyphenator? hyphenator,
+  double? containingBlockSize,
+  double? borderBoxBlockSizeOverride,
 }) {
   final style = root.computedStyle ?? fallbackStyle;
 
@@ -184,6 +227,15 @@ BlockBox layoutBlockTree({
   final contentOriginX = borderInlineStart + paddingInlineStart;
   final contentOriginY = borderBlockStart + paddingBlockStart;
 
+  // TS `resolveRelativeOffset`: resolved here, where both containing-block
+  // axis bases are known; the geometry below stays PRE-offset.
+  final relativeOffset = resolveRelativeOffset(style, style.writingMode,
+      style.direction, inlineSize, containingBlockSize);
+
+  // The definite content block-size (an explicit px / resolvable `block-size`)
+  // — the block-axis percent base of children and of this box's abc.
+  final explicitBlockSize = explicitSizePx(style.blockSize, inlineSize);
+
   final hasBlockChildren =
       root.children.any((c) => c is ElementBox && _isBlockLevel(c));
 
@@ -203,15 +255,34 @@ BlockBox layoutBlockTree({
     for (final child in root.children) {
       if (child is ElementBox && _displayOf(child) != Display.none) {
         final childStyle = child.computedStyle ?? style;
+        // ABS-POS BRANCH (TS `bfc.ts`): out of flow — no cursor advance, no
+        // margin collapse. Register the STATIC position (where the in-flow
+        // algorithm would place its margin box), expressed in the abc's
+        // frame, for the establishing box's second pass.
+        if (childStyle.position == Position.absolute) {
+          abc.pending.register(PendingAbsChild(
+            node: child,
+            computedStyle: childStyle,
+            staticInlineOffset: abc.originInline + contentOriginX,
+            staticBlockOffset: abc.originBlock + cursorY,
+          ));
+          continue;
+        }
         final m = usedBlockMargins(childStyle, contentInlineSize);
         final at = margins.offsetBefore(cursorY, m.start);
-        final laid = layoutBlockTree(
+        final childMarginInlineStart = _resolveComputedLengthOrAuto(
+            childStyle.marginInlineStart, contentInlineSize);
+        final laid = _layoutBlockTree(
           root: child,
           shaper: shaper,
           inlineSize: contentInlineSize,
           fallbackStyle: style,
           blockOffset: at,
           hyphenator: hyphenator,
+          containingBlockSize: explicitBlockSize,
+          abc: abc.forChild(childStyle,
+              childInline: contentOriginX + childMarginInlineStart,
+              childBlock: at),
         );
         cursorY = margins.place(at, laid.blockSize, m.start, m.end);
         final y = laid.blockSize == 0 ? margins.emptyChildOffset : at;
@@ -230,6 +301,8 @@ BlockBox layoutBlockTree({
           direction: laid.direction,
           computedStyle: laid.computedStyle,
           usedStyle: laid.usedStyle,
+          relativeOffset: laid.relativeOffset,
+          absoluteChildren: laid.absoluteChildren,
           children: laid.children,
           ownerBlockId: laid.ownerBlockId,
         );
@@ -276,11 +349,48 @@ BlockBox layoutBlockTree({
     }
   }
 
-  final borderBoxBlockSize = borderBlockStart +
+  if (explicitBlockSize != null) contentHeight = explicitBlockSize;
+  var borderBoxBlockSize = borderBlockStart +
       paddingBlockStart +
       contentHeight +
       paddingBlockEnd +
       borderBlockEnd;
+  if (borderBoxBlockSizeOverride != null) {
+    borderBoxBlockSize = borderBoxBlockSizeOverride;
+  }
+
+  // ABS-POS SECOND PASS (TS `bfc.ts`): when THIS box owns its abc (the root
+  // always, or an establishing box), drain the pending list and lay each
+  // abs-pos child out against the now-resolved abc frame (this box's
+  // content box, in its own frame).
+  List<LayoutBox>? absoluteChildren;
+  if (abc.owns) {
+    final pending = abc.pending.drain();
+    if (pending.isNotEmpty) {
+      final contentBlockResolved = math.max(
+          0.0,
+          borderBoxBlockSize -
+              borderBlockStart -
+              paddingBlockStart -
+              paddingBlockEnd -
+              borderBlockEnd);
+      absoluteChildren = _layoutAbsoluteChildren(
+        pending,
+        _ResolvedAbc(
+          originInline: contentOriginX,
+          originBlock: contentOriginY,
+          inlineSize: contentInlineSize,
+          contentBlockResolved: contentBlockResolved,
+          blockPercentBase: explicitBlockSize != null && explicitBlockSize > 0
+              ? contentBlockResolved
+              : null,
+        ),
+        shaper,
+        style,
+        hyphenator,
+      );
+    }
+  }
 
   return BlockBox(
     key: root.key,
@@ -309,10 +419,185 @@ BlockBox layoutBlockTree({
       'borderInlineStart': borderInlineStart,
       'borderInlineEnd': borderInlineEnd,
     },
+    relativeOffset: relativeOffset,
+    absoluteChildren: absoluteChildren,
     children: children,
     ownerBlockId: BlockId(root.key),
   );
 }
+
+/// A definite px size from a computed sizing value (`inline-size` /
+/// `block-size`): a positive bare number, a px length, or a percent resolved
+/// against [percentBasis] (`null` = indefinite → `null`). `auto`, the
+/// intrinsic keywords and non-positive values yield `null` (TS
+/// `resolveExplicitBlockSizeOrNull`).
+double? explicitSizePx(Object? value, double? percentBasis) {
+  final px = switch (value) {
+    num() => value.toDouble(),
+    ComputedLengthValue(:final value) => explicitSizePx(value, percentBasis),
+    LengthValue(:final value) => explicitSizePx(value, percentBasis),
+    ComputedPxLength(:final value) || PxLength(:final value) => value,
+    ComputedPercentLength(:final value) ||
+    PercentLength(:final value) =>
+      percentBasis == null ? null : percentBasis * value / 100,
+    _ => null,
+  };
+  return px != null && px > 0 ? px : null;
+}
+
+/// The resolved absolute containing block of the box draining its pending
+/// abs-pos children (TS `ResolvedAbc`), in that box's own frame.
+class _ResolvedAbc {
+  /// The abc content-box inline-start / block-start.
+  final double originInline;
+  final double originBlock;
+
+  /// The abc content-area inline size (definite).
+  final double inlineSize;
+
+  /// The abc content-area block size resolved at drain time (px end
+  /// anchoring / auto fill).
+  final double contentBlockResolved;
+
+  /// The base block-axis PERCENT insets resolve against: the resolved size
+  /// when the abc has an explicit block-size, else `null` (indefinite — a
+  /// percent then computes to `auto`, CSS §10.5).
+  final double? blockPercentBase;
+
+  const _ResolvedAbc({
+    required this.originInline,
+    required this.originBlock,
+    required this.inlineSize,
+    required this.contentBlockResolved,
+    required this.blockPercentBase,
+  });
+}
+
+/// Lay out the abs-pos children whose abc just finished its in-flow layout
+/// (TS `layoutAbsoluteChildren`):
+///
+/// 1. resolve the inline insets against `abc.inlineSize`, the block insets
+///    against `abc.blockPercentBase` (percent) / px;
+/// 2. the used inline size: `auto` with both inline insets fills the gap,
+///    else an explicit size, else shrink-to-fit;
+/// 3. lay the child out as its own BFC root (it owns a fresh abc for its
+///    own abs-pos descendants), then resolve the used block size (`auto` with
+///    both block insets fills, else explicit, else content);
+/// 4. place its margin box: inset-start wins, else inset-end anchors the
+///    end edge, else the captured static position.
+List<LayoutBox>? _layoutAbsoluteChildren(
+  List<PendingAbsChild> pending,
+  _ResolvedAbc abc,
+  TextShaper shaper,
+  ComputedStyle fallbackStyle,
+  Hyphenator? hyphenator,
+) {
+  final out = <LayoutBox>[];
+  for (final p in pending) {
+    final cs = p.computedStyle;
+    final marginInline =
+        _resolveComputedLengthOrAuto(cs.marginInlineStart, abc.inlineSize) +
+            _resolveComputedLengthOrAuto(cs.marginInlineEnd, abc.inlineSize);
+    final marginBlockStart =
+        _resolveComputedLengthOrAuto(cs.marginBlockStart, abc.inlineSize);
+    final marginBlockEnd =
+        _resolveComputedLengthOrAuto(cs.marginBlockEnd, abc.inlineSize);
+
+    // ── Inline axis ──
+    final insetInlineStart =
+        resolveInsetOrNull(cs.insetInlineStart, abc.inlineSize);
+    final insetInlineEnd =
+        resolveInsetOrNull(cs.insetInlineEnd, abc.inlineSize);
+    final explicitInline = explicitSizePx(cs.inlineSize, abc.inlineSize);
+    double usedInlineSize; // border box
+    if (explicitInline == null &&
+        insetInlineStart != null &&
+        insetInlineEnd != null) {
+      usedInlineSize = math.max(0.0,
+          abc.inlineSize - insetInlineStart - insetInlineEnd - marginInline);
+    } else if (explicitInline != null) {
+      usedInlineSize = explicitInline + _inlineChrome(cs, abc.inlineSize);
+    } else {
+      // Shrink-to-fit: min(max-content, max(min-content, available)).
+      final intrinsic = computeBlockContainerIntrinsicSizes(
+          p.node, shaper, IntrinsicSizesCache(),
+          fallbackStyle: cs);
+      final available = math.max(
+          0.0,
+          abc.inlineSize -
+              (insetInlineStart ?? 0) -
+              (insetInlineEnd ?? 0) -
+              marginInline);
+      final content = math.min(
+          intrinsic.maxContent, math.max(intrinsic.minContent, available));
+      usedInlineSize = content + _inlineChrome(cs, abc.inlineSize);
+    }
+    final double inlinePos; // margin-box start, abc content frame
+    if (insetInlineStart != null) {
+      inlinePos = insetInlineStart;
+    } else if (insetInlineEnd != null) {
+      inlinePos =
+          abc.inlineSize - insetInlineEnd - usedInlineSize - marginInline;
+    } else {
+      inlinePos = p.staticInlineOffset - abc.originInline;
+    }
+
+    // ── Block axis ──
+    final insetBlockStart =
+        resolveInsetOrNull(cs.insetBlockStart, abc.blockPercentBase);
+    final insetBlockEnd =
+        resolveInsetOrNull(cs.insetBlockEnd, abc.blockPercentBase);
+    final explicitBlock = explicitSizePx(cs.blockSize, abc.blockPercentBase);
+    final fillBlock = explicitBlock == null &&
+            insetBlockStart != null &&
+            insetBlockEnd != null
+        ? math.max(
+            0.0,
+            abc.contentBlockResolved -
+                insetBlockStart -
+                insetBlockEnd -
+                marginBlockStart -
+                marginBlockEnd)
+        : null;
+    final laid = _layoutBlockTree(
+      root: p.node,
+      shaper: shaper,
+      inlineSize: usedInlineSize + marginInline,
+      fallbackStyle: fallbackStyle,
+      hyphenator: hyphenator,
+      abc: AbsoluteContainingBlockScope.root(),
+      borderBoxBlockSizeOverride: fillBlock,
+    );
+    final double blockPos;
+    if (insetBlockStart != null) {
+      blockPos = insetBlockStart;
+    } else if (insetBlockEnd != null) {
+      blockPos = abc.contentBlockResolved -
+          insetBlockEnd -
+          laid.blockSize -
+          marginBlockStart -
+          marginBlockEnd;
+    } else {
+      blockPos = p.staticBlockOffset - abc.originBlock;
+    }
+    // `laid` sits at (marginInlineStart, marginBlockStart): translating it by
+    // the margin-box origin places its border box inside the abc frame.
+    out.add(translateLayoutBox(
+        laid, abc.originInline + inlinePos, abc.originBlock + blockPos));
+  }
+  return out.isEmpty ? null : List.unmodifiable(out);
+}
+
+/// Inline padding + borders around a box's content inline size.
+double _inlineChrome(ComputedStyle style, double basis) =>
+    _resolveComputedLength(style.paddingInlineStart, basis) +
+    _resolveComputedLength(style.paddingInlineEnd, basis) +
+    (style.borderInlineStartStyle == BorderStyle.none
+        ? 0.0
+        : style.borderInlineStartWidth) +
+    (style.borderInlineEndStyle == BorderStyle.none
+        ? 0.0
+        : style.borderInlineEndWidth);
 
 List<StyledInlineSpan> _collectInlineSpans(
   ElementBox parent,

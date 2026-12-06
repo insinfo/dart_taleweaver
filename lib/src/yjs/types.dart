@@ -3,6 +3,7 @@ library;
 import 'doc.dart';
 import 'events.dart';
 import 'id.dart';
+import 'renderer.dart';
 import 'structs.dart';
 
 class _YataNode<T> {
@@ -546,6 +547,26 @@ class YMap extends YType {
 
   /// Materialized values used by the document's typed history snapshots.
   Iterable<MapEntry<String, dynamic>> get rawEntries => _values.entries;
+
+  /// The item currently holding every key (the last written one, possibly
+  /// deleted), as seen by a [YAbstractRenderer] (Yjs `type._map`).
+  Iterable<MapEntry<String, YRenderItem>> renderEntries() sync* {
+    for (final entry in _keyNodes.entries) {
+      if (entry.value.isEmpty) continue;
+      final node = entry.value.last;
+      yield MapEntry(
+          entry.key,
+          YRenderItem(
+              node.id, node.length, node.deleted, YRenderAny([node.payload])));
+    }
+  }
+
+  /// Yjs v14 `toDelta({ renderer }).attrs` (full-state render): every
+  /// rendered key as `{type: 'insert', value, attribution?}`. Without a
+  /// [renderer] the visible entries render as-is; with an attributing
+  /// renderer, attributed (also deleted) entries carry their attribution.
+  Map<String, Map<String, dynamic>> toDelta({YAbstractRenderer? renderer}) =>
+      renderMapDelta(renderEntries(), renderer);
 
   YId? _itemIdForKey(String key) {
     final nodes = _keyNodes[key];
@@ -1257,6 +1278,20 @@ class YArray extends YType {
   @override
   List<dynamic> toJson() => List<dynamic>.unmodifiable(_values.map(_jsonValue));
 
+  /// The type's item list in document order (including deleted items), as
+  /// seen by a [YAbstractRenderer].
+  Iterable<YRenderItem> renderItems() sync* {
+    for (final node in _nodes) {
+      yield YRenderItem(node.id, node.length, node.deleted,
+          YRenderAny(List<dynamic>.of(node.payload)));
+    }
+  }
+
+  /// Yjs v14 `toDelta({ renderer })` (full-state render) as a list delta:
+  /// `[{insert: [...], attribution?}]`.
+  List<Map<String, dynamic>> toDelta({YAbstractRenderer? renderer}) =>
+      renderChildrenDelta(renderItems(), renderer).done();
+
   /// Internal history restore that does not allocate CRDT structs.
   void restoreFromJson(List<dynamic> values) {
     _values
@@ -1397,8 +1432,31 @@ class YText extends YType {
     return idx + 1 >= _nodes.length ? null : _nodes[idx + 1].id;
   }
 
+  /// The type's item list in document order (including deleted items and
+  /// format markers), as seen by a [YAbstractRenderer].
+  Iterable<YRenderItem> renderItems() sync* {
+    for (final node in _nodes) {
+      final payload = node.payload;
+      final content = switch (payload) {
+        _TextRunPayload(:final text) => YRenderString(text),
+        _EmbedPayload(:final embed) => YRenderEmbed(embed),
+        _FormatPayload(:final key, :final value) => YRenderFormat(key, value),
+      };
+      yield YRenderItem(node.id, node.length, node.deleted, content);
+    }
+  }
+
   /// Materialized Y.Text delta with adjacent equal-attribute runs coalesced.
-  List<Map<String, dynamic>> toDelta() {
+  ///
+  /// With a [renderer] this is Yjs v14 `toDelta({ renderer })` (full-state
+  /// render): attributed content (also deleted content) is rendered with an
+  /// `attribution` entry, e.g. `{insert: 'a', attribution: {insert: []}}`,
+  /// and attributed formatting with `{format: {key: [...]}}`.
+  List<Map<String, dynamic>> toDelta({YAbstractRenderer? renderer}) {
+    if (renderer != null) {
+      return renderChildrenDelta(renderItems(), renderer, textEmbeds: true)
+          .done();
+    }
     final result = <Map<String, dynamic>>[];
     var start = 0;
     Map<String, dynamic> attrsAt(int i) =>
